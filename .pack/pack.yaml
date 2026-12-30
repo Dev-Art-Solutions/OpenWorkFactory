@@ -1,0 +1,1492 @@
+# The factory's settings. A project sets them in
+# `.archon/packs/dynamous-community.archon-software-factory.yaml`, under `settings:`.
+inputs:
+  triage_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own triage policy, a document that says what its
+      maintainers judge work items against. Relative to the project, or absolute.
+      Empty means the project has none and the pack's default applies alone.
+  plan_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own plan policy, a document that says what its
+      maintainers hold a design to. Relative to the project, or absolute. Empty
+      means the project has none and the pack's default applies alone.
+  split_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own split policy, a document that says when its
+      maintainers build an item as several changes, and how a PRD, an epic and a
+      bundle of tasks are cut. Relative to the project, or absolute. Empty means
+      the project has none and the pack's default applies alone.
+  build_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own build policy, a document that says what its
+      maintainers hold the code of a change to. Relative to the project, or absolute. Empty
+      means the project has none and the pack's default applies alone.
+  review_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own review policy, a document that says what its
+      maintainers hold a change to before it lands. Relative to the project, or
+      absolute. Empty means the project has none and the pack's default applies alone.
+  test_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own test policy, a document that says what its
+      maintainers hold tests to. Relative to the project, or absolute. Empty
+      means the project has none and the pack's default applies alone.
+  host_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own host policy, a document that says which checks a
+      proposed change needs that the host does not start on its own, and how to
+      start them. Relative to the project, or absolute. Empty means the project has none.
+  admit_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own admit policy, a document that says which items
+      may start without an operator being asked. Relative to the project, or
+      absolute. Empty means the project has none: then nothing may start by
+      itself. The backlog drain reads it in `auto` mode, and asks about a pick it
+      reserves instead of ordering it.
+  land_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own land policy, a document that says which ready
+      changes may land without an operator being asked. Relative to the
+      project, or absolute. Empty means the project has none: the land gate
+      then asks an operator every time.
+  land_gate:
+    type: enum
+    values: [shadow, policy]
+    default: shadow
+    description: >-
+      Whether the land gate acts on the land policy. `shadow`: the gate asks an
+      operator whatever the policy decides, and its ask, its result and the metric
+      `sf.landgate_would_land` say what the policy would have done. `policy`: a
+      change the policy lets land starts the land stage with no ask. In both, an
+      operator's earlier answer `land` that still covers the change is carried out
+      once without a second ask (the README's "A ruling is not asked again").
+  shadows:
+    type: enum
+    values: ["off", "on"]
+    default: "off"
+    description: >-
+      Whether the factory runs its shadows: judgments and workflows that run beside the
+      factory and record what they would have done, to test behaviour before it is turned on
+      (split's cut
+      review, and the backlog drain as a shadow when the `drain` setting is `off`). Use it to test new edges or
+      workflows before you build or extend your factory. `off` (the default) skips them and
+      their cost; the factory works the same. Judgments that are only an extra field on a stage that runs
+      anyway (the land gate's verdict, link's would_wait and would_follow) are always recorded.
+  drain_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own drain policy, a document that says what the
+      backlog drain should take now and what never, or points at the direction
+      document and open epics that do. Relative to the project, or absolute.
+      Empty means the pack's default applies alone.
+  drain:
+    type: enum
+    values: ["off", shadow, ask, auto]
+    default: "off"
+    description: >-
+      What the backlog drain does with the list it chooses. `off` (the default):
+      nothing runs, unless `shadows` is `on`, which runs it as `shadow`. `shadow`:
+      it records the list and orders nothing. `ask`: it leaves an ask with the
+      list; approving it orders the list as one work order. `auto`: it orders its
+      picks itself, except one the admit policy reserves, which it asks about.
+      Issues judged to close are closed only on an answer, in every mode.
+  drain_size:
+    default: "3"
+    description: >-
+      How many issues one drain may pick, and so order. A whole number.
+  in_work_label:
+    default: ""
+    description: >-
+      The name of a label the order stage adds to the issue an item was ordered
+      from while the item is in work, removed when the item lands, is dropped or goes back to shaping.
+      The label must already exist in the repository. Empty adds none.
+  member_issues:
+    type: enum
+    values: ["on", "off"]
+    description: >-
+      Whether the split stage files each member it orders as an issue in the
+      project's tracker. `on`: each member is filed as an issue, linked to the
+      issue the split item came from, and ordered from that issue, so its pull
+      request closes it. `off`: members are work items inside Archon only. Not
+      set: `on` when the project's repository has a tracker, `off` otherwise.
+  discoveries_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own discoveries policy, a document that says what
+      its maintainers want filed from what agents notice. Relative to the
+      project, or absolute. Empty means the pack's default applies alone.
+  validate_command:
+    default: ""
+    description: >-
+      The command that proves a change works in this project, run from the
+      project's root, for example `cargo test && cargo clippy -- -D warnings`.
+      The land stage runs it on the tree that would land when its land policy names no
+      combined-tree check and the project has no host, or its host reports no checks at
+      the change's head. Empty means none is declared: with no host the land stage then
+      uses the check the maintainers use and says which; on a host with no checks nothing lands.
+  attend_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own attend policy, a document that says what an agent
+      answering asks for the operator may do: which asks are always the operator's,
+      which kinds it may answer alone, and the rulings already made. No stage reads
+      it: the factory skill points the operator's agent at it. Relative to the
+      project, or absolute. Empty means the agent brings every ask to the operator.
+  product_policy:
+    section: Policies
+    file: true
+    default: ""
+    description: >-
+      Path to the project's own product policy, a document that says what the
+      project is for, who uses it and how it wants to feel to them, or points
+      at the product and design documents that do. Relative to the project,
+      or absolute. Empty means the pack's default applies alone.
+
+# The starts the factory recommends between its stages. A declaration starts nothing:
+# `archon pack bindings` writes one trigger file per binding and outcome for a repository,
+# and `archon trigger add` registers each. The project's policies reach the stages through
+# the settings above, so no binding names one.
+#
+# A stage that ended with asks starts again when they are answered, with the answers as
+# decisions already made. Delivery continues in the checkout it left.
+#
+# `answers: { item: answers }` gives a stage every answer on its item, from every stage
+# that left asks there, oldest first, so a later stage holds to what was decided earlier.
+bindings:
+  # A work order from an operator. One issue: `archon item order --url <issue url>`, which makes
+  # the key `order-on-label` makes, so an issue is one item by either route. Beside the URL an
+  # operator may say what the issue does not: more words, the landing branch, the larger item,
+  # what must land first. `items` and `members` name other items than the URL does, and `issue`
+  # and `ordered_by` are the label binding's, so an order by URL takes none of them.
+  # Anything else, work in no tracker or several items at once, is fired by hand:
+  # `archon trigger fire --binding <this file> --inputs order.json`, where order.json holds
+  # `key` (the item's key), and `source`, `text`, `land_on`, `part_of`, `depends_on`; or, for an
+  # order of several items, `key`, `land_on` and `items`.
+  order:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    item: { field: key }
+    order:
+      kind: issue
+      item: { field: subject.number, prefix: issue- }
+      inputs: { source: { event: subject.url } }
+      accepts: [text, land_on, part_of, depends_on]
+  # A label is a work order too: adding the label `factory` to an issue orders that issue,
+  # on its item `issue-<number>`. Add the generated binding to the GitHub source plugin's
+  # bindings; the source receives the label by webhook or, with `observe`, reads it.
+  # Who may start work by label is the install's: `archon pack bindings --labellers <logins>`
+  # adds a `label.actor.login` predicate to this binding and to `inspect-on-label`.
+  order-on-label:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates: [{ field: label.name, equals: factory }, { field: subject.kind, equals: issue }]
+    item: { field: subject.number, prefix: issue- }
+    inputs:
+      issue: { event: subject.number }
+      ordered_by: { event: label.actor.login }
+  # A label on a pull request asks for a review of it: adding the label `factory-review` to
+  # a pull request someone else proposed starts the inspect stage on the item `pr-<number>`,
+  # which posts its report there and changes nothing. Same setup as the label above.
+  inspect-on-label:
+    workflow: inspect
+    resource: inspect
+    capacity: 5
+    overlap: queue
+    event:
+      kind: label.changed
+      actions: [added]
+      predicates: [{ field: label.name, equals: factory-review }, { field: subject.kind, equals: pr }]
+    item: { field: subject.number, prefix: pr- }
+    inputs:
+      number: { event: subject.number }
+  # The backlog drain, fire-only: `archon trigger fire --config <this file> --input key=drain-<date>`.
+  # Each drain runs on its own item, so give each a new key. A timer cannot start it,
+  # because a tick is about no item and the drain's asks need one: fire it by hand, or
+  # from the operator's own scheduler with a dated key. `overlap: skip`: one drain at a time.
+  drain:
+    workflow: drain
+    resource: drain
+    capacity: 1
+    overlap: skip
+    item: { field: key }
+  # The issues a drain ordered: each issue's item is recorded as part of the drain's item,
+  # and the order stage starts on each, as for a split.
+  order-after-drain:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: drain
+      outcome: [order, order_ask]
+      linked: { kind: part_of, holder: from, items: /start }
+    inputs:
+      members: { result: /start }
+      part_of: { item: key }
+  # Answers to a drain's asks start it again on the same item, with the answers: it orders
+  # an approved or edited list, closes what was approved to close, and ends.
+  drain-after-answers:
+    workflow: drain
+    resource: drain
+    capacity: 1
+    overlap: queue
+    asks_settled:
+      workflow: drain
+      settled: any
+    inputs:
+      answers: { answers: true }
+  triage-after-order:
+    workflow: triage
+    resource: triage
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: order
+      outcome: ready
+    inputs:
+      item: { result: /item }
+      members: { result: /members }
+      depends_on: { result: /depends_on }
+      answers: { item: answers }
+  # An order of several items: the order's own item is the work order, each member is
+  # recorded as part of it, and the order stage starts on each member with its own order.
+  order-after-work-order:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: order
+      outcome: work_order
+      linked: { kind: part_of, holder: from, items: /start }
+    inputs:
+      members: { result: /start }
+      part_of: { item: key }
+  # An item that should be built goes to the link stage, which decides whether it can be
+  # built now. It reads the item, the judgment and its own last result from the item's
+  # earlier runs, so every start of it is the same. `place` starts plan.
+  link-after-triage:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: triage
+      outcome: [build, narrow]
+    inputs:
+      answers: { item: answers }
+  plan-after-link:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: link
+      outcome: place
+    inputs:
+      item: { result: /item }
+      answers: { item: answers }
+  # An ask the link stage left, answered or withdrawn, starts it again with every answer
+  # on the item.
+  link-after-answers:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: link
+      settled: any
+    inputs:
+      answers: { item: answers }
+  # Waiting. An item that waits holds a `depends_on` link to what it waits on, which the
+  # link stage recorded. When that item ends, the link stage starts again on every item
+  # that depends on it, and decides: it landed, so the item goes on to plan; it ended
+  # without landing, so the item gets an ask. One binding for each stage an item can end in.
+  link-after-blocker-landed:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: landed
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-closed:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: close
+      outcome: [dropped, reshape, not_closed, already_holds]
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-judged:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: triage
+      outcome: [shape, recipe, native, fold, park, deprecate, decline, close]
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-split:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: split
+      outcome: [split, split_ask, waiting]
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-plan-stopped:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: plan
+      outcome: stop
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-dropped:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: link
+      outcome: dropped
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  link-after-blocker-plan-dropped:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: plan
+      outcome: dropped
+      linked: { kind: depends_on, holder: from }
+    inputs:
+      ended: { item: key }
+  # Triage judged `split`: all of the item is worth building, but not as one change. The
+  # split stage decides how. Whole: the link stage starts on the item, as after triage
+  # `build`, and plan reads what the split kept out of it. Whole_ask, kept whole with asks:
+  # nothing starts until they are answered. Split, or split_ask when it also leaves asks:
+  # each member that starts now is recorded as part of the item, and the order stage starts
+  # on each member this split started that no earlier split did, and from there a member
+  # goes through triage like any other item; one that depends on another member or item is
+  # held by the link stage until that lands. Waiting: nothing starts; every member waits on
+  # a ruling, a signal or the shared branch.
+  # An answer on an ask the split left starts the split again.
+  # A triage judgment that does not build leaves an ask (see triage.yaml). Its answer
+  # starts what the operator chose.
+  link-after-triage-answers:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: triage
+      settled: answered
+      option: build
+    inputs:
+      answers: { item: answers }
+  split-after-triage-answers:
+    workflow: split
+    resource: split
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: triage
+      settled: answered
+      option: split
+    inputs:
+      item: { input: item }
+      judgment: { result: "" }
+      answers: { item: answers }
+  # An answer in the operator's own words is a ruling on the item: triage judges it again
+  # with that answer, and what it then judges starts what follows.
+  triage-after-triage-answers:
+    workflow: triage
+    resource: triage
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: triage
+      settled: answered
+      option: other
+    inputs:
+      item: { input: item }
+      members: { input: members }
+      depends_on: { input: depends_on }
+      answers: { item: answers }
+  close-after-triage-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: triage
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      answers: { answers: true }
+      asked: { result: "" }
+  split-after-triage:
+    workflow: split
+    resource: split
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: triage
+      outcome: split
+    inputs:
+      item: { input: item }
+      judgment: { result: "" }
+      answers: { item: answers }
+  link-after-split:
+    workflow: link
+    resource: link
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: split
+      outcome: whole
+    inputs:
+      answers: { item: answers }
+  order-after-split:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: split
+      outcome: [split, split_ask]
+      linked: { kind: part_of, holder: from, items: /start }
+    inputs:
+      members: { result: /start }
+      part_of: { item: key }
+  split-after-answers:
+    workflow: split
+    resource: split
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: split
+      settled: answered
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+  # After a change landed: when the landed check finds the change broke its branch, or an
+  # operator ordered the fix, the fix is an item of its own, `<key>-fix-<n>`, which the
+  # check recorded as depending on the landed item. The order stage starts on each item
+  # the check lists in `fix`, so the fix stops, merges and starts clean on its own item,
+  # and the landed item's history stays as it was.
+  order-after-landed:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: landed
+      outcome: [broken_here, fix]
+      linked: { kind: depends_on, holder: from, items: /fix }
+    inputs:
+      text: { result: /work_order }
+      land_on: { result: /land_on }
+  # A branch red for a cause that is not the landed change's: the check opened its repair as
+  # an issue labelled `factory-repair`, gave its item `issue-<n>` priority and recorded it as
+  # depending on the landed item. The order stage starts on it from that issue, so its pull
+  # request closes it. While the branch is red the land stage lands nothing but the repair
+  # (land.yaml). A check that finds a repair already open lists none, and nothing starts.
+  order-repair-after-landed:
+    workflow: order
+    resource: order
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: landed
+      outcome: [broken_before, unclear]
+      linked: { kind: depends_on, holder: from, items: /repair }
+    inputs:
+      source: { entry: /source }
+      land_on: { result: /land_on }
+  # An ask the check after a merge left (see landed.yaml): `fix` starts the check again,
+  # which ends `fix` and orders the fix as above.
+  landed-after-answers:
+    workflow: landed
+    resource: landed
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: landed
+      settled: answered
+      option: fix
+    inputs:
+      item: { input: item }
+      change: { input: change }
+      answers: { answers: true }
+  plan-after-answers:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: plan
+      settled: answered
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { input: sent_back }
+  # Delivery as three stages: build, check and host are each a run of their own on the item,
+  # so an answer starts the stage it belongs to and nothing already done runs again.
+  # Every stage after the first build works in the checkout the run before it left.
+  stage-build-after-plan:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: plan
+      outcome: planned
+    inputs:
+      item: { input: item }
+      plan: { result: "" }
+      answers: { item: answers }
+  stage-check-after-build:
+    workflow: stage-check
+    resource: stage-check
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-build
+      outcome: built
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned_before: { result: /returned }
+      builder_reply: { result: /reply }
+      description: { result: /description }
+  # A check that returns the change starts the builder with what it returned, twice on an
+  # item since it was last planned: the engine counts the starts and refuses a third. The
+  # check stage reads that count, and a round that would return the change with none left
+  # ends as `ask` instead, so nothing is refused and an operator decides.
+  stage-build-after-check:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    limit: { starts: 2, reset_on: plan }
+    run_ended:
+      workflow: stage-check
+      outcome: return
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+  # The rounds are used up and the check stage took one narrowed round itself (`narrowed`):
+  # the builder fixes exactly what it named, then the checks run again. No start limit: the
+  # stage takes it once since the item was last planned, and asks after that.
+  stage-build-after-check-narrowed:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-check
+      outcome: narrowed
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+  stage-host-after-check:
+    workflow: stage-host
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-check
+      outcome: approve
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+  # What the host returns goes to the builder and then straight back to the host, because
+  # our own checks approved the change and do not run again for a host fix. Twice on an
+  # item since it was last planned, as for a check return; the host stage asks after that.
+  stage-build-after-host:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    limit: { starts: 2, reset_on: plan }
+    run_ended:
+      workflow: stage-host
+      outcome: return
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+      next: host
+  # A host round that found the change conflicting with its target, so CI cannot run, sends
+  # it to its builder to be brought up to date and back to the host round. No start limit:
+  # the landing branch moved, the change did not fail, so this costs no round.
+  stage-build-after-host-behind:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-host
+      outcome: behind
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+      next: host
+  # A host round whose only red is stale generated files, each with a generator the
+  # repository declares, sends the change to its builder to run them and back to the host
+  # round. No start limit: a fix that needs no judgment costs no round.
+  stage-build-after-host-regenerate:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-host
+      outcome: regenerate
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+      next: host
+  stage-host-after-fix:
+    workflow: stage-host
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-build
+      outcome: built_for_host
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned_before: { result: /returned }
+      builder_reply: { result: /reply }
+  # A builder that cannot build the plan (`stop`) and a check round whose reports say
+  # replan send the item back to planning with what they ended with, once on an item each.
+  # After that the stage ends as `ask`, and `replan` is one of the options.
+  replan-after-build:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    limit: { starts: 1 }
+    run_ended:
+      workflow: stage-build
+      outcome: replan
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  replan-after-check:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    limit: { starts: 1 }
+    run_ended:
+      workflow: stage-check
+      outcome: replan
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  # Landing. Host ready starts the land gate, in the checkout the host round left, so a
+  # change that goes back from landing reaches its builder on its own branch. With the
+  # setting `land_gate: shadow`, the default, the gate ends `ask` every time and says what
+  # the project's land policy would have done; with `land_gate: policy` it ends `land`
+  # when the policy lets the change land by itself. In both, an earlier answer `land` that
+  # still covers the change ends `land` without an ask. Its ask and the land stage's offer the
+  # options their workflows declare: `land` starts the land stage, `send-back` the builder
+  # with the answer, then the checks; `drop` and `reshape` the close step (see Asks below).
+  landgate-after-stage-host:
+    workflow: landgate
+    resource: landgate
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: stage-host
+      outcome: ready
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      delivered: { result: "" }
+  # One landing at a time: the second change is read against a branch that has the first.
+  land-after-landgate:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    run_ended:
+      workflow: landgate
+      outcome: [land, merged]
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      land_on: { input: land_on }
+      answers: { item: answers }
+      change: { result: /change }
+      noticed: { result: /noticed }
+  land-after-landgate-answers:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    asks_settled:
+      workflow: landgate
+      settled: answered
+      option: land
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      land_on: { input: land_on }
+      answers: { item: answers }
+      change: { result: /change }
+      noticed: { result: /noticed }
+  # The change that came back to its builder is already merged: nothing is built, and the land
+  # stage records the merge and ends the item as any landing does.
+  land-after-build-merged:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    run_ended:
+      workflow: stage-build
+      outcome: merged
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      noticed: { result: /noticed }
+  # `other` (the operator's own words) goes to the builder like a send-back: the builder
+  # reads the answer and carries it out. Without this, an `other` answer starts nothing.
+  stage-build-after-landgate-answers:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: landgate
+      settled: answered
+      option: [send-back, other]
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+  # A change that no longer merges, or whose checks are red at land time, goes to the
+  # builder and then to the host round, as a host return does, and from host ready to the
+  # gate again.
+  stage-build-after-land:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: returned
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+      next: host
+  # The short way back. A change the land stage found behind its landing
+  # branch, with nothing else wrong, goes to its builder to be brought up to date, and then
+  # to the catch-up stage. When the lines the change adds and removes are the ones that
+  # were approved and the host's checks are green, it goes straight to the land stage: no
+  # host round and no second gate for a change nobody changed. Anything else goes the long
+  # way, through the host round and the gate.
+  stage-build-after-land-behind:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: behind
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned: { result: /returned }
+      next: land
+  catchup-after-build:
+    workflow: catchup
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: stage-build
+      outcome: built_for_land
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+  land-after-catchup:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    run_ended:
+      workflow: catchup
+      outcome: ready
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      noticed: { result: /noticed }
+  stage-host-after-catchup:
+    workflow: stage-host
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: catchup
+      outcome: changed
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned_before: { result: /returned }
+      builder_reply: { result: /reply }
+  # CI waits. A host round or a catch-up that finds checks still running ends `waiting`,
+  # with a wait on the pull request's checks at its head, and releases its agent and slot.
+  # When the checks there settle, the engine starts the same stage again in the checkout
+  # the waiting run left, with the inputs that run was given. The check after a merge waits
+  # the same way, at a commit of its landing branch that contains the merge, and needs no
+  # checkout. The forge sends
+  # no event for settled checks: the GitHub source must `observe` (see the README, "CI waits").
+  stage-host-after-checks:
+    workflow: stage-host
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    event:
+      kind: checks.settled
+      actions: [settled]
+    wake: { workflow: stage-host, wait: checks, about: checks.revision, checkout: waiting-run }
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { input: change }
+      returned_before: { input: returned_before }
+      builder_reply: { input: builder_reply }
+  catchup-after-checks:
+    workflow: catchup
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    event:
+      kind: checks.settled
+      actions: [settled]
+    wake: { workflow: catchup, wait: checks, about: checks.revision, checkout: waiting-run }
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { input: change }
+  # The land stage found the change's checks still running and left a wait on them; when they
+  # settle, the same stage starts again in the same checkout and reads them.
+  # The land stage found its landing branch red and left a wait on the branch; the first time
+  # the branch's head settles green, the same stage starts again in the same checkout.
+  land-after-branch-green:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    event:
+      kind: branch.checks.settled
+      actions: [settled]
+    wake: { workflow: land, wait: branch-green, about: branch.name, checkout: waiting-run }
+    inputs:
+      item: { input: item }
+      land_on: { input: land_on }
+      answers: { item: answers }
+      change: { input: change }
+      noticed: { input: noticed }
+  land-after-checks:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    event:
+      kind: checks.settled
+      actions: [settled]
+    wake: { workflow: land, wait: checks, about: checks.revision, checkout: waiting-run }
+    inputs:
+      item: { input: item }
+      land_on: { input: land_on }
+      answers: { item: answers }
+      change: { input: change }
+      noticed: { input: noticed }
+  landed-after-checks:
+    workflow: landed
+    resource: landed
+    capacity: 3
+    overlap: queue
+    event:
+      kind: checks.settled
+      actions: [settled]
+    wake: { workflow: landed, wait: checks, about: checks.revision }
+    inputs:
+      item: { input: item }
+      change: { input: change }
+  # A land run that ends `stop` or `ask` leaves an ask with the same three options.
+  # The landing branch moved after the combined tree was checked, so the merge node merged
+  # nothing. The engine refuses a binding that starts the workflow whose end fires it, so the
+  # change goes the short way back: catch-up finds it unchanged and green, and starts the land
+  # stage, which checks the tree on the new base.
+  catchup-after-land-moved:
+    workflow: catchup
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: moved
+      checkout: ended-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+  land-after-land-answers:
+    workflow: land
+    resource: land
+    capacity: 1
+    overlap: queue
+    asks_settled:
+      workflow: land
+      settled: answered
+      option: land
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      land_on: { input: land_on }
+      answers: { item: answers }
+      change: { result: /change }
+      noticed: { result: /noticed }
+  stage-build-after-land-answers:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: land
+      settled: answered
+      option: [send-back, other]
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+  # After the merge: the landed stage reads whether the branch is still sound
+  # (`order-after-landed` above starts a fix when it is not), and the discoveries drain
+  # starts with what the checks noticed, which the gate and the land stage carried in
+  # their results. It drains here and not at host ready, so nothing is filed for a change
+  # that never merges.
+  landed-after-land:
+    workflow: landed
+    resource: landed
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: landed
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+  # After the merge, the work-left check reads whether the issue the item was ordered from is
+  # still open (remaining.yaml): a change that only refers to its issue leaves it open, and
+  # the item is not done while the issue holds work for it. `next` starts planning again on
+  # the item with the next change the plan or a ruling named; `ask` leaves an ask naming the
+  # open issue and what remains, and `continue` on it starts planning with the answer.
+  remaining-after-land:
+    workflow: remaining
+    resource: remaining
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: landed
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      answers: { item: answers }
+  plan-after-remaining:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: remaining
+      outcome: next
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  plan-after-remaining-answers:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: remaining
+      settled: answered
+      option: continue
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  discoveries-after-land:
+    workflow: discoveries
+    resource: discoveries
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: landed
+    inputs:
+      discoveries: { result: /noticed }
+  # A work order whose members are all done. The order-done stage starts on every item a
+  # member is part of, each time a member ends in a way that can finish it: its change
+  # landed, the close step dropped it, sent it back to shaping or found nothing to change, or it was dropped while it waited or on its plan's ask. The engine does
+  # not count the members: the stage reads the work order's state from its item, does
+  # nothing while a member is open, and reports once when none is. It observes the item,
+  # so a run that finds a member open shows nowhere. A member ended by hand
+  # (`archon item end`) starts nothing: start the stage on the order's item then.
+  order-done-after-member-landed:
+    workflow: order-done
+    resource: order-done
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: land
+      outcome: landed
+      linked: { kind: part_of, holder: to }
+    inputs:
+      member: { item: key }
+  order-done-after-member-closed:
+    workflow: order-done
+    resource: order-done
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: close
+      outcome: [dropped, reshape, already_holds]
+      linked: { kind: part_of, holder: to }
+    inputs:
+      member: { item: key }
+  order-done-after-member-dropped:
+    workflow: order-done
+    resource: order-done
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: link
+      outcome: dropped
+      linked: { kind: part_of, holder: to }
+    inputs:
+      member: { item: key }
+  # An operator dropped the member on its plan's ask.
+  order-done-after-member-plan-dropped:
+    workflow: order-done
+    resource: order-done
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: plan
+      outcome: dropped
+      linked: { kind: part_of, holder: to }
+    inputs:
+      member: { item: key }
+  # A member that was itself cut into members is done when its own report is written, and
+  # that is what tells the order it is part of.
+  order-done-after-member-reported:
+    workflow: order-done
+    resource: order-done
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: order-done
+      outcome: reported
+      linked: { kind: part_of, holder: to }
+    inputs:
+      member: { item: key }
+  # Members that landed together on a branch of their own: the stage proposed that branch
+  # against the project's base branch, and the change goes to the land gate like any ready
+  # change, with the base branch as the branch it lands on. Every other stage reads where it
+  # lands from `$BASE_BRANCH`, which the engine sets from the item's recorded landing branch;
+  # on the work order's item that is the shared branch, so this one start, and the land
+  # starts after the gate, carry `land_on`. From there the gate's and the
+  # land stage's own bindings apply, on the work order's item.
+  landgate-after-order-done:
+    workflow: landgate
+    resource: landgate
+    capacity: 3
+    overlap: queue
+    run_ended:
+      workflow: order-done
+      outcome: proposed
+    inputs:
+      item: { result: /report }
+      land_on: { result: /land_on }
+      answers: { item: answers }
+      change: { result: /change }
+      delivered: { result: "" }
+  # Asks. Every ask a delivery stage leaves offers the options its workflow declares
+  # (`returns.options`), and the one chosen decides what starts: `send-back` the builder
+  # with the answer, then the checks; `one-more-round` (check and host asks) the builder
+  # with what was returned, then one more check round or host read; `replan` planning;
+  # `take-as-is` the next stage with the change as it is, which is the checks after a build
+  # ask, the host round after a check ask and the land gate after a host ask; `drop` and `reshape` the close
+  # step, which closes the change without merging or leaves it open as a draft, with the
+  # operator's answer written on it. A start an operator's answer causes counts under no
+  # limit, so it is never refused.
+  # (The land gate's and the land stage's asks have their own set; see Landing above.)
+  stage-build-after-build-answers:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-build
+      settled: answered
+      option: [send-back, other]
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      next: { input: next }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+  # A builder can ask before any check has read the change, so approving its question never
+  # skips them.
+  stage-check-after-build-as-is:
+    workflow: stage-check
+    resource: stage-check
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-build
+      settled: answered
+      option: take-as-is
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      returned_before: { result: /returned }
+      builder_reply: { result: /reply }
+      description: { result: /description }
+  plan-after-stage-build-replan:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: stage-build
+      settled: answered
+      option: replan
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  stage-build-after-check-answers:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-check
+      settled: answered
+      option: [send-back, one-more-round, other]
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+  stage-host-after-check-as-is:
+    workflow: stage-host
+    resource: stage-host
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-check
+      settled: answered
+      option: take-as-is
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      answers: { item: answers }
+  plan-after-stage-check-replan:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: stage-check
+      settled: answered
+      option: replan
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  # After a host ask, an operator's `send-back` may change anything, so the checks look at
+  # it again; `one-more-round` is one more host fix and goes straight back to the host.
+  stage-build-after-host-answers:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-host
+      settled: answered
+      option: [send-back, other]
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+  stage-build-after-host-one-more:
+    workflow: stage-build
+    resource: stage-build
+    capacity: 5
+    overlap: queue
+    asks_settled:
+      workflow: stage-host
+      settled: answered
+      option: one-more-round
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      change: { result: /change }
+      returned: { result: /returned }
+      answers: { item: answers }
+      next: host
+  landgate-after-host-as-is:
+    workflow: landgate
+    resource: landgate
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: stage-host
+      settled: answered
+      option: take-as-is
+      checkout: asking-run
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      change: { result: /change }
+      delivered: { result: "" }
+  plan-after-stage-host-replan:
+    workflow: plan
+    resource: plan
+    capacity: 3
+    overlap: queue
+    asks_settled:
+      workflow: stage-host
+      settled: answered
+      option: replan
+    inputs:
+      item: { input: item }
+      answers: { item: answers }
+      sent_back: { result: "" }
+  # The builder showed that what the item asks for already holds: the close step says so on the
+  # issue, with the evidence, closes the issue and ends the item. No check runs and nobody is asked.
+  close-after-build-holds:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    run_ended:
+      workflow: stage-build
+      outcome: already_holds
+    inputs:
+      asked: { result: "" }
+  # An operator's `drop` or `reshape` on any stage's ask starts the close step on the item.
+  close-after-build-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: stage-build
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      change: { result: /change }
+      answers: { answers: true }
+      asked: { result: "" }
+  close-after-check-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: stage-check
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      change: { result: /change }
+      answers: { answers: true }
+      asked: { result: "" }
+  close-after-host-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: stage-host
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      change: { result: /change }
+      answers: { answers: true }
+      asked: { result: "" }
+  close-after-landgate-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: landgate
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      change: { result: /change }
+      answers: { answers: true }
+      asked: { result: "" }
+  close-after-land-answers:
+    workflow: close
+    resource: close
+    capacity: 2
+    overlap: queue
+    asks_settled:
+      workflow: land
+      settled: answered
+      option: [drop, reshape]
+    inputs:
+      change: { result: /change }
+      answers: { answers: true }
+      asked: { result: "" }
+
+  # Complexity, since 2026-11-25: how complex an item is to get right, judged at triage. Later
+  # asks on the item show it; it starts nothing and changes nothing. (A second judgment after
+  # each build was dropped the same day: it said `involved` for nearly every change.)
+  # It runs as its own workflow so a failure in it can never fail the stage it watches. The
+  # endings it starts on always start another stage too, so starting it never hides an item
+  # that stopped. `overlap: skip`: a skipped start is a missed measurement and nothing more.
+  complexity-after-triage:
+    workflow: complexity
+    resource: complexity
+    capacity: 2
+    overlap: skip
+    run_ended:
+      workflow: triage
+      outcome: [build, narrow]
+    inputs:
+      item: { input: item }
+  # The cut-review shadow, since 2026-12-05: a second agent reads each split's cut against
+  # the split rule and records a verdict per member. It runs as its own observing workflow,
+  # like complexity, so a failure in it can never fail the split or change what it started.
+  cut-review-after-split:
+    workflow: cut-review
+    resource: cut-review
+    capacity: 2
+    overlap: skip
+    run_ended:
+      workflow: split
+      outcome: [whole, whole_ask, split, split_ask, waiting]
+    inputs:
+      item: { input: item }

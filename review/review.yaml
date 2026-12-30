@@ -1,0 +1,107 @@
+name: review
+description: |
+  Review one built change against its item, in a checkout of its commit, and
+  decide whether it should land. Changes nothing in the change.
+
+model: ['@reviewer', large]
+
+inputs:
+  item:
+    description: The work item as text.
+  answers:
+    default: "None."
+    description: Decisions an operator already made on this item.
+  base:
+    description: The commit the change was built on.
+  review_policy:
+    default: ""
+    description: The pack setting of the same name, declared here so a workflow that includes this stage can pass it through.
+  returned_before:
+    default: "Nothing. This is the first time this change is checked."
+    description: What the checks returned the last time this change was checked.
+  builder_reply:
+    default: "Nothing."
+    description: What the builder says it did about what was returned.
+  scope:
+    default: "Read the whole change. When the factory's report from an earlier round names the commit it checked, read what changed since that commit first, and the rest only where that changes what it means."
+    description: What this round reads, from the check stage's `scope` step. A later round reads only what changed since the commit the previous round reviewed.
+  description:
+    default: "None was given: the item is the change's own description."
+    description: The change's description as the builder last gave it, with its `## Proof` section, one proof for each acceptance line of the item.
+
+returns: { node: review, outcome: outcome }
+
+nodes:
+  - id: review
+    display: { label: Code review }
+    command: review
+    # An answer that still fails its schema after the provider's own corrections gets one
+    # fresh attempt instead of failing the whole stage. `schema_unmet` retries that and the
+    # transient failures, and not an unknown failure, which is how Claude and Codex report a
+    # reply cut off at the output limit.
+    retry: { max_attempts: 2, on_error: schema_unmet }
+    asks: true
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        outcome: { type: string, enum: [approve, return, replan, ask] }
+        summary: { type: string, description: 'For a maintainer deciding whether to land it, who reads only this. First sentence: the decision. Then what must change, or what makes it safe to land. Three or four sentences.' }
+        item_lines:
+          type: array
+          description: 'One entry for each thing the item asks for: an outcome, something that must hold, an acceptance line.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              line: { type: string, description: 'What the item asks for, in its words.' }
+              verdict: { type: string, enum: [met, not_met, not_checked] }
+              how: { type: string, description: 'How you know: the builder''s proof and whether it proves the line, or what you ran or read in its place. Or why it was not checked.' }
+              evidence: { type: string, enum: [ran, read, none] }
+            required: [line, verdict, how, evidence]
+        findings:
+          type: array
+          description: 'With return or replan: each thing that must change. Empty otherwise.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              what: { type: string }
+              where: { type: string }
+              disagrees_with: { type: string, description: 'The other side: what the changed code now disagrees with, and where. Empty when the fault is within the changed lines.' }
+              evidence: { type: string, description: 'What you ran or read, and what it showed.' }
+              evidence_kind: { type: string, enum: [ran, read] }
+              cost_to_leave: { type: string }
+              met_in: { type: string, description: 'For a fault in behaviour, as the review policy describes them: where its case occurs, by path, command or quote; both places of a seam; or the severe harm you saw. When you looked and found none of these, it is a note, not a finding. Empty for any other finding.' }
+              if_wrong: { type: string, description: 'What you would expect to see if this finding is wrong, for example the same fault on the base commit, and whether you looked.' }
+            required: [what, where, disagrees_with, evidence, evidence_kind, cost_to_leave, met_in, if_wrong]
+        noticed:
+          type: array
+          description: 'Things wrong or odd that this change did not cause. Each is a report for the project, not a finding against the change.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              what: { type: string }
+              where: { type: string }
+              kind: { type: string, enum: [defect, odd] }
+            required: [what, where, kind]
+        checked:
+          type: array
+          items: { type: string }
+          description: 'Each thing you ran or read to decide, and what it showed.'
+        reaches: { type: string, description: 'Which callers and other ways in reach what this change adds or alters, and what you saw there. Trial from 2026-11-16.' }
+        nearest_case: { type: string, description: 'The nearest case the item did not name, and what the change does in it. Empty when something was returned before. Trial from 2026-11-16.' }
+        least_sure:
+          type: string
+          description: 'The part of this change you are least sure of, and what you did about it. Answer it on an approve too.'
+        safety_net:
+          type: string
+          description: "If you missed something in this change, what in the project's own checks would catch it: a test, a type, a lint or structural (AST) rule, a check in CI. Name what exists and whether it was run on this change. Where nothing would catch a mistake of this kind, say so and name the check that would; that is a suggestion for the project, not a finding against the change."
+        not_checked:
+          type: array
+          items: { type: string }
+          description: 'Each thing a maintainer would expect you to have run or read that you did not, and why: a suite, a platform, a check the project requires before a change is proposed. Empty when there is none.'
+        notes: { type: string, description: 'Anything worth saying that has no field here: doubts, things noticed.' }
+        for_next: { type: string, description: 'Anything the engineer who fixes what you returned, or the maintainer who lands it needs from you that has no field here. Write it to them.' }
+      required: [outcome, summary, item_lines, findings, noticed, checked, reaches, nearest_case, least_sure, safety_net, not_checked, notes, for_next]

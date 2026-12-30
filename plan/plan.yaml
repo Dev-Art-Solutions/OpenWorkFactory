@@ -1,0 +1,118 @@
+name: plan
+description: |
+  Plan one work item: the ways it could be built, a recommendation, and the plan for a builder. Reads the project, changes nothing.
+
+model: ['@planner', large]
+
+inputs:
+  ordered:
+    result_of: order
+    description: What the item's last order returned. Its `issue` is the issue the item was ordered from, where the order showed that the item is in work.
+  item:
+    description: The work item as text.
+  judgment:
+    result_of: triage
+    description: What triage concluded about the item. Read from the item when the start does not pass it.
+  split:
+    result_of: split
+    description: What the split stage returned when it kept the item whole, with any remainder it kept for later. Null when the item was never split.
+  answers:
+    default: "None."
+    description: Decisions an operator already made on this item.
+  link:
+    result_of: link
+    description: What the link stage concluded about the item, its links and what it waited on. Null when the item never passed it.
+  earlier:
+    result_of: plan
+    description: What the last plan run on this item returned. Null on the first.
+  sent_back:
+    default: "Nothing."
+    description: What the build, check or host run that sent this item back to planning ended with, as its result, when it did so by itself or an operator answered `replan` on its ask; or the work-left check's result, when a change of the item landed and its issue still holds work for it.
+
+# The engine defines the `asks` property, adds it to the plan node's output and opens what a
+# completed run leaves there on the item. So the node below does not declare it.
+# A plan that ends `stop` shows the item as stopped in attention, with `stop` as the reason.
+# `ends`: `dropped` finishes the item, when an operator's answer on the plan's ask said to
+# drop it. Its reason is in `stop` too.
+returns: { node: plan, outcome: outcome, asks: asks, ends: [dropped], summary: stop }
+
+display:
+  label: Plan
+  short: Plans how to build it
+  blurb: Works out how to build the item and writes the plan down.
+  outcomes:
+    ask: { label: asked you, story: Plan asked you before writing the approach }
+    planned: { label: planned, story: Plan wrote the approach }
+    stop: { label: Stopped at planning, story: Plan stopped it }
+    dropped: { label: dropped by you, story: Your answer on the plan's ask dropped the item }
+  phases:
+    - label: Plan
+      cards:
+        - { title: Plan, text: Works out how to build the item and writes the plan down, icon: clipboard-list, kind: agent, covers: [plan] }
+    - label: Say why
+      cards:
+        - { title: Say why, text: "When you dropped the item, says on its issue what was decided and why", icon: message-square, kind: agent, covers: [say__explain] }
+
+nodes:
+  - id: plan
+    display: { label: Writes the plan }
+    command: plan
+    mutates_checkout: false
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        outcome: { type: string, enum: [planned, ask, stop, dropped] }
+        options:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              name: { type: string, description: 'smallest, complete, or a short name for a different way.' }
+              does: { type: string }
+              builds_on: { type: string, description: 'What already exists in the project that it uses.' }
+              size: { type: string, enum: [xs, s, m, l, xl], description: 'How far it reaches. xs: one place, a function or a file and its test. s: one part, a few files in one component. m: several parts of one area that have to change together. l: crosses areas, or changes something others depend on, such as a stored format, a public shape or a contract. xl: a new part of the system.' }
+              cost: { type: string, description: 'What choosing it costs.' }
+            required: [name, does, builds_on, size, cost]
+        recommend: { type: string, description: 'The name of the option you recommend, or none.' }
+        why: { type: string, description: 'One line: why this one.' }
+        plan: { type: string, description: 'The plan for a builder. Empty when there is none.' }
+        proves:
+          type: array
+          items: { type: string }
+          description: 'For each thing the item asks for, how the change will be shown to do it.'
+        reaches: { type: string, description: 'Who or what is meant to see or use the outcome, through which path, and what would show that it arrives there.' }
+        carried_by: { type: string, description: 'The existing primitive or owner that carries the outcome, where it lives, and why the change extends it and does not add beside it. Or: that nothing carries it, what you looked at, and where the new thing belongs.' }
+        owners:
+          type: array
+          description: 'Each fact the change creates or moves, the one place that owns it, and every place that reads it. Empty when the change creates or moves none.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              fact: { type: string, description: 'The fact: an identity, a path, a key, a resolved value, a decision.' }
+              owner: { type: string, description: 'The one place that decides or computes it, by file and symbol.' }
+              readers: { type: array, items: { type: string }, description: 'Every place that reads it, by file and symbol, each taking it from the owner.' }
+            required: [fact, owner, readers]
+        disappears: { type: string, description: 'What the change removes or makes unnecessary: a branch, a guard, a copy of a rule, a special case, a superseded path. Nothing, when it only adds, with why no smaller shape exists.' }
+        not_doing:
+          type: array
+          items: { type: string }
+          description: 'Each thing next to the item that the change leaves alone, one a line, with why when it is not plain. Empty when nothing is near enough to tempt.'
+        stop: { type: string, description: 'Why it cannot be planned, and what has to happen first; or, when dropped, the decision that ended the item. Empty otherwise.' }
+        notes: { type: string, description: 'Anything worth saying that has no field here: caveats, doubts, things noticed.' }
+        for_next: { type: string, description: 'Anything the engineer who builds this needs from you that has no field here. Write it to them.' }
+      required: [outcome, options, recommend, why, plan, proves, reaches, carried_by, owners, disappears, not_doing, stop, notes, for_next]
+
+  # An operator dropped the item: its issue says why. The run ends the item only when it
+  # completes, so after the comment is written.
+  - id: say
+    include: say-why
+    depends_on: [plan]
+    when: "$plan.output.outcome == 'dropped'"
+    with:
+      decided: $plan.output
+      answers: $INPUTS.answers
+      asked: $INPUTS.earlier
+      ordered: $INPUTS.ordered

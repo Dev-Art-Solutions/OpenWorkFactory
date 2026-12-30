@@ -1,0 +1,1196 @@
+// @archon-test-isolated
+/**
+ * The item commands against a real SQLite store, in-process: `workflow run --item` and
+ * `--supersedes`, `workflow runs --item` and `--item-of` with the rulings they carry,
+ * the merge record an applied forge `pr.merge` writes,
+ * and `workflow items`. The store's conformance tests prove what is recorded; these prove
+ * each command's request, refusal codes and JSON and text output. Links are set up with
+ * `archon link record`, whose own proof is the operation conformance suite.
+ * Which item a trigger start lands on needs detached runs and stays in the trigger spec; a
+ * hand start cut from an item's landing branch is in `workflow-item-landing-base`.
+ */
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { WorkflowHost } from '@archon/core/workflows/host-store';
+import { removeTempTree } from '@archon/paths/test-utils';
+import { heldRunOf } from '@archon/workflows/attention-queue';
+import { type AttentionStreamLine, watchAttentionQueue } from '@archon/workflows/attention-watch';
+import { itemReadSchema } from '@archon/workflows/item-read';
+import { itemWindowSchema } from '@archon/workflows/item-window';
+import { itemStoppedMetadata } from '@archon/workflows/schemas/run-metadata';
+import { RUN_ENDED_SOURCE_ACTOR } from '@archon/workflows/schemas/resource-start';
+import {
+  type CommandOutput,
+  captureWorkflowCommand,
+  captureWorkflowCommandOutput,
+} from '../test-support/command';
+import { usageEvents } from '../test-support/usage-fixtures';
+import * as workflowScope from '../workflow-scope';
+import { recordRunChange, recordRunMerge } from './forge-merge-record';
+import { workflowItemsCommand } from './workflow-items';
+import { workflowRunsCommand } from './workflow-query';
+import { operatorOperationCommand } from './operator-operations';
+import { workflowAttentionCommand } from './workflow-attention';
+import { registerLocalProject } from '@archon/core/handlers/register-local-project';
+import { route, runRoute } from '../test-support/cli-route';
+import { settle } from '../test-support/in-process-executor';
+import { readArchonDb, writeArchonDb } from '../test-support/archon-db';
+
+const scopeSpy = spyOn(workflowScope, 'readChatProjectScope').mockReturnValue(undefined);
+// A suite run inside a workflow node inherits its run identity; the commands must not act
+// as that node's caller.
+const callerEnv: NodeJS.ProcessEnv = {
+  WORKFLOW_ID: '',
+  ARCHON_NODE_EXECUTION: '',
+};
+const savedEnv = Object.fromEntries(Object.keys(callerEnv).map(key => [key, process.env[key]]));
+
+let root = '';
+let projectRoot = '';
+let archonHome = '';
+
+let seeded = '';
+const PROJECT = 'item-commands';
+
+// The project is registered as `archon project add` does, and one real `workflow run --item`
+// puts a run on item-1; the other runs are store rows, because what the store records for an item is
+// proved by its conformance tests and a full workflow costs seconds on a slow runner. It
+// happens once. Each test then starts from a copy of the seeded state at the same path,
+// because the database and the workspace link record absolute paths.
+beforeAll(async () => {
+  Object.assign(process.env, callerEnv);
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'archon-item-commands-')));
+  seeded = realpathSync(mkdtempSync(join(tmpdir(), 'archon-item-commands-seed-')));
+  projectRoot = join(root, 'project');
+  archonHome = join(root, 'home');
+  mkdirSync(join(projectRoot, '.archon', 'workflows'), { recursive: true });
+  writeFileSync(
+    join(projectRoot, '.archon', 'workflows', 'item-proof.yaml'),
+    'name: item-proof\ndescription: item proof.\nmutates_checkout: false\nnodes:\n  - id: done\n    bash: echo done\n'
+  );
+  const init = Bun.spawnSync(['git', 'init', '-q'], { cwd: projectRoot });
+  expect(init.exitCode).toBe(0);
+  const added = await captureWorkflowCommand(archonHome, async host => {
+    const registered = await registerLocalProject(host.records.codebases, {
+      path: projectRoot,
+      name: PROJECT,
+    });
+    if (registered.status !== 'registered') throw new Error('project add refused');
+  });
+  expect(added.status, added.stderr).toBe(0);
+  // Every test reads these: two runs on item-1, one on item-2 and one with no item.
+  await start('item-proof', '--item', 'item-1');
+  await seedRuns(['item-1', 'item-2', undefined]);
+  copyTree(root, seeded);
+});
+
+afterAll(async () => {
+  await removeTempTree(root);
+  await removeTempTree(seeded);
+  scopeSpy.mockRestore();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) Reflect.deleteProperty(process.env, key);
+    else process.env[key] = value;
+  }
+});
+
+// Each test gets its own copy of the seeded project and database, so no test reads what
+// another wrote and the order they run in cannot change a result.
+beforeEach(async () => {
+  await removeTempTree(root);
+  // removeTempTree only warns when removal fails; copying over a leftover tree would keep
+  // what the last test wrote.
+  if (existsSync(root)) throw new Error(`Could not clear the previous test's state at ${root}`);
+  copyTree(seeded, root);
+});
+
+/**
+ * Copies a fixture tree, links included. Registration links the project source with a
+ * junction on Windows, which needs no privilege; `cpSync` recreates a link as a symbolic
+ * link, which needs Developer Mode there. So links are skipped by the copy and made again
+ * afterwards, a directory link as a junction on Windows, once the tree they point into exists.
+ */
+function copyTree(from: string, to: string): void {
+  const links: [string, string][] = [];
+  cpSync(from, to, {
+    recursive: true,
+    filter: (source, destination) => {
+      if (!lstatSync(source).isSymbolicLink()) return true;
+      links.push([source, destination]);
+      return false;
+    },
+  });
+  for (const [source, destination] of links) {
+    const directory = statSync(source).isDirectory();
+    symlinkSync(
+      readlinkSync(source),
+      destination,
+      directory ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file'
+    );
+  }
+}
+
+/** One command in-process; its exit code, stdout (console and JSON lines) and stderr. */
+function invoke(command: (host: WorkflowHost) => Promise<number | void>): Promise<CommandOutput> {
+  return captureWorkflowCommandOutput(archonHome, command);
+}
+
+/** The JSON a command printed, after asserting it exited 0. */
+function succeeded(result: { exitCode: number; stdout: string; stderr: string }): unknown {
+  expect(result.exitCode, result.stderr || result.stdout).toBe(0);
+  return JSON.parse(result.stdout) as unknown;
+}
+
+/** `archon item merge-record` on `item` of the seeded project, as an operator records it by hand. */
+function mergeRecord(item: string, merge: { change: string; at: string; commit?: string }) {
+  return invoke(async host => {
+    const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+    if (!codebase) throw new Error('The project is not registered');
+    return operatorOperationCommand(
+      host,
+      'itemMergeRecord',
+      { project: codebase.id, item, ...merge },
+      true,
+      callerEnv
+    );
+  });
+}
+
+async function readJson(command: (host: WorkflowHost) => Promise<number | void>) {
+  return succeeded(await invoke(command));
+}
+
+/** Record a link between items of the spec's project, as `archon link record` does. */
+function linkItems(link: { item: string; kind: string; to: string }): Promise<CommandOutput> {
+  return invoke(async host => {
+    const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+    if (!codebase) throw new Error('The project is not registered');
+    return operatorOperationCommand(
+      host,
+      'linkRecord',
+      { project: codebase.id, ...link },
+      true,
+      callerEnv
+    );
+  });
+}
+
+/**
+ * `workflow run --workflow <workflow> --project <the project> --no-worktree --no-follow
+ * <flags>`, then its admitted start run here as its `trigger execute` owner would, to exit 0.
+ */
+async function start(workflow: string, ...flags: string[]): Promise<void> {
+  const env = { ...callerEnv, DATABASE_URL: '', ARCHON_HOME: archonHome };
+  const started = await runRoute(env, projectRoot, route.run, [
+    ...['workflow', 'run', '--workflow', workflow, '--project', PROJECT],
+    ...['--message', 'go', '--no-worktree', '--no-follow', ...flags],
+  ]);
+  expect(started.exitCode, started.stderr || started.stdout).toBe(0);
+  for (const ran of await settle(env, projectRoot))
+    expect(ran.exitCode, ran.stderr || ran.stdout).toBe(0);
+}
+
+/** Completed runs of `item-proof` in the registered project, written straight to the store. */
+async function seedRuns(itemKeys: readonly (string | undefined)[]): Promise<void> {
+  const result = await captureWorkflowCommand(archonHome, async host => {
+    const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+    if (!codebase) throw new Error('The project is not registered');
+    for (const item_key of itemKeys) {
+      const mixed = item_key === 'item-2';
+      const seeded = await host.deps.store.createWorkflowRun({
+        workflow_name: 'item-proof',
+        user_message: 'go',
+        codebase_id: codebase.id,
+        working_path: projectRoot,
+        item_key,
+        metadata: { total_cost_usd: mixed ? 0.25 : 0.5, total_tokens_in: 8, total_tokens_out: 4 },
+      });
+      await host.deps.store.claimPendingWorkflowRun(seeded.id, projectRoot);
+      for (const event of usageEvents(seeded.id, mixed))
+        await host.deps.store.persistWorkflowEvent(event);
+      await host.deps.store.completeWorkflowRun(seeded.id, { duration_ms: 1 });
+    }
+  });
+  expect(result.status, result.stderr).toBe(0);
+}
+
+const readItemJson = async (key: string) =>
+  itemReadSchema.parse(
+    await readJson(host => workflowRunsCommand(host, projectRoot, { item: key, json: true }))
+  );
+
+function rows<T>(sql: string): T[] {
+  return readArchonDb(archonHome, db => db.query<T, []>(sql).all());
+}
+
+const runsWithItems = () =>
+  rows<{ id: string; status: string; item_key: string | null; continues: string | null }>(
+    `SELECT r.id, r.status, i.key AS item_key, r.adopted_from_run_id AS continues
+       FROM remote_agent_workflow_runs r LEFT JOIN remote_agent_items i ON i.id = r.item_id
+      ORDER BY r.rowid`
+  );
+
+// The commands write to process-wide stdout, environment and registries, so each test is
+// `test.serial`: it must not run beside another, even under `--concurrent`. (In Bun 1.4.5
+// `describe.serial` does not hold its tests back under `--concurrent`; `test.serial` does.)
+test.serial(
+  'workflow run --item puts a run on the item, and the item read lists its runs',
+  async () => {
+    const all = runsWithItems();
+    expect(all.map(row => row.status)).toEqual([
+      'completed',
+      'completed',
+      'completed',
+      'completed',
+    ]);
+    expect(all.map(row => row.item_key)).toEqual(['item-1', 'item-1', 'item-2', null]);
+    // One row per item; the run with no item added none.
+    expect(rows<{ key: string }>('SELECT key FROM remote_agent_items ORDER BY key')).toEqual([
+      { key: 'item-1' },
+      { key: 'item-2' },
+    ]);
+
+    const read = await readItemJson('item-1');
+    expect(read.item.key).toBe('item-1');
+    expect(read.runs.map(entry => entry.id).sort()).toEqual(
+      all
+        .filter(row => row.item_key === 'item-1')
+        .map(row => row.id)
+        .sort()
+    );
+    expect(read.runs.every(entry => entry.status === 'completed')).toBe(true);
+    const text = await invoke(host => workflowRunsCommand(host, projectRoot, { item: 'item-1' }));
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout).toContain('Item item-1');
+    // The item's spend prints in the text read, not only in its JSON.
+    expect(text.stdout).toContain('Usage: cost $0.5');
+
+    // A key nothing named is refused; an item named with no run yet reads as one.
+    const unknown = await invoke(host =>
+      workflowRunsCommand(host, projectRoot, { item: 'item-9', json: true })
+    );
+    expect(unknown.exitCode).toBe(1);
+    expect(JSON.parse(unknown.stdout)).toEqual({
+      ok: false,
+      error: 'not_found',
+      item: 'item-9',
+      refused: [],
+    });
+    const textUnknown = await invoke(host =>
+      workflowRunsCommand(host, projectRoot, { item: 'item-9' })
+    );
+    expect(textUnknown.exitCode).toBe(1);
+
+    // An accepted start writes its item, so the item reads while a hold keeps its first start.
+    const hold = (name: 'holdSet' | 'holdWithdraw') =>
+      invoke(host => operatorOperationCommand(host, name, { project: PROJECT }, true, callerEnv));
+    succeeded(await hold('holdSet'));
+    const receiptId = await unpreparedStart('item-8', {
+      cwd: projectRoot,
+      workflowName: 'triage',
+    });
+    expect(await readItemJson('item-8')).toMatchObject({
+      standing: { runId: null, state: 'queued' },
+      held: [{ receiptId, workflow: 'triage' }],
+    });
+    const heldText = await invoke(host =>
+      workflowRunsCommand(host, projectRoot, { item: 'item-8' })
+    );
+    expect(heldText.exitCode).toBe(0);
+    expect(heldText.stdout).toContain(receiptId);
+    succeeded(await hold('holdWithdraw'));
+
+    // Refused in preparation, it stops the item and is its question.
+    await invoke(async ({ deps: { store } }) => {
+      const identity = { receiptId, bindingId: 'triage', ownerId: crypto.randomUUID() };
+      expect(await store.claimStartBindingPreparation(identity)).toBe(true);
+      await store.failStartBindingPreparation({
+        ...identity,
+        error: 'launch_preparation_failed',
+        refusal: 'no_default_provider',
+      });
+    });
+    expect(await readItemJson('item-8')).toMatchObject({
+      standing: { runId: null, state: 'stopped' },
+      runs: [],
+      questions: [
+        { kind: 'refused_start', start: { itemKey: 'item-8', reason: 'no_default_provider' } },
+      ],
+    });
+
+    // One refused before it was accepted writes no item, and names the key all the same.
+    await invoke(async host => {
+      const receiptId = crypto.randomUUID();
+      await host.deps.store.acceptStartReceipt({
+        receipt: {
+          id: receiptId,
+          sourceInstanceId: 'source',
+          deliveryId: null,
+          contentDigest: receiptId,
+          receivedAt: new Date().toISOString(),
+          occurredAt: null,
+          sourceActor: null,
+        },
+        outcome: 'unmatched',
+        reason: 'the event maps no ref',
+        bindings: [],
+        evaluatedBindings: [
+          {
+            bindingId: 'triage',
+            bindingRevision: null,
+            status: 'rejected',
+            reason: 'the event maps no ref',
+            itemKey: 'item-7',
+            intent: {
+              bindingId: 'triage',
+              bindingRevision: null,
+              hostId: 'host',
+              runAsUserId: 'operator',
+              resource: 'pool',
+              overlap: 'queue',
+              launch: {
+                cwd: projectRoot,
+                workflowName: 'triage',
+                inputs: {},
+                isolation: { kind: 'in-place' },
+              },
+            },
+          },
+        ],
+      });
+    });
+    const refusedJson = await invoke(host =>
+      workflowRunsCommand(host, projectRoot, { item: 'item-7', json: true })
+    );
+    expect(refusedJson.exitCode).toBe(1);
+    expect(JSON.parse(refusedJson.stdout)).toMatchObject({
+      error: 'not_found',
+      refused: [
+        { kind: 'refused_start', start: { itemKey: 'item-7', reason: 'rejected_by_source' } },
+      ],
+    });
+    const refusedText = await invoke(host =>
+      workflowRunsCommand(host, projectRoot, { item: 'item-7' })
+    );
+    expect(refusedText.stderr).toContain('no accepted start has named it');
+    expect(refusedText.stderr).toContain('the event maps no ref');
+    writeArchonDb(archonHome, writable =>
+      writable.run(
+        "INSERT INTO remote_agent_items (project_key, key) SELECT project_key, 'item-3' FROM remote_agent_items WHERE key = 'item-1'"
+      )
+    );
+    expect(await readItemJson('item-3')).toMatchObject({
+      item: { key: 'item-3' },
+      runs: [],
+      queued: [],
+      questions: [],
+      answers: [],
+    });
+
+    // `--supersedes` and `--item` both reach the run the command creates. Which item a
+    // continuation lands on (inherited, named, or none) is the store's rule, proved in its
+    // conformance tests; `--adopt` writes the same `adopted_from_run_id` and needs a worktree.
+    const bare = all.find(row => row.item_key === null);
+    if (!bare) throw new Error('Expected a run with no item');
+    await start('item-proof', '--supersedes', bare.id, '--item', 'item-2');
+    expect(
+      runsWithItems()
+        .filter(row => row.continues !== null)
+        .map(({ continues, item_key }) => ({ continues, item_key }))
+    ).toEqual([{ continues: bare.id, item_key: 'item-2' }]);
+  }
+);
+
+/** A run of `item-proof` on `key`: still running, or ended at once, stopping the item or failed. */
+async function seedEnded(
+  key: string,
+  end: 'running' | 'stopped' | 'failed',
+  refusals: Parameters<typeof itemStoppedMetadata>[1] = {}
+): Promise<string> {
+  let id = '';
+  const result = await captureWorkflowCommand(archonHome, async host => {
+    const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+    if (!codebase) throw new Error('The project is not registered');
+    const seeded = await host.deps.store.createWorkflowRun({
+      workflow_name: 'item-proof',
+      user_message: 'go',
+      codebase_id: codebase.id,
+      working_path: projectRoot,
+      item_key: key,
+    });
+    id = seeded.id;
+    await host.deps.store.claimPendingWorkflowRun(seeded.id, projectRoot);
+    if (end === 'failed') await host.deps.store.failWorkflowRun(seeded.id, 'boom');
+    else if (end === 'stopped')
+      await host.deps.store.completeWorkflowRun(
+        seeded.id,
+        { duration_ms: 1 },
+        itemStoppedMetadata('Folded into another item.', refusals),
+        { outcome: { kind: 'enum', value: 'fold' } }
+      );
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return id;
+}
+
+test.serial(
+  'a run whose outcome finishes its item ends it: the item read says the engine ended it and why',
+  async () => {
+    writeFileSync(
+      join(projectRoot, '.archon', 'workflows', 'finish.yaml'),
+      `name: finish
+description: Close an item.
+mutates_checkout: false
+returns: { node: decide, outcome: outcome, ends: [close], summary: why }
+nodes:
+  - id: decide
+    bash: |
+      echo '{"outcome": "close", "why": "Fixed upstream."}'
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [close, again] }
+        why: { type: string }
+      required: [outcome, why]
+`
+    );
+    await start('finish', '--item', 'item-close');
+
+    const reason = "Workflow 'finish' ended the item with outcome 'close': Fixed upstream.";
+    expect((await readItemJson('item-close')).ended).toMatchObject({
+      reason,
+      via: 'engine',
+      by: null,
+      byProof: null,
+    });
+    const attention = succeeded(
+      await invoke(host =>
+        workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+      )
+    ) as { items: { item?: { key: string } }[] };
+    expect(attention.items.map(item => item.item?.key)).not.toContain('item-close');
+  }
+);
+
+test.serial('a run of an observing workflow leaves a stopped item listed as stopped', async () => {
+  const decide = (name: string, observes: boolean) =>
+    `name: ${name}
+description: ${name}
+mutates_checkout: false
+${observes ? 'observes: true\n' : ''}returns: { node: decide, outcome: outcome }
+nodes:
+  - id: decide
+    bash: |
+      echo '{"outcome": "not_ready"}'
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [not_ready, ready] }
+      required: [outcome]
+`;
+  const workflows = join(projectRoot, '.archon', 'workflows');
+  writeFileSync(join(workflows, 'review.yaml'), decide('review', false));
+  writeFileSync(join(workflows, 'shadow.yaml'), decide('shadow', true));
+  const stopsOnItem = async () => {
+    const read = await invoke(host =>
+      workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+    );
+    const items = (JSON.parse(read.stdout) as { items: { kind: string; item?: { key: string } }[] })
+      .items;
+    return items.filter(item => item.kind === 'stopped' && item.item?.key === 'item-observed');
+  };
+  const runOn = (workflow: string) => start(workflow, '--item', 'item-observed');
+
+  // `not_ready` starts nothing and ends nothing, so the step stops its item.
+  await runOn('review');
+  expect(await stopsOnItem()).toHaveLength(1);
+  // The observing run on the item completes with the same quiet outcome; the stop stays.
+  await runOn('shadow');
+  expect(await stopsOnItem()).toMatchObject([{ stoppedIn: { workflow: 'review' } }]);
+});
+
+test.serial(
+  'item priority marks a work order and its members in the item read and attention',
+  async () => {
+    // A quiet outcome starts nothing and ends nothing, so the run stops its item.
+    writeFileSync(
+      join(projectRoot, '.archon', 'workflows', 'quiet.yaml'),
+      `name: quiet
+description: quiet
+mutates_checkout: false
+returns: { node: decide, outcome: outcome }
+nodes:
+  - id: decide
+    bash: |
+      echo '{"outcome": "not_ready"}'
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [not_ready] }
+      required: [outcome]
+`
+    );
+    await start('quiet', '--item', 'item-urgent');
+    const priority = (item: string, withdraw?: true) =>
+      invoke(async host => {
+        const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+        if (!codebase) throw new Error('The project is not registered');
+        return operatorOperationCommand(
+          host,
+          withdraw ? 'itemPriorityWithdraw' : 'itemPrioritySet',
+          { project: codebase.id, item },
+          true,
+          callerEnv
+        );
+      });
+    expect(succeeded(await priority('WO-urgent'))).toMatchObject({
+      priority: { own: true, inheritedFrom: [] },
+    });
+    succeeded(await linkItems({ item: 'item-urgent', kind: 'part_of', to: 'WO-urgent' }));
+    const workOrder = (await readItemJson('WO-urgent')).item;
+    expect((await readItemJson('item-urgent')).priority).toEqual({
+      own: false,
+      inheritedFrom: [workOrder],
+    });
+    const stopped = async () => {
+      const read = await invoke(host =>
+        workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+      );
+      return (
+        JSON.parse(read.stdout) as {
+          items: { kind: string; priority: boolean; item?: { key: string } }[];
+        }
+      ).items.find(item => item.kind === 'stopped' && item.item?.key === 'item-urgent');
+    };
+    expect((await stopped())?.priority).toBe(true);
+
+    // A member's own withdrawal leaves what the work order gives it.
+    expect(succeeded(await priority('item-urgent'))).toMatchObject({
+      priority: { own: true, inheritedFrom: [workOrder] },
+    });
+    expect(succeeded(await priority('item-urgent', true))).toMatchObject({
+      priority: { own: false, inheritedFrom: [workOrder] },
+    });
+    expect(succeeded(await priority('WO-urgent', true))).toMatchObject({ priority: null });
+    expect((await readItemJson('item-urgent')).priority).toBeNull();
+    expect((await stopped())?.priority).toBe(false);
+  }
+);
+
+test.serial(
+  "a workflow: child's pause carries its top-level run's item and priority, and the watch follows a change",
+  async () => {
+    const result = await captureWorkflowCommand(archonHome, async host => {
+      const { store } = host.deps;
+      const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+      if (!codebase) throw new Error('The project is not registered');
+      const parent = await store.createWorkflowRun({
+        workflow_name: 'item-proof',
+        user_message: 'go',
+        codebase_id: codebase.id,
+        working_path: projectRoot,
+        item_key: 'item-child',
+      });
+      await store.claimPendingWorkflowRun(parent.id, projectRoot);
+      const child = await store.createWorkflowRun({
+        workflow_name: 'child',
+        user_message: '',
+        parent_run_id: parent.id,
+      });
+      await store.claimPendingWorkflowRun(child.id);
+      await store.pauseWorkflowRunForWait(
+        child.id,
+        {
+          owner: 'node',
+          nodeId: 'gate',
+          kind: 'attention',
+          waitingSince: new Date().toISOString(),
+          message: 'Ship it?',
+          pauseId: `pause-${child.id}`,
+          form: 'approval',
+          labels: {},
+        },
+        { kind: 'started', stepName: 'gate' }
+      );
+      const item = await store.getItem((await store.getWorkflowRun(parent.id))?.item_id ?? '');
+      if (!item) throw new Error('The parent run is on no item');
+      const lines: AttentionStreamLine[] = [];
+      const childItem = () =>
+        [...lines]
+          .reverse()
+          .find(
+            (line): line is Extract<AttentionStreamLine, { type: 'attention' }> =>
+              line.type === 'attention' && heldRunOf(line.item)?.id === child.id
+          )?.item;
+      const watch = await watchAttentionQueue(
+        store,
+        { branchOf: async () => null },
+        line => {
+          lines.push(line);
+        },
+        { scope: { kind: 'all' }, pollIntervalMs: 5 }
+      );
+      try {
+        expect(childItem()).toMatchObject({ item: { key: 'item-child' }, priority: false });
+        // The write commits no run event; the watch still sends the item again.
+        await store.setItemPriority({ projectKey: item.projectKey, key: item.key });
+        for (let waited = 0; waited < 5000 && childItem()?.priority !== true; waited += 5)
+          await Bun.sleep(5);
+        expect(childItem()).toMatchObject({ item: { key: 'item-child' }, priority: true });
+      } finally {
+        await watch.close();
+      }
+    });
+    expect(result.status, result.stderr).toBe(0);
+  }
+);
+
+/** A binding start on `key` not yet prepared, as a fire or a run's end writes it; its receipt. */
+async function unpreparedStart(
+  key: string,
+  launch: { cwd: string; workflowName: string },
+  sourceActor: { source: string; id: string } | null = null
+): Promise<string> {
+  const receiptId = crypto.randomUUID();
+  const result = await captureWorkflowCommand(archonHome, async host => {
+    await host.deps.store.acceptStartReceipt({
+      receipt: {
+        id: receiptId,
+        sourceInstanceId: `start-${receiptId}`,
+        deliveryId: null,
+        contentDigest: receiptId,
+        receivedAt: new Date().toISOString(),
+        occurredAt: null,
+        sourceActor: sourceActor as never,
+        itemKey: key,
+      },
+      outcome: 'matched',
+      bindings: [
+        {
+          bindingId: launch.workflowName,
+          bindingRevision: null,
+          hostId: 'host',
+          runAsUserId: 'operator',
+          resource: 'pool',
+          overlap: 'queue',
+          launch: { ...launch, inputs: {}, isolation: { kind: 'in-place' } },
+        },
+      ],
+    });
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return receiptId;
+}
+
+/** `archon item end` on item `key` of the project, as `triage-agent`. */
+function endItem(key: string, reason: string) {
+  return invoke(async host => {
+    const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+    if (!codebase) throw new Error('The project is not registered');
+    return operatorOperationCommand(
+      host,
+      'itemEnd',
+      { project: codebase.id, item: key, reason, as: 'triage-agent' },
+      true,
+      callerEnv
+    );
+  });
+}
+
+test.serial(
+  'a start not yet prepared neither reopens an ended item nor refuses its end, as during a hold',
+  async () => {
+    const end = () => endItem('item-held', 'Done by hand.');
+    const stopped = await seedEnded('item-held', 'stopped');
+    succeeded(await end());
+    // What the install hold keeps waiting: a fire of an observing workflow onto the item.
+    await unpreparedStart('item-held', { cwd: projectRoot, workflowName: 'shadow' });
+
+    expect((await readItemJson('item-held')).ended).toMatchObject({ reason: 'Done by hand.' });
+    const attention = succeeded(
+      await invoke(host =>
+        workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+      )
+    ) as { items: { ref?: string }[] };
+    expect(attention.items.map(item => item.ref)).not.toContain(`stopped:${stopped}`);
+    succeeded(await end());
+  }
+);
+
+test.serial(
+  "a start not yet prepared that a run's end caused on its item holds that run's stop back",
+  async () => {
+    const stoppedRefs = async () =>
+      (
+        succeeded(
+          await invoke(host =>
+            workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+          )
+        ) as { items: { kind: string; ref: string }[] }
+      ).items.flatMap(item => (item.kind === 'stopped' ? [item.ref] : []));
+    const stopped = await seedEnded('item-next', 'stopped');
+    expect(await stoppedRefs()).toContain(`stopped:${stopped}`);
+    const endedBy = { source: RUN_ENDED_SOURCE_ACTOR, id: stopped };
+
+    // The same key launched from a checkout outside the item's project is another item.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere, { recursive: true });
+    await unpreparedStart('item-next', { cwd: elsewhere, workflowName: 'build' }, endedBy);
+    expect(await stoppedRefs()).toContain(`stopped:${stopped}`);
+
+    // In the item's project, the stage its end started has not been prepared: the stop waits.
+    await unpreparedStart('item-next', { cwd: projectRoot, workflowName: 'build' }, endedBy);
+    expect(await stoppedRefs()).not.toContain(`stopped:${stopped}`);
+  }
+);
+
+test.serial(
+  'an item that depends on an open item waits on it, and is listed as stopped once it ends',
+  async () => {
+    const stoppedRefs = async () =>
+      (
+        succeeded(
+          await invoke(host =>
+            workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+          )
+        ) as { items: { kind: string; ref: string }[] }
+      ).items.flatMap(item => (item.kind === 'stopped' ? [item.ref] : []));
+    const link = async (request: Parameters<typeof linkItems>[0]) =>
+      succeeded(await linkItems(request));
+    const waiting = await seedEnded('item-waiting', 'stopped');
+    // A stop that names a refused start waits on the blocker too: one dependency rule.
+    const refused = await seedEnded('item-refused', 'stopped', {
+      refused: [
+        {
+          receiptId: 'receipt-1',
+          bindingId: 'build',
+          workflow: 'build',
+          reason: 'inputs_unmapped',
+          refusedAt: '2026-11-26T10:00:00Z',
+        },
+      ],
+    });
+    await link({ item: 'item-waiting', kind: 'depends_on', to: 'item-blocker' });
+    await link({ item: 'item-refused', kind: 'depends_on', to: 'item-blocker' });
+    // The blocker is a work order whose member stays open after the blocker ends.
+    await link({ item: 'item-member', kind: 'part_of', to: 'item-blocker' });
+
+    expect((await readItemJson('item-waiting')).dependsOn).toMatchObject([
+      { item: { key: 'item-blocker' }, state: 'open' },
+    ]);
+    for (const [key, runId] of [
+      ['item-waiting', waiting],
+      ['item-refused', refused],
+    ] as const) {
+      expect(await stoppedRefs()).not.toContain(`stopped:${runId}`);
+      expect((await readItemJson(key)).standing).toMatchObject({ state: 'waiting' });
+    }
+
+    // The blocker is ended and nothing starts on the waiting item: it is stopped again.
+    succeeded(await endItem('item-blocker', 'Nothing more on the blocker.'));
+    expect((await readItemJson('item-blocker')).workOrder).toMatchObject({ state: 'open' });
+    expect((await readItemJson('item-waiting')).dependsOn).toMatchObject([{ state: 'ended' }]);
+    expect(await stoppedRefs()).toContain(`stopped:${waiting}`);
+    expect(await stoppedRefs()).toContain(`stopped:${refused}`);
+    // Standing reads the same rule as attention (`waitsOn`): an operator's end on the blocker
+    // releases the item, and nothing moves it now but a decision.
+    expect((await readItemJson('item-waiting')).standing).toMatchObject({ state: 'stopped' });
+  }
+);
+
+test.serial(
+  'workflow cancel and abandon by item leave the item stopped: a run cancel decides nothing about it',
+  async () => {
+    const pending = async (key: string) => {
+      let id = '';
+      const result = await captureWorkflowCommand(archonHome, async host => {
+        const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+        if (!codebase) throw new Error('The project is not registered');
+        id = (
+          await host.deps.store.createWorkflowRun({
+            workflow_name: 'item-proof',
+            user_message: 'go',
+            codebase_id: codebase.id,
+            working_path: projectRoot,
+            item_key: key,
+          })
+        ).id;
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return id;
+    };
+    const stops = async () =>
+      (
+        succeeded(
+          await invoke(host =>
+            workflowAttentionCommand(host, projectRoot, undefined, { json: true, labels: [] })
+          )
+        ) as { items: { kind: string; ref: string; cancelled?: true }[] }
+      ).items.filter(item => item.kind === 'stopped');
+
+    const cancelled = await pending('item-cancel');
+    const abandoned = await pending('item-abandon');
+    expect(await stops()).toEqual([]);
+    for (const [name, item] of [
+      ['runCancel', 'item-cancel'],
+      ['runAbandon', 'item-abandon'],
+    ] as const)
+      succeeded(
+        await invoke(async host => {
+          const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+          if (!codebase) throw new Error('The project is not registered');
+          return operatorOperationCommand(
+            host,
+            name,
+            { project: codebase.id, item },
+            true,
+            process.env
+          );
+        })
+      );
+    const listed = await stops();
+    expect(listed).toHaveLength(2);
+    for (const runId of [cancelled, abandoned])
+      expect(listed).toContainEqual(
+        expect.objectContaining({ ref: `stopped:${runId}`, cancelled: true })
+      );
+    for (const key of ['item-cancel', 'item-abandon'])
+      expect((await readItemJson(key)).standing.state).toBe('stopped');
+  }
+);
+
+test.serial('an item read and --item-of carry the rulings on the item', async () => {
+  // Any run of an item reads the item's rulings by its own id, as `archon:script` item() does.
+  const onItem = runsWithItems().find(row => row.item_key === 'item-1');
+  const bare = runsWithItems().find(row => row.item_key === null);
+  if (!onItem || !bare) throw new Error('Expected a run on item-1 and a run with no item');
+  const { projectKey } = (await readItemJson('item-1')).item;
+  const recorded = await invoke(async host => {
+    await host.deps.store.recordItemRuling({
+      projectKey,
+      key: 'item-1',
+      text: 'do not accept an empty outcome',
+      via: 'cli',
+      by: null,
+      byProof: null,
+      fromRun: null,
+    });
+  });
+  expect(recorded.exitCode, recorded.stderr).toBe(0);
+  const ofRun = itemReadSchema.parse(
+    await readJson(host =>
+      workflowRunsCommand(host, projectRoot, { itemOf: onItem.id, json: true })
+    )
+  );
+  expect(ofRun.item.key).toBe('item-1');
+  expect(ofRun.answers.flatMap(answer => (answer.kind === 'ruling' ? [answer.text] : []))).toEqual([
+    'do not accept an empty outcome',
+  ]);
+  const noItem = await invoke(host =>
+    workflowRunsCommand(host, projectRoot, { itemOf: bare.id, json: true })
+  );
+  expect(noItem.exitCode).toBe(1);
+  expect(JSON.parse(noItem.stdout)).toMatchObject({ ok: false, error: 'not_found' });
+});
+
+test.serial('workflow items pages the items it reads, each with its merge', async () => {
+  const change = 'https://github.com/acme/web/pull/1';
+  succeeded(await mergeRecord('item-1', { change, at: '2026-11-02T10:00:00Z' }));
+
+  // The window read returns the items with a run in it, each read as --item reads it, and
+  // a page past the limit hands a cursor that returns the rest once.
+  const items = async (query: Parameters<typeof workflowItemsCommand>[2]) =>
+    itemWindowSchema.parse(
+      await readJson(host => workflowItemsCommand(host, projectRoot, query, true))
+    );
+  const page = await items({});
+  expect(page.items.map(entry => entry.item.key).sort()).toEqual(['item-1', 'item-2']);
+  const one = page.items.find(entry => entry.item.key === 'item-1');
+  // The list holds what the item's own read does, but for what the item spent and its coverage.
+  const single = await readItemJson('item-1');
+  const { spend, ...shared } = single;
+  expect(one).toEqual({
+    ...shared,
+    runs: single.runs.map(({ spend: { coverage: _, ...totals }, ...run }) => ({
+      ...run,
+      spend: totals,
+    })),
+  });
+  expect(one?.merged?.change).toBe(change);
+  expect(spend).toMatchObject({ usd: 0.5, inputTokens: 8, outputTokens: 4 });
+  expect(spend.coverage.usd).toMatchObject({
+    state: 'complete',
+    recordedNodes: 2,
+    expectedNodes: 2,
+  });
+  const mixed = await readItemJson('item-2');
+  expect(mixed.spend).toMatchObject({ usd: 0.25, inputTokens: 8, outputTokens: 4 });
+  // The sum is partial, and the gap that makes it so stands under its run alone.
+  expect(mixed.spend.coverage.usd).toMatchObject({
+    state: 'partial',
+    recordedNodes: 1,
+    expectedNodes: 2,
+    gaps: [],
+  });
+  expect(mixed.runs[0]?.spend.coverage.usd.gaps).toEqual([
+    { path: 'review', reason: 'unsupported' },
+  ]);
+  const first = await items({ limit: 1 });
+  const rest = await items({ after: first.next ?? '' });
+  expect(first.items).toHaveLength(1);
+  expect(rest.items).toHaveLength(1);
+  expect([...first.items, ...rest.items]).toEqual(page.items);
+  expect(rest.next).toBeNull();
+  const badCursor = await invoke(host =>
+    workflowItemsCommand(host, projectRoot, { after: 'nope' }, true)
+  );
+  expect(badCursor.exitCode).toBe(1);
+  expect(JSON.parse(badCursor.stdout)).toMatchObject({ ok: false });
+});
+
+test.serial(
+  "a forge pull request and merge record themselves on the run's item, and the script calls after them keep them",
+  async () => {
+    const onItem = runsWithItems().find(row => row.item_key === 'item-1');
+    const bare = runsWithItems().find(row => row.item_key === null);
+    if (!onItem || !bare) throw new Error('Expected a run on item-1 and a run with no item');
+    const facts = {
+      change: 'https://github.com/acme/web/pull/3',
+      commit: 'a'.repeat(40),
+      at: '2026-11-20T09:30:00Z',
+      branch: 'dev',
+    };
+    const nodeEnv = (runId: string): NodeJS.ProcessEnv => ({
+      WORKFLOW_ID: runId,
+      ARCHON_NODE_EXECUTION: JSON.stringify({ runId, path: 'land' }),
+    });
+    // `landing record` from inside the node: the CLI reads the calling node from its env.
+    const landing = (branch: string) =>
+      invoke(async host => {
+        const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+        if (!codebase) throw new Error('The project is not registered');
+        const saved = {
+          WORKFLOW_ID: process.env.WORKFLOW_ID,
+          node: process.env.ARCHON_NODE_EXECUTION,
+        };
+        Object.assign(process.env, nodeEnv(onItem.id));
+        try {
+          return await operatorOperationCommand(
+            host,
+            'landingRecord',
+            { project: codebase.id, item: 'item-1', branch },
+            true,
+            process.env
+          );
+        } finally {
+          process.env.WORKFLOW_ID = saved.WORKFLOW_ID ?? '';
+          process.env.ARCHON_NODE_EXECUTION = saved.node ?? '';
+        }
+      });
+    const record = async (runId: string, at: string | undefined) => {
+      let outcome: Awaited<ReturnType<typeof recordRunMerge>> | undefined;
+      const result = await invoke(async () => {
+        outcome = await recordRunMerge(runId, { ...facts, at }, nodeEnv(runId));
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      return outcome;
+    };
+    const merges = () => rows<{ n: number }>('SELECT count(*) AS n FROM remote_agent_item_merges');
+
+    // A forge `pr.create` from the node records the pull request as the item's change, with
+    // the node as its recorder.
+    let changed: Awaited<ReturnType<typeof recordRunChange>> | undefined;
+    const create = await invoke(async () => {
+      changed = await recordRunChange(onItem.id, facts.change, nodeEnv(onItem.id));
+    });
+    expect(create.exitCode, create.stderr).toBe(0);
+    expect(changed).toBe('recorded');
+    expect(
+      rows(
+        `SELECT c.change, c.from_run_id, c.from_node_path FROM remote_agent_item_changes c
+         JOIN remote_agent_items i ON i.id = c.item_id WHERE i.key = 'item-1'`
+      )
+    ).toEqual([{ change: facts.change, from_run_id: onItem.id, from_node_path: 'land' }]);
+
+    // A plugin that reports no merge time leaves the item as it was, merge and landing alike.
+    expect(await record(onItem.id, undefined)).toBe('no_merge_time');
+    const untouched = await readItemJson('item-1');
+    expect(untouched.merged).toBeNull();
+    expect(untouched.landing).toBeNull();
+
+    // A landing the operator set before the merge is recorded is kept, and the result says so.
+    const env = nodeEnv(onItem.id);
+    expect(succeeded(await landing('release/planned'))).toMatchObject({
+      landing: { branch: 'release/planned', fromRun: { runId: onItem.id, nodePath: 'land' } },
+    });
+    expect(await record(onItem.id, facts.at)).toBe('landing_kept');
+    const item = await readItemJson('item-1');
+    expect(item.merged).toMatchObject({
+      change: facts.change,
+      commit: facts.commit,
+      at: '2026-11-20T09:30:00.000Z',
+      via: 'forge',
+      fromRun: { runId: onItem.id, nodePath: 'land' },
+    });
+    expect(item.landing).toMatchObject({ branch: 'release/planned', from: { kind: 'own' } });
+
+    // A pack that still records the merge afterwards keeps the first; its own landing call
+    // sets the branch, as `landing record` always does.
+    const merged = await mergeRecord('item-1', {
+      change: facts.change,
+      at: facts.at,
+      commit: facts.commit,
+    });
+    expect(succeeded(merged)).toMatchObject({ recorded: false, merge: { via: 'forge' } });
+    succeeded(await landing('dev'));
+    const after = await readItemJson('item-1');
+    expect(after.merged).toEqual(item.merged);
+    expect(after.landing?.branch).toBe('dev');
+    expect(merges()).toEqual([{ n: 1 }]);
+
+    // A repeat, or the merge of another pull request, keeps both records as they are,
+    // including a landing the operator corrected since.
+    succeeded(await landing('release/next'));
+    for (const repeat of [facts, { ...facts, change: 'https://github.com/acme/web/pull/5' }]) {
+      let outcome: Awaited<ReturnType<typeof recordRunMerge>> | undefined;
+      await invoke(async () => {
+        outcome = await recordRunMerge(onItem.id, { ...repeat, branch: 'main' }, env);
+      });
+      expect(outcome).toBe('already_recorded');
+      const repeated = await readItemJson('item-1');
+      expect(repeated.merged).toEqual(item.merged);
+      expect(repeated.landing?.branch).toBe('release/next');
+    }
+
+    // A run on no item writes nothing.
+    expect(await record(bare.id, facts.at)).toBe('no_item');
+    expect(merges()).toEqual([{ n: 1 }]);
+
+    // A merge recorded by hand, which writes no landing, gets its landing from the forge's
+    // answer for that same change; the merge stays as it was recorded.
+    const second = runsWithItems().find(row => row.item_key === 'item-2');
+    if (!second) throw new Error('Expected a run on item-2');
+    succeeded(await mergeRecord('item-2', { change: facts.change, at: facts.at }));
+    const byHand = (await readItemJson('item-2')).merged;
+    expect(byHand).toMatchObject({ change: facts.change, via: 'cli' });
+    let filled: Awaited<ReturnType<typeof recordRunMerge>> | undefined;
+    const fill = await invoke(async () => {
+      filled = await recordRunMerge(
+        second.id,
+        { ...facts, branch: 'release/1' },
+        nodeEnv(second.id)
+      );
+    });
+    expect(fill.exitCode, fill.stderr).toBe(0);
+    expect(filled).toBe('recorded');
+    const recovered = await readItemJson('item-2');
+    expect(recovered.merged).toEqual(byHand);
+    expect(recovered.landing?.branch).toBe('release/1');
+  }
+);
+
+test.serial(
+  'a work order reads open while a member is open, done once every member merged or ended, and open again when one reopens',
+  async () => {
+    for (const member of ['item-1', 'item-2'])
+      succeeded(await linkItems({ item: member, kind: 'part_of', to: 'order-1' }));
+    succeeded(
+      await mergeRecord('item-2', {
+        change: 'https://github.com/acme/web/pull/2',
+        at: '2026-11-02T10:00:00Z',
+      })
+    );
+    const order = async () => {
+      const read = await readItemJson('order-1');
+      expect(read.runs).toEqual([]);
+      return {
+        state: read.workOrder?.state,
+        members: read.workOrder?.members.map(({ item, state }) => [item.key, state]),
+      };
+    };
+    expect(await order()).toEqual({
+      state: 'open',
+      members: [
+        ['item-1', 'open'],
+        ['item-2', 'merged'],
+      ],
+    });
+    // Ending the open member closes the order with no run on it.
+    const member = (await readItemJson('item-1')).item;
+    const ended = await captureWorkflowCommand(archonHome, async host => {
+      await host.deps.store.recordItemEnd({
+        itemId: member.id,
+        key: member.key,
+        reason: 'Folded into item-2.',
+        via: 'cli',
+        by: null,
+        byProof: null,
+        fromRun: null,
+      });
+    });
+    expect(ended.status, ended.stderr).toBe(0);
+    expect((await order()).state).toBe('done');
+    // Reading it done wrote nothing on the order.
+    expect(
+      rows(
+        `SELECT 1 FROM remote_agent_item_ends e JOIN remote_agent_items i
+           ON i.id = e.item_id WHERE i.key = 'order-1'`
+      )
+    ).toEqual([]);
+
+    // A newer run on the ended member reopens it, and with it the order.
+    await seedRuns(['item-1']);
+    expect(await order()).toEqual({
+      state: 'open',
+      members: [
+        ['item-1', 'open'],
+        ['item-2', 'merged'],
+      ],
+    });
+  }
+);
+
+test.serial(
+  'an item fact from a shell whose WORKFLOW_ID names a run this store does not know is refused, naming the variable to unset',
+  async () => {
+    const strayRun = 'run-from-another-install';
+    // The command reads the calling node from the process environment, as a node's shell has it.
+    Object.assign(process.env, {
+      WORKFLOW_ID: strayRun,
+      ARCHON_NODE_EXECUTION: JSON.stringify({ runId: strayRun, path: 'decide' }),
+    });
+    try {
+      const ended = await invoke(async host => {
+        const codebase = await host.records.codebases.findCodebaseByDefaultCwd(projectRoot);
+        if (!codebase) throw new Error('The project is not registered');
+        return operatorOperationCommand(
+          host,
+          'itemEnd',
+          { project: codebase.id, item: 'item-2', reason: 'Done by hand.' },
+          true,
+          callerEnv
+        );
+      });
+      expect(ended.exitCode).not.toBe(0);
+      expect(ended.stdout + ended.stderr).toMatch(
+        /run-from-another-install, named by WORKFLOW_ID.*unset WORKFLOW_ID and ARCHON_NODE_EXECUTION/
+      );
+    } finally {
+      Object.assign(process.env, callerEnv);
+    }
+    expect((await readItemJson('item-2')).ended).toBeNull();
+  }
+);

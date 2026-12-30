@@ -1,0 +1,353 @@
+name: E2E Smoke Tests
+
+on:
+  push:
+    branches: [main, dev]
+  # The AI-credentialed smoke tiers (e2e-claude / e2e-codex / e2e-mixed) are
+  # OPT-IN. CI has no funded API keys, so they fail on every dev push with
+  # "credit balance too low" (Anthropic) / "quota exceeded" (OpenAI) — a
+  # permanently-red tier trains people to ignore the whole workflow. Those tiers
+  # now run locally on maintainer subscriptions as the pre-release ritual, and
+  # only run in CI when deliberately enabled: dispatch this workflow with
+  # run_ai_tiers=true, or set the repo variable RUN_AI_SMOKE=true (no file edit
+  # needed to re-enable). The deterministic + container tiers stay unconditional.
+  workflow_dispatch:
+    inputs:
+      run_ai_tiers:
+        description: 'Run the AI-credentialed smoke tiers (Claude/Codex/mixed). Requires funded ANTHROPIC_API_KEY / OPENAI_API_KEY secrets.'
+        type: boolean
+        default: false
+
+env:
+  BUN_VERSION: '1.4.5'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ─── Path gate: only run the container tier when container code changes ──
+  # Building the runner image adds minutes, so the container smoke is gated on
+  # the paths that can affect it. Every other job below runs unconditionally.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      container: ${{ steps.filter.outputs.container }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            container:
+              - 'packages/isolation/**'
+              - 'scripts/build-runner-image.sh'
+              # The smoke exercises the CLI --container/--folder dispatch + teardown
+              # and the Claude container-exec spawn, so changes there must trigger it.
+              - 'packages/cli/src/commands/workflow-run-owned.ts'
+              - 'packages/cli/src/commands/workflow-run-admission.ts'
+              - 'packages/cli/src/commands/workflow-run-launch.ts'
+              - 'packages/cli/src/commands/workflow-run-execution.ts'
+              - 'packages/cli/src/commands/workflow-isolation.ts'
+              - 'packages/providers/src/claude/container-*'
+              - '.github/workflows/e2e-smoke.yml'
+              - '.archon/workflows/test-workflows/e2e-container-smoke.yaml'
+              # Deliberately NOT packages/workflows/src/dag-executor.ts: it also
+              # runs container exec, but it churns on unrelated work and would make
+              # this gate near-unconditional. Accept the small coverage gap.
+
+  # ─── Tier 1: Deterministic (no API keys needed) ────────────────────────
+  e2e-deterministic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Setup uv (for Python script nodes)
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # `workflow run` starts a run in a registered project; this checkout is the project.
+      - name: Register the checkout as a project
+        run: bun run cli project add --path . --name archon-e2e
+
+      - name: Run deterministic workflow
+        run: bun run cli workflow run --workflow e2e-deterministic --project archon-e2e --no-worktree --message "smoke test"
+
+      # Composition primitives with no AI node: join semantics, until_bash
+      # termination, output_type, and fan-out over a literal list. Each asserts in
+      # bash and exits non-zero on failure, so a red step is a real regression.
+      - name: Join semantics + until_bash
+        run: bun run cli workflow run --workflow e2e-joins --project archon-e2e --no-worktree
+
+      - name: Fan-out — all_done aggregates a failed child
+        run: bun run cli workflow run --workflow e2e-fanout-alldone --project archon-e2e --no-worktree
+
+      # NEGATIVE test: one child fails, and `join: all_success` must fail the
+      # fan-out node. A zero exit here means all_success behaved like all_done,
+      # which is the regression this step exists to catch.
+      - name: Fan-out — all_success rejects a failed child (expected failure)
+        run: |
+          if bun run cli workflow run --workflow e2e-fanout-allsuccess --project archon-e2e --no-worktree; then
+            echo "REGRESSION: all_success completed despite a failed child"
+            exit 1
+          fi
+          echo "all_success correctly failed the node"
+
+  # ─── Tier 1b: Container isolation (Docker, no API keys needed) ──────────
+  # Deterministic slice of the container-isolation e2e (folder project +
+  # --container). Bash-node-only, so no AI credential is required. Gated on
+  # container-related paths via the `changes` job above.
+  e2e-container:
+    runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ needs.changes.outputs.container == 'true' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Full history: a shallow checkout makes the run refuse to start with
+          # "shares no history with origin/dev" whenever dev moves past the
+          # checked-out commit, e.g. a merge during the job.
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Cheap fail-fast (no image/daemon needed): --container against the repo
+      # checkout (a git repo, not a folder project) must be refused with the
+      # folder-only message before any container work.
+      - name: Negative — --container rejected on a repo project
+        run: |
+          set -uo pipefail
+          bun run cli project add --path . --name archon-e2e
+          set +e
+          out="$(bun run cli workflow run --workflow e2e-container-smoke --project archon-e2e --container --message 'should be rejected' 2>&1)"
+          code=$?
+          set -e
+          echo "$out"
+          if [ "$code" -eq 0 ]; then
+            echo "FAIL: --container on a repo project exited 0 (expected non-zero)"; exit 1
+          fi
+          if ! printf '%s' "$out" | grep -q 'Container isolation is for folder projects'; then
+            echo "FAIL: expected the folder-only error, got exit $code with different output"; exit 1
+          fi
+          echo "PASS: --container on a repo project rejected with the folder-only error (exit $code)"
+
+      - name: Build runner image
+        run: bun run build:runner-image
+
+      - name: Container smoke + teardown/host assertions
+        run: |
+          set -euo pipefail
+          # Force-remove any managed containers + archon-* volumes on exit so a
+          # failed run never leaks resources into later jobs on this runner.
+          # (Volumes are unlabeled, so they are matched by the `archon-` name
+          # prefix; only containers carry diy.archon.managed=true.)
+          cleanup() {
+            docker ps -aq --filter label=diy.archon.managed=true | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker volume ls --format '{{.Name}}' | grep '^archon-' | xargs -r docker volume rm -f >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # A container run that changed files pauses at the engine-raised write-back
+          # attention wait (apply|discard), with its container stopped and kept.
+          # `answer` records the choice; `resume` hands the run to a background owner
+          # that carries it out and removes the container and its volume, and `wait`
+          # follows it to the end. Each outcome runs in its own scratch folder.
+          smoke_outcome() {
+            local choice="$1" scratch runs run_id waited occ final marker leaked_c volumes leaked_v
+            scratch="$(mktemp -d)"
+            mkdir -p "$scratch/.archon/workflows"
+            cp .archon/workflows/test-workflows/e2e-container-smoke.yaml "$scratch/.archon/workflows/"
+            echo "[$choice] scratch folder project: $scratch"
+
+            # The scratch folder is a folder project of its own. `workflow run` follows the
+            # run until it waits at the write-back pause, then returns.
+            bun run cli project add --path "$scratch" --folder --name "container-smoke-$choice"
+            bun run cli workflow run --workflow e2e-container-smoke --project "container-smoke-$choice" --container --message "container smoke ($choice)"
+            # The scratch folder is its own project, so its one run is the run just started.
+            runs="$(bun run cli workflow runs --cwd "$scratch" --json)"
+            run_id="$(printf '%s' "$runs" | jq -er 'if (.runs | length) == 1 then .runs[0].id else error("expected exactly one run in the scratch project") end')" \
+              || { echo "FAIL [$choice]: scratch project does not hold exactly one run: $runs"; exit 1; }
+            waited="$(bun run cli workflow wait "$run_id" --json --timeout 60)"
+            echo "$waited"
+            # The run wrote a marker, so it must pause at the write-back wait offering $choice.
+            printf '%s' "$waited" | jq -e --arg c "$choice" \
+              '.result == "attention" and .attention.kind == "attention" and any(.attention.options[]; .id == $c)' >/dev/null \
+              || { echo "FAIL [$choice]: run did not pause at a write-back wait offering $choice"; exit 1; }
+            occ="$(printf '%s' "$waited" | jq -er '.attention.occurrence')"
+
+            bun run cli workflow answer --ref "$run_id:$occ" --choose "$choice" --text "e2e smoke: $choice overlay"
+            # The run's executor may still hold its execution lease just after the pause is
+            # written, and a resume is refused while it does: retry until it is released.
+            for attempt in $(seq 1 30); do
+              bun run cli workflow resume --run "$run_id" && break
+              [ "$attempt" -eq 30 ] && { echo "FAIL [$choice]: resume was refused 30 times"; exit 1; }
+              sleep 1
+            done
+            final="$(bun run cli workflow wait "$run_id" --json --timeout 300)"
+            printf '%s' "$final" | jq -e '.result == "attention" and .attention.kind == "terminal" and .attention.status == "completed"' >/dev/null \
+              || { echo "FAIL [$choice]: run did not complete after resume: $final"; exit 1; }
+
+            marker="$scratch/container-smoke-overlay-marker.txt"
+            if [ "$choice" = apply ]; then
+              if [ "$(cat "$marker" 2>/dev/null)" != archon-overlay-smoke ]; then
+                echo "FAIL [apply]: overlay marker missing or wrong on the host folder"; exit 1
+              fi
+              echo "PASS [apply]: overlay write reached the host folder"
+            else
+              if [ -e "$marker" ]; then
+                echo "FAIL [discard]: overlay write leaked to the host folder"; exit 1
+              fi
+              echo "PASS [discard]: host folder unchanged"
+            fi
+
+            # No managed containers left (teardown removed them).
+            leaked_c="$(docker ps -a --filter label=diy.archon.managed=true --format '{{.Names}}')"
+            if [ -n "$leaked_c" ]; then
+              echo "FAIL [$choice]: managed containers leaked:"; echo "$leaked_c"; exit 1
+            fi
+            echo "PASS [$choice]: no managed containers left"
+
+            # No archon-* volumes left (match by name prefix — volumes are unlabeled).
+            # List first, so a failed listing fails the step instead of reading as "none left".
+            volumes="$(docker volume ls --format '{{.Name}}')"
+            leaked_v="$(printf '%s\n' "$volumes" | grep '^archon-' || true)"
+            if [ -n "$leaked_v" ]; then
+              echo "FAIL [$choice]: archon volumes leaked:"; echo "$leaked_v"; exit 1
+            fi
+            echo "PASS [$choice]: no archon-* volumes left"
+          }
+
+          # Discard first: it is the outcome the old smoke proved.
+          smoke_outcome discard
+          smoke_outcome apply
+
+  # ─── Tier 2a: Claude provider ──────────────────────────────────────────
+  e2e-claude:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # OPT-IN (see the `on:` block). && binds tighter than ||, and the explicit
+    # parens make it unmistakable: run only when dispatched with run_ai_tiers
+    # OR when RUN_AI_SMOKE=true. On a push, event_name != workflow_dispatch, so
+    # the first clause is false and an unset RUN_AI_SMOKE ('' == 'true') is false
+    # too — the tier is skipped by default.
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_ai_tiers) || (vars.RUN_AI_SMOKE == 'true') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install Claude Code CLI
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run Claude smoke test
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # YAML `env:` values don't expand `~`, so set CLAUDE_BIN_PATH in the
+          # shell where $HOME resolves. The native installer drops the binary
+          # at $HOME/.local/bin/claude.
+          export CLAUDE_BIN_PATH="$HOME/.local/bin/claude"
+          bun run cli project add --path . --name archon-e2e && bun run cli workflow run --workflow e2e-claude-smoke --project archon-e2e --no-worktree --message "smoke test"
+
+  # ─── Tier 2b: Codex provider ───────────────────────────────────────────
+  e2e-codex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # OPT-IN — same gate as e2e-claude (see the `on:` block).
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_ai_tiers) || (vars.RUN_AI_SMOKE == 'true') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Codex CLI
+        run: npm install -g @openai/codex
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run Codex smoke test
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: bun run cli project add --path . --name archon-e2e && bun run cli workflow run --workflow e2e-codex-smoke --project archon-e2e --no-worktree --message "smoke test"
+
+  # ─── Tier 3: Mixed providers ───────────────────────────────────────────
+  e2e-mixed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [e2e-claude, e2e-codex]
+    # OPT-IN — same gate as e2e-claude (see the `on:` block). Also skipped
+    # transitively when its needs are skipped, but the explicit gate keeps the
+    # RUN_AI_SMOKE escape hatch consistent across all three AI tiers.
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_ai_tiers) || (vars.RUN_AI_SMOKE == 'true') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Claude Code CLI
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Install Codex CLI
+        run: npm install -g @openai/codex
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run mixed providers test
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          # YAML `env:` values don't expand `~`, so set CLAUDE_BIN_PATH in the
+          # shell where $HOME resolves. The native installer drops the binary
+          # at $HOME/.local/bin/claude.
+          export CLAUDE_BIN_PATH="$HOME/.local/bin/claude"
+          bun run cli project add --path . --name archon-e2e && bun run cli workflow run --workflow e2e-mixed-providers --project archon-e2e --no-worktree --message "smoke test"

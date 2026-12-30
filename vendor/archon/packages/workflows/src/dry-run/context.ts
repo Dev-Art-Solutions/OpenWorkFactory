@@ -1,0 +1,365 @@
+/** The state one dry-run simulation threads through every node, and the helpers each node kind shares. */
+import type { WorkflowConfig } from '../deps';
+import type { InteractionAdmission } from '../interaction-admission';
+import { join } from 'node:path';
+import {
+  nodeTemplateReferences,
+  type ShellInputContext,
+  type TextSurface,
+  type RequiredOutputRefContext,
+} from '../dag/references';
+import type { InvocationListings } from '../invocation-listings';
+import type { NodeOutcome } from '../schemas/node-outcomes';
+import { type LoopBodyScope } from '../dag/loop-scope';
+import { resolveIncludeOutputAliases } from '../compiled-command';
+import type { JsonValue } from '../output-ref';
+import type { NodeArtifactLoopFrame } from '../schemas/node-artifact';
+import type { RecordedTypedOutput } from '../typed-output-bindings';
+import { loadCommandPrompt } from '../load-command-prompt';
+import { substituteWorkflowVariables } from '../workflow-variables';
+import { resolveNodeModelScope, type WorkflowModelScope } from '../node-model-resolution';
+import type { ResolvedAiProfile } from '../model-validation';
+import { assertWorkflowSourceIntegrity, type WorkflowSourceRoots } from '../workflow-source';
+import {
+  isExecNode,
+  type DagNode,
+  type SessionCursor,
+  type NodeOutput,
+  type SkipCause,
+  type ResolvedWorkflow,
+} from '../schemas';
+import type { DryRunResolution, DryRunTraceEntry } from './schemas';
+import { nodeTypeName } from '../node-type-name';
+import { isExportedSessionKey, type ResumeLineage } from '../dag/resume-lineage';
+import {
+  assertAuthoredStubSatisfiesSchema,
+  generatedStubFor,
+  type DryRunStubs,
+  type DryRunIterationStubs,
+  type DryRunStubValue,
+} from './stubs';
+
+export interface DryRunContext
+  extends Pick<WorkflowConfig, 'envVars' | 'protectedEnvKeys' | 'protectedCredentialValues'> {
+  workflow: ResolvedWorkflow;
+  userMessage: string;
+  cwd: string;
+  /**
+   * The working directory trusted bash/script code EXECUTES in (exec-code nodes only).
+   * Defaults to `cwd`; `workflow test` points it at a scratch worktree of HEAD (#2851)
+   * so executed nodes see a clean checkout and cannot write into the caller's tree.
+   */
+  execWorkspace: string;
+  /**
+   * Where a named script's file and a `command:` node's text are READ from — the same
+   * source/target split a real run makes. Defaults to reading `cwd` live, which is the
+   * direct `--dry-run` path; `workflow test` supplies its capture's roots so a fixture
+   * executes the bytes a real run would freeze (#2851).
+   */
+  sourceRoots: WorkflowSourceRoots;
+  stubs: DryRunStubs;
+  iterationStubs: DryRunIterationStubs;
+  /** Nodes whose execution record some binding reads (`$<node>.execution.checkoutStart`). */
+  checkoutProducers: ReadonlySet<string>;
+  /**
+   * The run's EFFECTIVE `$INPUTS` map — pack defaults, then declared defaults, then the
+   * project's pack settings file, then caller-supplied values: the same merge a real run performs at start
+   * (`resolveRunStartInputs` in pack-settings.ts). Undefined when that merge is empty.
+   * Values are logical JSON values (#2637 — a typed declared default stays typed).
+   */
+  inputs?: Record<string, JsonValue>;
+  /**
+   * The enclosing loop_group's previous-iteration outputs, the snapshot a body `when:`
+   * resolves `$LOOP_PREV.*` against. Empty on the first iteration; undefined outside a
+   * loop_group body, where the condition parser rejects `$LOOP_PREV`.
+   */
+  loopPrevOutputs?: ReadonlyMap<string, NodeOutput>;
+  /**
+   * One scope per enclosing loop_group iteration, outermost first; every body text
+   * resolves against them, as in a real run (`RunLayersContext.loopBodyScopes`).
+   */
+  loopBodyScopes: readonly LoopBodyScope[];
+  /** The enclosing loop_group iterations, outermost first, as a real run records them. */
+  loopGroupPath: readonly NodeArtifactLoopFrame[];
+  /**
+   * Every typed output the simulation has produced, in order, for typed bindings.
+   * With execution enabled, authored and executed outputs are also published once.
+   */
+  typedOutputs: { recorded: RecordedTypedOutput; output: NodeOutput }[];
+  nodeOutcomes: NodeOutcome[];
+  /** Placeholders remain visible in previews but cannot decide executed completion. */
+  generatedOutputs: WeakSet<NodeOutput>;
+  /** A probe tree could not be stopped; its writable scratch must remain available. */
+  survivingProbeTree?: true;
+  /**
+   * Per-simulation `$ARTIFACTS_DIR` / `$STATE_DIR` / `$LOG_DIR`, under a uniquely named root in
+   * `<archonHome>/temp/` — NEVER inside the simulated repository, which holds source
+   * only (#2619). Created for enabled code execution or authored typed-output publication,
+   * and removed when the simulation ends. Disabled execution creates nothing.
+   */
+  artifactsDir: string;
+  stateDir: string;
+  logDir: string;
+  execCode: boolean;
+  defaultStubs: boolean;
+  trace: DryRunTraceEntry[];
+  consumedStubs: Set<string>;
+  missingStubs: Set<string>;
+  /** Always a subset of `missingStubs` — see {@link dryRunResultSchema}'s field doc. */
+  toleratedMissingStubs: Set<string>;
+  halted?: 'paused' | 'cancelled';
+  interactionAdmission?: InteractionAdmission;
+  /** Workflow-level provider/model fallbacks, for the per-node resolution report. */
+  scope: WorkflowModelScope;
+  assistantModels: Readonly<Record<string, string | undefined>>;
+  aiProfile?: ResolvedAiProfile;
+  /** What a named resume in the graph being simulated continues; swapped for each loop body. */
+  sessionScope: DryRunSessionScope;
+}
+
+/**
+ * The sessions a named resume may continue within one graph, as the executor holds them in
+ * `nodeSessionHandles`, `resumeEntryLineages` and `bodySessionCursors` (#6470).
+ */
+export interface DryRunSessionScope {
+  /** The graph's nodes: the workflow's, or a loop_group body's. */
+  nodes: readonly DagNode[];
+  /** Per outside source, the lineage the enclosing group was reached with. */
+  entry: ReadonlyMap<string, ResumeLineage>;
+  /** Simulated sessions of the resumers this scope completed, and the exports it can see. */
+  handles: Map<string, SessionCursor>;
+  /** Inside a body: owner cursors and nested exports, kept across the group's iterations. */
+  bodyCursors: Map<string, SessionCursor> | undefined;
+}
+
+/**
+ * The simulated session a named resume may fork under `key`, read as the executor reads
+ * `forkableHandle`. A completed node that resumed nothing stands for itself by its key.
+ */
+export function dryRunHandle(
+  key: string,
+  outputs: ReadonlyMap<string, NodeOutput>,
+  scope: DryRunSessionScope
+): SessionCursor | undefined {
+  return (
+    scope.handles.get(key) ??
+    (isExportedSessionKey(key) ? scope.bodyCursors?.get(key) : undefined) ??
+    (outputs.get(key)?.state === 'completed' ? { sessionId: key, provider: 'dry-run' } : undefined)
+  );
+}
+
+export async function loadDryRunCommand(
+  ctx: DryRunContext,
+  node: DagNode,
+  command: string
+): Promise<string> {
+  await assertWorkflowSourceIntegrity(ctx.sourceRoots);
+  const result = await loadCommandPrompt(
+    {
+      // Unreachable: `loadCommandPrompt` consults `loadConfig` only when its source roots
+      // carry no `load_default_commands`, and `ctx.sourceRoots` always does — the field is
+      // a required boolean on every roots value. Throwing rather than returning a stub
+      // config keeps a future signature change from silently resolving commands against a
+      // fabricated policy.
+      loadConfig: () => {
+        throw new Error('dry-run resolves commands from its source roots, never from config');
+      },
+    },
+    ctx.cwd,
+    command,
+    undefined,
+    ctx.sourceRoots
+  );
+  if (!result.success) throw new Error(result.message);
+  return resolveIncludeOutputAliases(node, result.content);
+}
+
+export function resolveText(
+  text: string,
+  ctx: DryRunContext,
+  outputs: Map<string, NodeOutput>,
+  surface: TextSurface = 'prompt',
+  loopPrevOutput = '',
+  // The `$INPUTS` bag for this text — run-level inputs unless the node carries
+  // node-local `with:` bindings, which merge OVER them (#2637; nearest wins,
+  // matching the executor's command-prompt path).
+  inputs: Record<string, JsonValue> | undefined = ctx.inputs,
+  probe?: {
+    listings: InvocationListings;
+    requiredContext: RequiredOutputRefContext;
+    loopBodyScopes?: readonly LoopBodyScope[];
+  }
+): string {
+  const docsDir = join(ctx.execCode && surface !== 'prompt' ? ctx.execWorkspace : ctx.cwd, 'docs');
+  return substituteWorkflowVariables(
+    text,
+    'dry-run',
+    ctx.userMessage,
+    ctx.artifactsDir,
+    'dry-run-base',
+    docsDir,
+    undefined,
+    loopPrevOutput,
+    {
+      shellSafe: surface !== 'prompt',
+      stateDir: ctx.stateDir,
+      typedArtifactsFile: probe?.listings.typedArtifactsFile ?? '',
+      nodeOutcomesFile: probe?.listings.nodeOutcomesFile ?? '',
+      ...(inputs ? { inputs } : {}),
+      references: nodeTemplateReferences(
+        text,
+        { nodeOutputs: outputs, loopBodyScopes: probe?.loopBodyScopes ?? ctx.loopBodyScopes },
+        surface,
+        probe ? { artifactsDir: ctx.artifactsDir, requiredContext: probe.requiredContext } : {}
+      ),
+    }
+  ).prompt;
+}
+
+/**
+ * A minimal executor `ShellInputContext` over the simulation's state, so node-local
+ * `with:` bindings resolve through the executor's OWN `resolveNodeBindings` — the
+ * preview and the real run share one resolver and cannot drift (#2637). The
+ * simulation has no WorkflowRun row; run inputs are passed explicitly instead of
+ * riding metadata.
+ */
+export function bindingShellContext(
+  ctx: DryRunContext,
+  outputs: Map<string, NodeOutput>
+): ShellInputContext {
+  return {
+    workflowRun: { id: 'dry-run', user_message: ctx.userMessage, metadata: {} },
+    artifactsDir: ctx.artifactsDir,
+    stateDir: ctx.stateDir,
+    baseBranch: 'dry-run-base',
+    docsDir: join(ctx.execCode ? ctx.execWorkspace : ctx.cwd, 'docs'),
+    nodeOutputs: outputs,
+    loopBodyScopes: ctx.loopBodyScopes,
+  };
+}
+
+/**
+ * Report which provider and model an AI-turn node will run on, and where each value came
+ * from. Non-AI nodes (bash / script / wait / cancel / include / workflow) make no
+ * provider call, so they carry no resolution.
+ *
+ * Uses the executor's own resolver, never a copy of the chain: a second implementation
+ * would drift, and a drifted report is worse than no report.
+ */
+function resolutionFor(node: DagNode, ctx: DryRunContext): DryRunResolution | undefined {
+  const type = nodeTypeName(node);
+  if (type !== 'command' && type !== 'prompt' && type !== 'loop' && type !== 'loop_group') {
+    return undefined;
+  }
+  const resolved = resolveNodeModelScope(node, ctx.scope, ctx.assistantModels, ctx.aiProfile);
+  return {
+    provider: resolved.provider,
+    ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+    ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
+    providerFrom: resolved.providerOrigin,
+    modelFrom: resolved.modelOrigin,
+    effortFrom: resolved.effortOrigin,
+    ...(resolved.authoredIn !== undefined ? { authoredIn: resolved.authoredIn } : {}),
+    ...(resolved.providerConflict ? { providerConflict: resolved.providerConflict } : {}),
+  };
+}
+
+/** Spread helper: `{ resolution }` for an AI-turn node, `{}` otherwise. */
+export function withResolution(
+  node: DagNode,
+  ctx: DryRunContext
+): { resolution?: DryRunResolution } {
+  const resolution = resolutionFor(node, ctx);
+  return resolution ? { resolution } : {};
+}
+
+export function recordSkipped(
+  node: DagNode,
+  outputs: Map<string, NodeOutput>,
+  ctx: DryRunContext,
+  reason: string,
+  cause: SkipCause,
+  iteration?: number,
+  diagnostic?: string
+): void {
+  outputs.set(node.id, { state: 'skipped', output: '', cause });
+  ctx.trace.push({
+    nodeId: node.id,
+    nodeType: nodeTypeName(node),
+    state: 'skipped',
+    reason,
+    cause,
+    ...(diagnostic !== undefined ? { diagnostic } : {}),
+    ...(iteration ? { iteration } : {}),
+  });
+}
+
+export function recordFailed(
+  node: DagNode,
+  outputs: Map<string, NodeOutput>,
+  ctx: DryRunContext,
+  reason: string,
+  resolvedText?: string,
+  iteration?: number,
+  kind?: 'operational'
+): void {
+  outputs.set(node.id, { state: 'failed', output: '', error: reason });
+  ctx.trace.push({
+    nodeId: node.id,
+    nodeType: nodeTypeName(node),
+    state: 'failed',
+    reason,
+    ...(kind !== undefined ? { kind } : {}),
+    ...(resolvedText !== undefined ? { resolvedText } : {}),
+    ...(iteration ? { iteration } : {}),
+    // A node that failed for want of a stub is exactly the one an author is inspecting,
+    // so it keeps its resolution report.
+    ...withResolution(node, ctx),
+  });
+}
+
+/**
+ * The run's first operational failure: a probe that timed out, could not start or could
+ * not be trusted. Every context copy, including each interactive peer's, shares one
+ * trace, so this is the run-wide record the scheduler, the outcome and fixture matching
+ * all read. A per-context flag would be lost on a peer's copy.
+ */
+export function firstOperationalFailure(
+  trace: readonly DryRunTraceEntry[]
+): DryRunTraceEntry | undefined {
+  return trace.find(entry => entry.state === 'failed' && entry.kind === 'operational');
+}
+
+/**
+ * Trace reason for a missing stub that `trigger_rule: all_done` tolerated (#2869).
+ * Shared by the single-node gate and by `simulateLoop`, which resolves its own stub
+ * and so never reaches that gate (#2966).
+ */
+export const TOLERATED_STUB_REASON =
+  'Missing stub tolerated by trigger_rule: all_done — using a generated placeholder';
+
+export function hasAuthoredStub(node: DagNode, ctx: DryRunContext): boolean {
+  return Object.hasOwn(ctx.stubs, node.id) || Object.hasOwn(ctx.iterationStubs, node.id);
+}
+
+export function stubFor(
+  node: DagNode,
+  ctx: DryRunContext,
+  iteration = 1
+): DryRunStubValue | undefined {
+  if (hasAuthoredStub(node, ctx)) {
+    const sequence = Object.hasOwn(ctx.iterationStubs, node.id)
+      ? ctx.iterationStubs[node.id]
+      : undefined;
+    const authored = sequence
+      ? sequence[Math.min(iteration - 1, sequence.length - 1)]
+      : ctx.stubs[node.id];
+    if (authored !== undefined) assertAuthoredStubSatisfiesSchema(node, authored);
+    if (authored !== undefined) ctx.consumedStubs.add(node.id);
+    return authored;
+  }
+  if (ctx.defaultStubs && !(isExecNode(node) && ctx.execCode)) {
+    return generatedStubFor(node);
+  }
+  return undefined;
+}

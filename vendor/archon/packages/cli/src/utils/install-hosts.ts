@@ -1,0 +1,118 @@
+/**
+ * How a CLI process drains the hosts this install covers (`installHosts` in core: the
+ * install's trigger host, its adopted ids and every host its trigger files have named, plus the
+ * `--host` of a `trigger execute` process at its run end). A host known only from the store
+ * belongs to another machine and is left to its drain. A run end, each `workflow wake` pass,
+ * `archon update` and a hold withdrawal or allow all drain through here.
+ */
+import type { WorkflowHost } from '@archon/core/workflows/host-store';
+import { drainResourceStartHost } from '@archon/core/workflows/resource-start-host';
+import { installHosts } from '@archon/core/workflows/trigger-host';
+import type { StartedExecutor } from '@archon/core/workflows/start-executor';
+import type { HoldDeps } from '@archon/core/operations/hold-operations';
+import {
+  queuedStartDrainOf,
+  type QueuedStartDrain,
+} from '@archon/core/operations/queued-start-drain';
+import type { RefusedStartFields } from '@archon/workflows/refused-start';
+import { engineChangedSinceLoad } from './engine-fingerprint';
+
+export interface InstallHostsDrain {
+  hostIds: string[];
+  /** Each start these drains refused, whether or not that failed its host's drain. */
+  refusedStarts: RefusedStartFields[];
+  /** One per host whose drain failed, and one per trigger file that did not read (no host). */
+  failures: { hostId?: string; error: unknown }[];
+}
+
+/**
+ * Drain every host `installHosts` names, one after another, handing each admitted start
+ * to `dispatch`. Admission is the store's, so capacity is checked there and nowhere else.
+ * One host's failure does not keep the others from draining; every failure is returned.
+ */
+export async function drainInstallHosts(
+  host: WorkflowHost,
+  options: {
+    executorHost?: string;
+    dispatch: (requestId: string, hostId: string) => Promise<StartedExecutor | null>;
+  }
+): Promise<InstallHostsDrain> {
+  const { hostIds, failures: fileFailures } = await installHosts(
+    host.deps.store,
+    options.executorHost
+  );
+  const refusedStarts: RefusedStartFields[] = [];
+  const failures: InstallHostsDrain['failures'] = fileFailures.map(error => ({ error }));
+  for (const hostId of hostIds) {
+    try {
+      await drainResourceStartHost({
+        ...host,
+        hostId,
+        startAdmitted: requestId => options.dispatch(requestId, hostId),
+        startRefused: start => void refusedStarts.push(start),
+        // A resident process (a wake watch) updated under it leaves a failed preparation
+        // pending for a process on the installed engine.
+        engineChanged: engineChangedSinceLoad,
+      });
+    } catch (error) {
+      failures.push({ hostId, error });
+    }
+  }
+  return { hostIds, refusedStarts, failures };
+}
+
+/**
+ * What the hold operations read and write for `archon update`, which sets and withdraws the
+ * install hold through them. Its host executes workflows: it records the loaded engine, so the
+ * drain after the withdrawal, once the code changed, leaves a failed preparation for a process
+ * on the new code. Each admitted start runs `archon`, the updated CLI, not this process's own
+ * file, which the move may have removed. The drain runs after the hold is withdrawn, so a
+ * throw from it is returned as a failure: the update reports the hold withdrawn and what to
+ * run, instead of failing at a withdrawal that already happened.
+ */
+export async function installUpdateHoldDeps(
+  forgeTrustedEnv: NodeJS.ProcessEnv,
+  archon: [string, ...string[]]
+): Promise<HoldDeps> {
+  const [{ createCliWorkflowHost }, { spawnAdmitted }] = await Promise.all([
+    import('./workflow-host'),
+    import('./spawn-admitted'),
+  ]);
+  const host = await createCliWorkflowHost({ forgeTrustedEnv });
+  return {
+    holds: { store: host.deps.store, codebases: host.records.codebases },
+    drainQueuedStarts: async () =>
+      queuedStartDrainOf(
+        await drainInstallHosts(host, {
+          dispatch: (requestId, hostId) => spawnAdmitted(host, requestId, hostId, archon),
+        }).catch((error: unknown) => ({ hostIds: [], refusedStarts: [], failures: [{ error }] }))
+      ),
+  };
+}
+
+/**
+ * What a drain after a change that opened room left undone, and what the operator runs: each
+ * start it refused, in attention's lines, which name what starts it again; then each failure,
+ * with the drain to run again. `done` says what the change did; it stands either way. An error
+ * comes last, so nothing is appended to text that may end in its own period. A hold withdrawal
+ * or allow, `capacity set` and `archon update` print it.
+ */
+export function queuedStartDrainLines(
+  {
+    refusedStarts,
+    failures,
+  }: {
+    refusedStarts: readonly Pick<QueuedStartDrain['refusedStarts'][number], 'lines'>[];
+    failures: readonly QueuedStartDrain['failures'][number][];
+  },
+  done: string
+): string[] {
+  return [
+    ...refusedStarts.map(({ lines }) => `${done}, but ${lines.join('\n  ')}`),
+    ...failures.map(({ hostId, error }) =>
+      hostId === undefined
+        ? `${done}, but a trigger file did not read. Fix it, then run archon trigger drain --host <host> for the host it names.\n  The cause: ${error}`
+        : `${done}, but draining host ${hostId} failed. Once its cause is fixed, retry with: archon trigger drain --host ${hostId}\n  The cause: ${error}`
+    ),
+  ];
+}

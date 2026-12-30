@@ -1,0 +1,422 @@
+import { operatorDeclarations } from '@archon/core/operations/operator-declarations';
+import { inputFlagRows, operationEntry } from './options';
+import type { HelpGroup } from './types';
+
+export const workflowHelp: HelpGroup = {
+  entries: [
+    {
+      command: 'workflow',
+      subcommand: 'list',
+      spec: 'workflow list [name] [--full] [--json]',
+      description:
+        'List compact workflow descriptions\nUse <name> --full for one exact description',
+      scopedFlags: [
+        {
+          spec: '--full',
+          description:
+            'When given with a name, show the exact description instead of the compact preview',
+        },
+      ],
+    },
+    operationEntry(
+      'runStart',
+      "Start a run as the console, the API and chat do: recorded for this install's host,\nwhich admits, queues or refuses it, then follow its output to its end and exit with\nits result (0 completed, 1 failed or cancelled; 0 when it waits for an operator).\nCtrl-C stops following and leaves the run running; 'workflow cancel' cancels it.\nA refusal exits 2. --json does not follow: it prints the start once it is admitted or\nqueued, as --no-follow does, or { ok: false, refusal: { code, message } }"
+    ),
+    {
+      command: 'workflow',
+      subcommand: 'dry-run',
+      spec: 'workflow dry-run <name>',
+      description:
+        "Trace a workflow's DAG through the simulator from this directory's workflows,\nwithout creating a run or contacting a provider",
+      scopedFlags: [
+        { spec: '--message <text>', description: "The traced run's message, its $ARGUMENTS" },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'try',
+      spec: 'workflow try --workflow <name> --project <project> [--source <dir>]',
+      description:
+        "Start a run, as 'workflow run' does, of a workflow read from a local checkout as it is\n(<dir>/.archon/workflows, default: the current directory) instead of the project's",
+      scopedFlags: [
+        {
+          spec: '--source <dir>',
+          description:
+            'The checkout root whose .archon/workflows the workflow, its commands and scripts\nare read from (default: the current directory)',
+        },
+        ...inputFlagRows(operatorDeclarations.runStart.cli),
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'status',
+      spec: 'workflow status',
+      description: 'Show running/paused workflows for this project',
+      scopedFlags: [{ spec: '--lost', description: 'Only runs whose owner process is gone' }],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'runs',
+      spec: 'workflow runs',
+      description: 'List recent runs (all statuses) for this project',
+      scopedFlags: [
+        {
+          spec: '--throughput',
+          description: 'Show effective output tok/s per run and model across listed runs',
+        },
+        {
+          spec: '--verbose, -v',
+          description: "With --json: add each run's per-node state and attention",
+        },
+        {
+          spec: '--item-of <run-id>',
+          description: "Read the item a run belongs to (its root run's item), as --item reads it",
+        },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'get',
+      spec: 'workflow get <run-id>',
+      description: 'Show detail for a single run (any status)',
+      scopedFlags: [
+        {
+          spec: '--throughput',
+          description: 'Show effective output tok/s per recorded agent attempt and run',
+        },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'artifacts',
+      spec: 'workflow artifacts <run-id> [path]',
+      description: "List a run's artifact files, or print one",
+    },
+    {
+      command: 'workflow',
+      subcommand: 'logs',
+      spec: 'workflow logs <run-id>',
+      description: "Print or follow a run's JSONL transcript",
+    },
+    {
+      command: 'workflow',
+      subcommand: 'wait',
+      spec: 'workflow wait <run-id> | --item <key>',
+      description:
+        'Block until the run ends or needs attention\nWith --item: until any live run on the item does; names the run',
+    },
+    // Written here, not derived: the command's list, count and stream modes are not
+    // operations; its operations' flags show in its Options blocks.
+    {
+      command: 'workflow',
+      subcommand: 'attention',
+      spec: 'workflow attention [<run-id>]',
+      description:
+        'List, count or stream the attention queue, wait for it to change, or read the item one\nrun stands for (defaults to the current project)',
+      scopedFlags: [
+        {
+          spec: '--sort age|label:<key>',
+          description: 'Oldest pause first (default), or by a label',
+        },
+        {
+          spec: '--count-by project|label:<key>|answerer',
+          description: 'Count items per project or per label value; with --since also per answerer',
+        },
+        {
+          spec: '--since <40m|7d|24h|2w|ISO>',
+          description:
+            'With --count-by: count the attention waits opened since then, answered or\n' +
+            'still open, by the labels each opened with, and how many carried a\n' +
+            'recommendation and were answered as recommended',
+        },
+        {
+          spec: '--watch',
+          description:
+            'Stream what needs someone until stopped: open items first, then items that\n' +
+            'open, change or close, and runs that fail or lose their owner\n' +
+            'A degraded warning means coverage may have gaps:\n' +
+            'https://archon.diy/getting-started/operate/#stream-the-queue',
+        },
+        {
+          spec: '--notices',
+          description:
+            'With --watch: also what happened to work nobody has to act on (a run\n' +
+            'completed, was cancelled or resumed, or emitted a notice)\n' +
+            'With --since and no --watch: list the notices runs emitted since then, one\n' +
+            'line each, or count them with --count-by project|label:<key>',
+        },
+        {
+          spec: '--protocol',
+          description:
+            'With --watch: the full sync protocol for programs (ready, bookmark,\n' +
+            'every run end and resume)',
+        },
+      ],
+    },
+    operationEntry(
+      'runPause',
+      "Request a pause before a running run's next node; a run with no node left completes\nOnce paused it keeps its slot and item; resume it with 'workflow resume'\nWith --item: the item's running run; refuses when several are\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'runResume',
+      "Resume a failed, paused or killed run from completed nodes, in a background owner\nWith --item: the item's failed or paused run; refuses when several are\nReturns once the run continues; follow it with 'workflow logs <run-id> --follow'\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message, final } }"
+    ),
+    operationEntry(
+      'runRestart',
+      "Start a stopped run again from its record, without its completed nodes: its workflow,\nmessage, inputs, definitions, item, base branch and checkout hand-off, recorded as\nreplacing it; the new run starts in the background\nWith --item: the run attention lists as the item's stop\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    {
+      command: 'workflow',
+      subcommand: 'wake',
+      spec: 'workflow wake [--watch] [--json]',
+      description: 'Wake due continuations across this install',
+      scopedFlags: [
+        {
+          spec: '--watch',
+          description:
+            'Repeat serial passes every 5 seconds; drain execution on shutdown;\n' +
+            'exit 75 when Archon is updated, for the supervisor to restart',
+        },
+        { spec: '--json', description: 'One JSON document per pass' },
+        {
+          spec: '--sources <file>',
+          description:
+            'Reads nothing: an earlier version recorded it in the job, and the wake says\n' +
+            'to run archon event move',
+        },
+        {
+          spec: 'schedule install|remove|status',
+          description:
+            "Manage this install's wake --watch job (launchd, systemd user timer,\n" +
+            'or Task Scheduler); status says whether it is installed and loaded,\n' +
+            "and how the job's watch ended its last pass",
+        },
+        {
+          spec: 'schedule install --interval <seconds>',
+          description:
+            'Seconds before an exited watch starts again (default: 5;\n' +
+            'Windows: whole minutes, default 60)',
+        },
+      ],
+    },
+    operationEntry(
+      'waitSignal',
+      'Signal the event wait a ref names, as workflow get and status show it'
+    ),
+    operationEntry(
+      'runCancel',
+      "Cancel a pending run before it starts, or a running or paused one while a process executes it\nA run no process executes is refused, unchanged; the refusal says what ends it\nWith --item: the item's pending or running run; refuses when several are\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'runAbandon',
+      "Mark a run cancelled, stopping a live owner first, and release its worktrees\nWith --item: the item's pending, running or paused run; refuses when several are\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'runReleaseContainer',
+      "Remove again an ended container run's managed container that its own teardown left behind,\nas a container_leaked attention item names it\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'runDeleteOld',
+      'List runs that ended more than n days ago (default: 7), and state revisions older than that;\nwith --yes, delete them with their artifacts, logs and frozen sources\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'runRemoveOrphanFiles',
+      'List the files of runs this store has no row for; with --yes, remove them\nRefuses to remove while this home also holds another store history'
+    ),
+    operationEntry(
+      'runRetireFiles',
+      'List the files and streamed provider events of runs that ended more than retention.days\nago; with --yes, remove them, keeping their rows and every other event'
+    ),
+    operationEntry(
+      'runEndTurn',
+      "Record a request to end a running run's stalled turns, discarding their unfinished work;\nthe run keeps running, and its owner ends a stall still observed at its next check\nWith --item: the item's running run with a stalled turn\n--data-file may add stalls: the ones you saw; refused if they changed since\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry('attentionAnswer', 'Answer a paused attention wait, or an ask, by its ref'),
+    operationEntry(
+      'attentionWithdraw',
+      'Withdraw an ask, or the open waits (wait:<run-id>), a completed run left;\nit closes unanswered'
+    ),
+    operationEntry(
+      'attentionClaim',
+      "Claim an attention item by its ref before working it: another operator's answer is refused\n(claim_held) until the lease ends (--minutes, default 15, at most 120) or you release it.\nClaiming again renews it; --as names who holds it"
+    ),
+    operationEntry(
+      'attentionRelease',
+      'Release your claim on an attention item by its ref, so another operator can claim it'
+    ),
+    operationEntry(
+      'attentionLabel',
+      "Set or remove labels on the attention wait a ref names; only a paused run's\nwait: attention takes labels"
+    ),
+    operationEntry(
+      'nodeSessionReset',
+      "Delete a workflow's persisted per-node sessions, so its nodes start fresh: in one scope\n(--scope), or in every scope (--all-scopes); --node narrows it to one node\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'rulingRecord',
+      'Record a ruling on an item: a decision made without a question. Every later read of the\nitem shows it with the answers; lists the starts already waiting on the item that will run\nwithout it, with how to stop each. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'rulingWithdraw',
+      'Withdraw a ruling by its id; the record stays and says so. Lists the waiting starts that\nwill run with it still standing. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'itemOrder',
+      "Order an issue or pull request by its URL: finds the project's registered order binding\n(archon pack bindings --apply registers a pack's) and fires it, as trigger fire would.\nRefused when the item is already in work, naming what it is at. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'itemEnd',
+      'End an item: nothing more will happen on it. Its stop, and the refused starts on it now,\nleave attention and reads show who ended it and why; a new step, start or resume opens it again.\nRefused while anything on the item is active or waiting, naming it; --as records who ends it. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'linkRecord',
+      'Record a link from one item to another of the same project: depends_on, part_of or\nduplicate_of, read from --item to --to. Recording it again leaves one link. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'linkWithdraw',
+      'Withdraw a link by its id; the record stays and says who withdrew it and when. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'itemList',
+      "A project's items, run or not, by where they stand now, most recently active first;\nwithout --state, every item not done or resting, so what is in flight or needs a decision\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    {
+      command: 'workflow',
+      subcommand: 'items',
+      spec: 'workflow items',
+      description:
+        "This project's items with a run started in a window (default the last 30 days),\neach with all its runs, questions, answers and merge, ordered by item id: the history read\n(item list reads where items stand now)",
+      scopedFlags: [
+        { spec: '--since <40m|7d|24h|2w|ISO>', description: 'Start of the window' },
+        { spec: '--until <ISO>', description: 'End of the window, exclusive (default now)' },
+        {
+          spec: '--after <cursor>',
+          description: "Read the page after the one that returned this 'next' cursor",
+        },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'result',
+      spec: 'workflow result <run-id> --project-of <run-id>',
+      description:
+        "A run's returned result and outcome, read only in the project of the run\n--project-of names (archon:script runResult())",
+    },
+    operationEntry(
+      'itemMergeRecord',
+      "Record that an item's change merged, as the forge reported it. Recorded once: a second\nreport keeps the first; never creates the item. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'landingRecord',
+      "Record the branch an item's change lands on. Every fresh run on the item, and on\nan item part_of it that records none, is cut from it and proposes against it.\nRecording again replaces it. With --from, first create the branch on the remote. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'itemConfigSet',
+      'Set the run config an item runs on from its next start; without --item, every open item\nof the project. Runs in progress and queued starts keep theirs, and are listed. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'itemTitleSet',
+      'Set what an item is called, writing the item on first use. Every read of the item returns\nit beside the key. Setting it again replaces it. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'itemPrioritySet',
+      'Give an item priority, writing the item on first use. Its queued starts, and those of items\npart_of it, go ahead of ordinary queued starts on each resource at the next drain; a held\nslot is never taken. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }'
+    ),
+    operationEntry(
+      'itemPriorityWithdraw',
+      "Remove an item's own priority; one it has from a work order it is part_of stays until\nwithdrawn there. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    operationEntry(
+      'itemChangeRecord',
+      "Record the change proposed for an item, such as its pull request URL. A run's end on\nthe item records a merge the forge reports for it, however it was merged. Recording\nagain replaces it. Admin only\nA refusal exits 2; with --json it prints { ok: false, refusal: { code, message } }"
+    ),
+    {
+      command: 'workflow',
+      subcommand: 'notice',
+      spec: 'workflow notice <text>',
+      description:
+        'Inside a workflow node: say what the run did, for whoever watches attention\nwith --notices. Never pauses the run and cannot be answered',
+      scopedFlags: [
+        { spec: '--label <k=v>', description: 'A label to filter and count by; repeatable' },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'event',
+      spec: 'workflow event emit',
+      description: 'Emit a workflow event into a run',
+      scopedFlags: [
+        {
+          spec: '--run-id <id>',
+          description: 'Target run for the event (required)',
+        },
+        {
+          spec: '--type <event-type>',
+          description: 'Event type to emit (required)',
+        },
+        {
+          spec: '--data <json>',
+          description: 'JSON payload for the event (optional)',
+        },
+      ],
+    },
+    {
+      command: 'workflow',
+      subcommand: 'test',
+      spec: 'workflow test [<name>|<folder>|<path>]',
+      description:
+        'Run declared dry-run fixtures (fixtures/*.stubs.yaml) for a\nworkflow, a workflow folder or pack (by name or directory\npath); relative paths resolve from the invoking directory before the\nrepository root. With no target, runs every fixture. Never creates a\nrun or contacts a provider; exec-code fixtures execute in a\nscratch worktree of HEAD',
+    },
+    {
+      command: 'workflow',
+      subcommand: 'types',
+      spec: 'workflow types <name|folder|path>',
+      description:
+        "Generate TypeScript for each node's output_format: the node\noutput types and every enum's values. A pack (by name or\ndirectory path) writes <pack>/.shared/outputs.generated.ts; a single\nworkflow needs --out. --check exits 1 when the file is stale",
+      scopedFlags: [
+        {
+          spec: '--out <file>',
+          description: 'File to write, relative to the invoking directory',
+        },
+        {
+          spec: '--check',
+          description: 'Write nothing; exit 1 naming the file when it is missing or stale',
+        },
+      ],
+    },
+    {
+      command: 'script',
+      subcommand: 'types',
+      spec: 'script types',
+      description:
+        "Print the TypeScript declaration of the archon:script module a workflow\nscript imports, for an editor or tsc over a pack's scripts",
+      scopedFlags: [
+        {
+          spec: '--out <file>',
+          description: 'File to write instead of stdout, relative to the invoking directory',
+        },
+        {
+          spec: '--check',
+          description: 'Write nothing; exit 1 naming the file when it is missing or stale',
+        },
+      ],
+    },
+    {
+      command: 'script',
+      subcommand: 'preload',
+      spec: 'script preload',
+      description:
+        'Write the preload file that provides the archon:script module, to run or\ntest a workflow script outside a run: bun --preload <file> script.ts',
+      scopedFlags: [
+        {
+          spec: '--out <file>',
+          description: 'File to write, relative to the invoking directory (required)',
+        },
+        {
+          spec: '--check',
+          description: 'Write nothing; exit 1 naming the file when it is missing or stale',
+        },
+      ],
+    },
+  ],
+};

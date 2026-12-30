@@ -1,0 +1,171 @@
+import { holdScopeFlags, type Hold } from '@archon/workflows/schemas/hold';
+import { RunFilesRetiredError } from '@archon/workflows/schemas/workflow-run';
+import {
+  StartHeldError,
+  ResumeCheckoutHeldError,
+  ResumeCheckoutMissingError,
+  ResumeCheckoutReleasedError,
+  ResumeOutcomeUnknownError,
+  RunLimitError,
+  WorkflowItemHeldError,
+  WorkflowNotResumableError,
+  WorkflowResourceBusyError,
+  type LiveUnknownOutcome,
+  type ResumeRefusedState,
+} from '@archon/workflows/store';
+import { RunLiveOwnerAlreadyOwnedError } from '../../services/run-live-owner';
+
+/**
+ * Why a resume did not continue the run, as the engine decides it. An operator reads it through
+ * the `runResume` operation, whose one exhaustive projection (`resumeStateRefusal`) gives it
+ * its refusal code and whether it is final; the engine's own paths (wake, chat, dispatch) read
+ * it here. `message` is the reason as an operator reads it.
+ *
+ * `not_resumable`: the run's status or record cannot continue. `restartCommand` is set when
+ *   the refusal is final and the message ends with the command that starts the run again.
+ * `awaiting_answer`: the run is paused at an attention wait that needs an answer.
+ * `live_owner`: a process on this host holds the run's live-owner endpoint: it executes the
+ *   run, or it paused or stopped the run and has not exited yet, or it is another resume of
+ *   the run starting. Nothing tells those apart, so this resume did not continue the run.
+ * `owner_unreachable`: nobody here can tell whether the owner is gone: it is recorded on
+ *   another host or user, or its endpoint did not answer in time.
+ * `already_continuing`: this resume lost the store's claim to a run that is now `running`.
+ * `resource_busy`: the run's resource is full; `state` says what the run stays as.
+ * `item_held`: another run of the same workflow holds the run's item.
+ * `checkout_held`: another run took the run's checkout after it failed.
+ * `run_limit_full`: the install's run limit is full.
+ * `held`: holds keep the run (`holds`), and a failed run starts its work again only after they
+ *   are withdrawn or an allow excepts them. A paused run, and a child, are never held.
+ * `run_files_retired`: retention retired the run's source snapshot, artifacts and log.
+ * `checkout_released`: the run's worktree was removed (`gone`), or is being removed, which
+ *   may still clear; once it is gone the run can only be restarted from its record.
+ *   `restartCommand` is the restart its message names: for a sub-run, its parent's.
+ * `checkout_missing`: the run's working path does not exist on this host, though no record
+ *   says it was removed. `restartCommand` as for `checkout_released`.
+ * `outcome_unknown`: an automatic claim found a failure whose outcome is unknown (`nodes`);
+ *   only a resume by hand continues the run.
+ * `source_unavailable`: the run's stored workflow source (its store entry or its link to it) is
+ *   gone. The one refusal after which the run is not unchanged: the resume failed a paused or
+ *   running run with stop reason `source_unavailable`, or dropped a failed run's scheduled
+ *   resume (`failOnGoneSource`). `restartCommand` as for `not_resumable`.
+ */
+export type ResumeRefusal =
+  | {
+      kind: 'not_resumable';
+      message: string;
+      restartCommand?: string;
+      /** Set when the store's claim found the run already ended: which run, in what status. */
+      lostClaim?: { runId: string; status: string };
+    }
+  | { kind: 'awaiting_answer'; message: string }
+  | { kind: 'live_owner'; message: string }
+  | { kind: 'owner_unreachable'; message: string }
+  | { kind: 'already_continuing'; message: string }
+  | {
+      kind: 'resource_busy';
+      message: string;
+      blocker: WorkflowResourceBusyError['blocker'];
+      state: ResumeRefusedState;
+    }
+  | { kind: 'item_held'; message: string; holderRunId: string }
+  | { kind: 'checkout_held'; message: string; holderRunId: string }
+  | { kind: 'run_limit_full'; message: string }
+  | { kind: 'held'; message: string; holds: readonly Hold[] }
+  | { kind: 'run_files_retired'; message: string }
+  | { kind: 'checkout_released'; gone: boolean; message: string; restartCommand: string }
+  | { kind: 'checkout_missing'; path: string; message: string; restartCommand: string }
+  | { kind: 'outcome_unknown'; outcomes: readonly LiveUnknownOutcome[]; message: string }
+  | { kind: 'source_unavailable'; message: string; restartCommand?: string };
+
+/** The refusals `resumeWorkflow` decides from the run's record before anything is claimed. */
+export type PrecheckRefusal = Extract<
+  ResumeRefusal,
+  {
+    kind:
+      | 'not_resumable'
+      | 'awaiting_answer'
+      | 'live_owner'
+      | 'owner_unreachable'
+      | 'source_unavailable';
+  }
+>;
+
+/** `resumeWorkflow` refused; the run is unchanged, except as `source_unavailable` says. */
+export class ResumeRefusedError extends Error {
+  constructor(readonly refusal: PrecheckRefusal) {
+    super(refusal.message);
+    this.name = 'ResumeRefusedError';
+  }
+}
+
+/**
+ * The refusal a resume attempt threw, or undefined when the error is not a refusal. A caller
+ * rethrows an undefined result: an unexpected failure stays an error on every surface.
+ */
+export function resumeRefusalOf(error: ResumeCheckoutReleasedError): ResumeRefusal;
+export function resumeRefusalOf(error: unknown): ResumeRefusal | undefined;
+export function resumeRefusalOf(error: unknown): ResumeRefusal | undefined {
+  if (error instanceof ResumeRefusedError) return error.refusal;
+  if (error instanceof WorkflowNotResumableError) {
+    // The store's compare-and-swap lost: a `running` row means another process claimed it.
+    return error.currentStatus === 'running'
+      ? alreadyContinuing(error.runId)
+      : {
+          kind: 'not_resumable',
+          message: error.message,
+          lostClaim: { runId: error.runId, status: error.currentStatus },
+        };
+  }
+  // The endpoint is held, but its holder may be an owner that paused the run and is exiting:
+  // only a claim lost to a `running` row proves another process is executing it.
+  if (error instanceof RunLiveOwnerAlreadyOwnedError)
+    return {
+      kind: 'live_owner',
+      message: `Run ${error.runId} was not continued: another process on this host still holds it. It may be pausing or exiting, or starting the run itself. If the run stays paused once that process has exited, resume it again.`,
+    };
+  if (error instanceof WorkflowResourceBusyError)
+    return {
+      kind: 'resource_busy',
+      message: error.message,
+      blocker: error.blocker,
+      state: error.refusal,
+    };
+  if (error instanceof WorkflowItemHeldError)
+    return { kind: 'item_held', message: error.message, holderRunId: error.holderRunId };
+  if (error instanceof ResumeCheckoutHeldError)
+    return { kind: 'checkout_held', message: error.message, holderRunId: error.holderRunId };
+  if (error instanceof RunLimitError) return { kind: 'run_limit_full', message: error.message };
+  if (error instanceof StartHeldError)
+    return {
+      kind: 'held',
+      message: `${error.message} The run stays failed; resume it once no hold keeps it: holdWithdraw or holdAllow (on the CLI: ${error.holds.map(hold => `\`archon hold withdraw ${holdScopeFlags(hold.target)}\``).join(', ')} or \`archon hold allow --project <p>\`).`,
+      holds: error.holds,
+    };
+  if (error instanceof RunFilesRetiredError)
+    return { kind: 'run_files_retired', message: error.message };
+  if (error instanceof ResumeCheckoutReleasedError)
+    return {
+      kind: 'checkout_released',
+      gone: error.gone,
+      message: error.message,
+      restartCommand: error.restartCommand,
+    };
+  if (error instanceof ResumeCheckoutMissingError)
+    return {
+      kind: 'checkout_missing',
+      path: error.path,
+      message: error.message,
+      restartCommand: error.restartCommand,
+    };
+  if (error instanceof ResumeOutcomeUnknownError)
+    return { kind: 'outcome_unknown', outcomes: error.outcomes, message: error.message };
+  return undefined;
+}
+
+/** The refusal for a run whose claim another process won: the row is `running`. */
+export function alreadyContinuing(runId: string): ResumeRefusal {
+  return {
+    kind: 'already_continuing',
+    message: `Run ${runId} is already continuing in another process.`,
+  };
+}

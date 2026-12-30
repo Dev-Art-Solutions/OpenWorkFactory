@@ -1,0 +1,320 @@
+import { type OpenAPIHono, createRoute } from '@hono/zod-openapi';
+import {
+  type CloneOptions,
+  inspectProjectBaseBranch,
+  ProjectRegistrationError,
+} from '@archon/core';
+import { assertAbsoluteDefaultCwd } from '@archon/core/db/codebase-path';
+import * as codebaseDb from '@archon/core/db/codebases';
+import * as envVarDb from '@archon/core/db/env-vars';
+import { listItemPacks } from '@archon/core/db/items';
+import * as isolationEnvDb from '@archon/core/db/isolation-environments';
+import {
+  remoteIdentity,
+  type RemoteAliases,
+} from '@archon/core/services/project-registration-identity';
+import { installRemoteAliases } from '@archon/core/services/remote-aliases';
+import { inspectLocalProject } from '@archon/core/handlers/register-local-project';
+import { storageKeyToRecord } from '@archon/paths/archon-paths';
+import {
+  apiError,
+  getLog,
+  getValidatedBody,
+  jsonError,
+  openApiRouteRegistrar,
+} from './api-route-kit';
+import { routeWriters } from '../services/route-writers';
+import { toApiCodebase } from './api-serializers';
+import {
+  codebaseListResponseSchema,
+  codebaseSchema,
+  codebaseIdParamsSchema,
+  inspectBaseBranchBodySchema,
+  inspectBaseBranchResponseSchema,
+  codebaseEnvVarsResponseSchema,
+  setEnvVarBodySchema,
+  codebaseEnvVarParamsSchema,
+  envVarMutationResponseSchema,
+} from './schemas/codebase.schemas';
+import { codebaseEnvironmentsResponseSchema } from './schemas/config.schemas';
+
+const listCodebasesRoute = createRoute({
+  method: 'get',
+  path: '/api/codebases',
+  tags: ['Codebases'],
+  summary: 'List codebases with the newest representative of each resolved repository remote',
+  responses: {
+    200: {
+      content: { 'application/json': { schema: codebaseListResponseSchema } },
+      description: 'OK',
+    },
+    500: jsonError('Server error'),
+  },
+});
+
+const getCodebaseRoute = createRoute({
+  method: 'get',
+  path: '/api/codebases/{id}',
+  tags: ['Codebases'],
+  summary: 'Get a codebase by ID',
+  request: { params: codebaseIdParamsSchema },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: codebaseSchema } },
+      description: 'Codebase',
+    },
+    404: jsonError('Not found'),
+    500: jsonError('Server error'),
+  },
+});
+
+const inspectBaseBranchRoute = createRoute({
+  method: 'post',
+  path: '/api/codebases/base-branch',
+  tags: ['Codebases'],
+  summary: 'Inspect the remote default without registering a project',
+  request: {
+    body: {
+      content: { 'application/json': { schema: inspectBaseBranchBodySchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: inspectBaseBranchResponseSchema } },
+      description: 'Base branch inspection',
+    },
+    400: jsonError('Bad request'),
+    500: jsonError('Server error'),
+  },
+});
+
+const listEnvVarsRoute = createRoute({
+  method: 'get',
+  path: '/api/codebases/{id}/env',
+  tags: ['Codebases'],
+  summary: 'List env vars for a codebase',
+  request: { params: codebaseIdParamsSchema },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: codebaseEnvVarsResponseSchema } },
+      description: 'Env vars for codebase',
+    },
+    404: jsonError('Codebase not found'),
+  },
+});
+
+const setEnvVarRoute = createRoute({
+  method: 'put',
+  path: '/api/codebases/{id}/env',
+  tags: ['Codebases'],
+  summary: 'Set (upsert) an env var for a codebase',
+  request: {
+    params: codebaseIdParamsSchema,
+    body: { content: { 'application/json': { schema: setEnvVarBodySchema } } },
+  },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: envVarMutationResponseSchema } },
+      description: 'Env var set',
+    },
+    404: jsonError('Codebase not found'),
+  },
+});
+
+const deleteEnvVarRoute = createRoute({
+  method: 'delete',
+  path: '/api/codebases/{id}/env/{key}',
+  tags: ['Codebases'],
+  summary: 'Delete an env var from a codebase',
+  request: { params: codebaseEnvVarParamsSchema },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: envVarMutationResponseSchema } },
+      description: 'Env var deleted',
+    },
+    404: jsonError('Codebase not found'),
+  },
+});
+
+const getCodebaseEnvironmentsRoute = createRoute({
+  method: 'get',
+  path: '/api/codebases/{id}/environments',
+  tags: ['Codebases'],
+  summary: 'List isolation environments for a codebase',
+  request: { params: codebaseIdParamsSchema },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: codebaseEnvironmentsResponseSchema } },
+      description: 'List of isolation environments',
+    },
+    404: jsonError('Codebase not found'),
+    500: jsonError('Server error'),
+  },
+});
+
+export function registerCodebaseRoutes(
+  app: OpenAPIHono,
+  registration: Pick<CloneOptions, 'githubAppAuth'>
+): void {
+  const registerOpenApiRoute = openApiRouteRegistrar(app);
+
+  // GET /api/codebases - List codebases
+  registerOpenApiRoute(listCodebasesRoute, async c => {
+    try {
+      const codebases = await codebaseDb.listCodebaseClaims();
+      // Without the aliases no two remotes are known to be equal, so every row is listed.
+      let remoteAliases: RemoteAliases | null;
+      try {
+        remoteAliases = await installRemoteAliases(null);
+      } catch (error) {
+        getLog().warn({ err: error }, 'list_codebases_remote_aliases_unavailable');
+        remoteAliases = null;
+      }
+
+      const seen = new Map<string, (typeof codebases)[number]>();
+      const deduped: (typeof codebases)[number][] = [];
+      for (const cb of codebases) {
+        let key: string;
+        try {
+          assertAbsoluteDefaultCwd(cb.default_cwd, cb.name);
+          if (cb.kind === 'folder' || !cb.repository_url || remoteAliases === null) {
+            deduped.push(cb);
+            continue;
+          }
+          key = await remoteIdentity(cb.repository_url, remoteAliases, cb.default_cwd);
+        } catch (error) {
+          getLog().warn(
+            { err: error, codebaseId: cb.id, codebaseName: cb.name },
+            'list_codebases_remote_identity_unavailable'
+          );
+          // Unknown identity cannot establish equality and must not hide a project.
+          deduped.push(cb);
+          continue;
+        }
+        const existing = seen.get(key);
+        if (!existing || cb.updated_at > existing.updated_at) {
+          seen.set(key, cb);
+        }
+      }
+      deduped.push(...seen.values());
+      deduped.sort((a, b) => a.name.localeCompare(b.name));
+
+      // The pack scan reads every item run; when it fails the list still serves, with the
+      // one field it feeds unknown (null), not a 500 for every project.
+      let itemPacks: ReadonlyMap<string, string[]> | null;
+      try {
+        itemPacks = await listItemPacks();
+      } catch (error) {
+        getLog().warn({ err: error }, 'list_codebases_item_packs_failed');
+        itemPacks = null;
+      }
+      return c.json(
+        deduped.map(cb => {
+          const key = storageKeyToRecord(cb);
+          return {
+            ...toApiCodebase(cb),
+            item_packs: itemPacks === null ? null : ((key && itemPacks.get(key)) ?? []),
+          };
+        })
+      );
+    } catch (error) {
+      getLog().error({ err: error }, 'list_codebases_failed');
+      return apiError(c, 500, 'Failed to list codebases');
+    }
+  });
+
+  // GET /api/codebases/:id - Codebase detail
+  registerOpenApiRoute(getCodebaseRoute, async c => {
+    try {
+      const codebase = await codebaseDb.getCodebase(c.req.param('id') ?? '');
+      if (!codebase) {
+        return apiError(c, 404, 'Codebase not found');
+      }
+      return c.json(toApiCodebase(codebase));
+    } catch (error) {
+      getLog().error({ err: error }, 'get_codebase_failed');
+      return apiError(c, 500, 'Failed to get codebase');
+    }
+  });
+
+  registerOpenApiRoute(inspectBaseBranchRoute, async c => {
+    const body = getValidatedBody(c, inspectBaseBranchBodySchema);
+    try {
+      const inspection =
+        'path' in body && body.path !== undefined
+          ? await inspectLocalProject(codebaseDb, body.path, registration)
+          : await inspectProjectBaseBranch(body, registration);
+      return c.json(inspection, 200);
+    } catch (error) {
+      if (error instanceof ProjectRegistrationError) return apiError(c, 400, error.message);
+      getLog().error({ err: error }, 'inspect_base_branch_failed');
+      return apiError(c, 500, `Failed to inspect base branch: ${(error as Error).message}`);
+    }
+  });
+
+  // GET /api/codebases/:id/env - List env var keys for a codebase (values never returned)
+  registerOpenApiRoute(listEnvVarsRoute, async c => {
+    const id = c.req.param('id') ?? '';
+    try {
+      const codebase = await codebaseDb.getCodebase(id);
+      if (!codebase) return apiError(c, 404, 'Codebase not found');
+      const envVars = await envVarDb.getCodebaseEnvVars(id);
+      return c.json({ keys: Object.keys(envVars) });
+    } catch (error) {
+      getLog().error({ err: error, codebaseId: id }, 'list_env_vars_failed');
+      return apiError(c, 500, 'Failed to list env vars');
+    }
+  });
+
+  // PUT /api/codebases/:id/env - Set (upsert) an env var
+  registerOpenApiRoute(setEnvVarRoute, async c => {
+    const id = c.req.param('id') ?? '';
+    try {
+      const body = getValidatedBody(c, setEnvVarBodySchema);
+      const codebase = await codebaseDb.getCodebase(id);
+      if (!codebase) return apiError(c, 404, 'Codebase not found');
+      await routeWriters.setProjectEnvVar(id, body.key, body.value);
+      return c.json({ success: true });
+    } catch (error) {
+      getLog().error({ err: error, codebaseId: id }, 'set_env_var_failed');
+      return apiError(c, 500, 'Failed to set env var');
+    }
+  });
+
+  // DELETE /api/codebases/:id/env/:key - Delete an env var
+  registerOpenApiRoute(deleteEnvVarRoute, async c => {
+    const id = c.req.param('id') ?? '';
+    const key = c.req.param('key') ?? '';
+    try {
+      const codebase = await codebaseDb.getCodebase(id);
+      if (!codebase) return apiError(c, 404, 'Codebase not found');
+      await routeWriters.deleteProjectEnvVar(id, key);
+      return c.json({ success: true });
+    } catch (error) {
+      getLog().error({ err: error, codebaseId: id, key }, 'delete_env_var_failed');
+      return apiError(c, 500, 'Failed to delete env var');
+    }
+  });
+}
+
+export function registerCodebaseEnvironmentRoute(app: OpenAPIHono): void {
+  const registerOpenApiRoute = openApiRouteRegistrar(app);
+
+  // GET /api/codebases/:id/environments - List isolation environments for a codebase
+  registerOpenApiRoute(getCodebaseEnvironmentsRoute, async c => {
+    try {
+      const { id } = c.req.param();
+      const codebase = await codebaseDb.getCodebase(id);
+      if (!codebase) {
+        return apiError(c, 404, 'Codebase not found');
+      }
+
+      const environments = await isolationEnvDb.listByCodebaseWithAge(id);
+      return c.json({ environments });
+    } catch (error) {
+      getLog().error({ err: error }, 'codebases.environments_list_failed');
+      return apiError(c, 500, 'Failed to list environments');
+    }
+  });
+}

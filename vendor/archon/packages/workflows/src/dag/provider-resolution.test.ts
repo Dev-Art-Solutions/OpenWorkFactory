@@ -1,0 +1,1692 @@
+// @archon-test-isolated
+import { describe, beforeEach, afterEach, it, mock, expect, type Mock } from 'bun:test';
+import { mkdtemp, mkdir, writeFile } from 'fs/promises';
+import { join } from 'path';
+import { tmpdir } from 'os';
+import { removeTempTree } from '@archon/paths/test-utils';
+import { loadMcpConfig } from '@archon/providers/mcp/config';
+import type { MessageChunk } from '@archon/provider-contract';
+import type { WorkflowDeps, IWorkflowPlatform } from '../deps';
+import { type DagNode, type WorkflowDefinition, type NodeMcp, dagNodeSchema } from '../schemas';
+import { executeDagWorkflow, type ExecuteDagWorkflowOptions } from '../dag-executor';
+import { readNodeRecordEvent } from '../node-record-reader';
+import { buildAiProfile } from '../model-validation';
+import { missingMcpConfigMessage } from '../mcp-path';
+import { discoverWorkflows } from '../workflow-discovery';
+import { captureWorkflowSource, capturedSourceRoots } from '../workflow-source';
+import { readHomeMcpDirectory } from '../compiled-command';
+import { expandWorkflowIncludes } from '../include-expander';
+import { createRunBudgetLedger, emptyRunBudgetUsage } from '../run-budget';
+import { resolveNodeProviderAndModel } from './provider-resolution';
+import {
+  createMockStore,
+  createMockDeps,
+  withProviderCapabilities,
+  mockProviderRegistry,
+  mockClaudeCapabilities,
+  dagOptions,
+  makeWorkflowRun,
+  persistedEvents,
+  mockSendQueryDag,
+  mockGetAgentProviderDag,
+  createMockPlatform,
+  mockCodexCapabilities,
+  minimalConfig,
+  deliveredMessages,
+  mockLogFn,
+  runUsageWrites,
+  setMockWorkflowHome,
+  mockWorkflowHome,
+  type MockWorkflowStore,
+  ready,
+} from './test-utils';
+
+describe('executor capability ownership', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'dag-capabilities-'));
+  });
+
+  afterEach(async () => {
+    await removeTempTree(cwd);
+  });
+
+  for (const kind of ['agent', 'loop'] as const) {
+    for (const correction of ['fresh-session', undefined] as const) {
+      it(`uses the descriptor's ${correction ?? 'no'} correction policy in a ${kind} node`, async () => {
+        let calls = 0;
+        const sendQuery = mock<ReturnType<WorkflowDeps['getAgentProvider']>['sendQuery']>(
+          async function* () {
+            calls++;
+            yield {
+              type: 'result',
+              sessionId: 'owner-session',
+              structuredOutput: calls === 1 ? { invalid: true } : { done: true },
+            };
+            yield { type: 'settled' };
+          }
+        );
+        const store = createMockStore();
+        const providers = withProviderCapabilities(mockProviderRegistry, 'claude', {
+          ...mockClaudeCapabilities(),
+          structuredOutputCorrection: correction,
+        });
+        const deps = createMockDeps(store, providers);
+        const factory = mock<WorkflowDeps['getAgentProvider']>(() => ({
+          sendQuery,
+          checkCredential: async () => ({ state: 'not_checked', source: 'native' }),
+          listModels: async () => ({ state: 'unsupported' as const }),
+          getType: () => 'claude',
+          getCapabilities: () => {
+            throw new Error('Instance capabilities are not the executor owner');
+          },
+        }));
+        deps.getAgentProvider = factory;
+        const output_format = {
+          type: 'object',
+          properties: { done: { type: 'boolean' } },
+          required: ['done'],
+          additionalProperties: false,
+        };
+        const node: DagNode =
+          kind === 'agent'
+            ? {
+                id: 'work',
+                kind,
+                source: { kind: 'inline', prompt: 'work' },
+                output_format,
+                retry: { max_attempts: 0 },
+              }
+            : {
+                id: 'work',
+                kind,
+                output_format,
+                retry: { max_attempts: 0 },
+                loop: {
+                  prompt: 'work',
+                  fresh_context: false,
+                  max_iterations: 1,
+                  until_field: 'done',
+                },
+              };
+        await executeDagWorkflow(
+          dagOptions({
+            deps,
+            cwd,
+            workflow: { name: 'descriptor-reasks', nodes: [node] },
+            workflowRun: makeWorkflowRun(),
+          })
+        );
+        expect(factory).toHaveBeenCalledTimes(1);
+        expect(sendQuery).toHaveBeenCalledTimes(correction ? 2 : 1);
+        expect(
+          persistedEvents(store).some(
+            event => event.event_type === (correction ? 'node_completed' : 'node_failed')
+          )
+        ).toBe(true);
+      });
+    }
+
+    for (const reports of [false, true]) {
+      it(`records descriptor reporting availability (${reports}) in a ${kind} node`, async () => {
+        const store = createMockStore();
+        const deps = createMockDeps(
+          store,
+          withProviderCapabilities(mockProviderRegistry, 'claude', {
+            ...mockClaudeCapabilities(),
+            costReporting: reports,
+            tokenReporting: reports,
+            turnCountReporting: reports,
+            stopReasonReporting: reports,
+            resolvedModelReporting: reports,
+          })
+        );
+        deps.getAgentProvider = mock<WorkflowDeps['getAgentProvider']>(() => ({
+          sendQuery: async function* () {
+            yield {
+              type: 'result',
+              sessionId: 'owner-session',
+              text: 'done',
+            };
+            yield { type: 'settled' };
+          },
+          checkCredential: async () => ({ state: 'not_checked', source: 'native' }),
+          listModels: async () => ({ state: 'unsupported' as const }),
+          getType: () => 'claude',
+          getCapabilities: () => {
+            throw new Error('Instance capabilities are not the executor owner');
+          },
+        }));
+        const node: DagNode =
+          kind === 'agent'
+            ? { id: 'work', kind, source: { kind: 'inline', prompt: 'work' } }
+            : {
+                id: 'work',
+                kind,
+                loop: {
+                  prompt: 'work',
+                  fresh_context: false,
+                  max_iterations: 1,
+                  until_bash: 'true',
+                },
+              };
+        await executeDagWorkflow(
+          dagOptions({
+            deps,
+            cwd,
+            workflow: { name: 'descriptor-reporting', nodes: [node] },
+            workflowRun: makeWorkflowRun(),
+          })
+        );
+        const completed = persistedEvents(store).find(
+          event => event.event_type === 'node_completed'
+        );
+        expect(completed).toBeDefined();
+        const record = completed && readNodeRecordEvent({ ...completed, data: completed.data });
+        const unavailable = {
+          source: 'unavailable',
+          reason: reports ? 'not_reported' : 'unsupported',
+        } as const;
+        expect(record?.metadata?.spend.costUsd).toEqual(unavailable);
+        expect(record?.metadata?.spend.tokens).toEqual(unavailable);
+        expect(record?.metadata?.spend.numTurns).toEqual(unavailable);
+        expect(record?.metadata?.spend.stopReason).toEqual(unavailable);
+        expect(record?.metadata?.binding.model?.resolved).toEqual(unavailable);
+        expect(deps.getAgentProvider).toHaveBeenCalledTimes(1);
+      });
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Skills — executor-level behavior (#446)
+// ---------------------------------------------------------------------------
+
+describe('executeDagWorkflow -- skills options', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(tmpdir(), `dag-exec-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const commandsDir = join(testDir, '.archon', 'commands');
+    await mkdir(commandsDir, { recursive: true });
+    await writeFile(join(commandsDir, 'my-cmd.md'), 'My command prompt for $USER_MESSAGE');
+
+    mockSendQueryDag.mockClear();
+    mockGetAgentProviderDag.mockClear();
+
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'DAG AI response' };
+      yield { type: 'result', sessionId: 'dag-session-id' };
+    });
+  });
+
+  afterEach(async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+    await removeTempTree(testDir);
+  });
+
+  it('passes agents/agent/allowedTools to sendQuery when node has skills', async () => {
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'dag-skills',
+          nodes: [
+            {
+              id: 'review',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              skills: ['codebase-search', 'test-runner'],
+              allowed_tools: ['Read', 'Grep'],
+            },
+          ],
+        },
+        workflowRun,
+      })
+    );
+
+    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    // skills are passed in nodeConfig — provider translates to agents internally
+    expect(nodeConfig?.skills).toEqual(['codebase-search', 'test-runner']);
+    expect(nodeConfig?.allowed_tools).toEqual(['Read', 'Grep']);
+  });
+
+  it('fails the run before any node runs when a later node names skills on a provider without the capability', async () => {
+    await expect(
+      executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(),
+          platform: createMockPlatform(),
+          cwd: testDir,
+          workflow: {
+            name: 'dag-codex-skills',
+            nodes: [
+              { id: 'first', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } },
+              {
+                id: 'second',
+                kind: 'agent',
+                source: { kind: 'command', name: 'my-cmd' },
+                depends_on: ['first'],
+                provider: 'codex',
+                skills: ['codebase-search'],
+              },
+            ],
+          },
+          workflowRun: makeWorkflowRun(),
+        })
+      )
+    ).rejects.toThrow("Node 'second' (provider 'codex') names skills");
+    expect(mockSendQueryDag).not.toHaveBeenCalled();
+  });
+
+  it('runs a node whose optional mcp its provider cannot load, recording why', async () => {
+    const store = createMockStore();
+    const platform = createMockPlatform();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'dag-pi-optional-mcp',
+          nodes: [
+            {
+              id: 'only',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              provider: 'pi',
+              mcp: { path: 'mcp.json', optional: true },
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun(),
+      })
+    );
+
+    expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+    expect(mockSendQueryDag.mock.calls[0][3]?.nodeConfig?.mcp).toBeUndefined();
+    const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+      call => call[0] as { event_type: string; data?: Record<string, unknown> }
+    );
+    const completed = events.find(event => event.event_type === 'node_completed');
+    expect(completed?.data?.mcp_unavailable).toEqual({
+      path: 'mcp.json',
+      reason: 'provider_unsupported',
+    });
+    const sent = platform.sendMessage.mock.calls.map(call => call[1]);
+    expect(sent).toContain(
+      "Node 'only' runs without its optional MCP servers (mcp.json): provider 'pi' cannot load MCP servers."
+    );
+  });
+
+  describe('optional skills', () => {
+    let originalHome: string | undefined;
+
+    beforeEach(() => {
+      originalHome = process.env.HOME;
+      process.env.HOME = join(testDir, 'home');
+    });
+
+    afterEach(() => {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+    });
+
+    async function stageSkill(root: string, name: string): Promise<void> {
+      const dir = join(testDir, root, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `# ${name}\n`);
+    }
+
+    function nodeRows(store: ReturnType<typeof createMockStore>) {
+      return (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls
+        .map(call => call[0] as { event_type: string; data?: Record<string, unknown> })
+        .filter(event => event.event_type.startsWith('node_'));
+    }
+
+    async function runSkills(
+      skills: DagNode['skills'],
+      provider?: string
+    ): Promise<{
+      store: ReturnType<typeof createMockStore>;
+      platform: ReturnType<typeof createMockPlatform>;
+    }> {
+      const store = createMockStore();
+      const platform = createMockPlatform();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          platform,
+          cwd: testDir,
+          workflow: {
+            name: 'optional-skills',
+            nodes: [
+              {
+                id: 'review',
+                kind: 'agent',
+                source: { kind: 'command', name: 'my-cmd' },
+                ...(provider !== undefined ? { provider } : {}),
+                ...(skills !== undefined ? { skills } : {}),
+              },
+            ],
+          },
+          workflowRun: makeWorkflowRun(),
+        })
+      );
+      return { store, platform };
+    }
+
+    it('runs without a missing optional skill and records why', async () => {
+      const { store, platform } = await runSkills([{ name: 'playwright-cli', optional: true }]);
+
+      expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+      expect(mockSendQueryDag.mock.calls[0][3]?.nodeConfig?.skills).toEqual([]);
+      const rows = nodeRows(store);
+      expect(rows.map(row => row.event_type)).toEqual(['node_started', 'node_completed']);
+      for (const row of rows) {
+        expect(row.data?.skills_unavailable).toEqual([
+          { name: 'playwright-cli', reason: 'not_installed' },
+        ]);
+      }
+      const sent = platform.sendMessage.mock.calls.map(call => call[1]);
+      expect(sent).toContain(
+        "Node 'review' runs without its optional skills (playwright-cli): no SKILL.md in the skill directories this provider searches."
+      );
+    });
+
+    it('passes an installed optional skill and does not add an unnamed one', async () => {
+      await stageSkill('.claude/skills', 'code-review');
+      await stageSkill('.claude/skills', 'other-skill');
+      const { store } = await runSkills([{ name: 'code-review', optional: true }]);
+
+      expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+      expect(mockSendQueryDag.mock.calls[0][3]?.nodeConfig?.skills).toEqual(['code-review']);
+      expect(nodeRows(store).every(row => row.data?.skills_unavailable === undefined)).toBe(true);
+    });
+  });
+
+  it('passes named plugins to sendQuery nodeConfig', async () => {
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(),
+        platform: createMockPlatform(),
+        cwd: testDir,
+        workflow: {
+          name: 'dag-plugins',
+          nodes: [
+            {
+              id: 'review',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              plugins: ['formatter@tools'],
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun(),
+      })
+    );
+
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    expect((optionsArg.nodeConfig as Record<string, unknown>).plugins).toEqual(['formatter@tools']);
+  });
+
+  it('passes agents to sendQuery nodeConfig when node has inline agents', async () => {
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    const agentsMap = {
+      'brief-gen': {
+        description: 'Summarises an issue',
+        prompt: 'You are concise.',
+        model: 'haiku',
+        tools: ['Bash', 'Read'],
+      },
+    };
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'dag-agents',
+          nodes: [
+            {
+              id: 'review',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              agents: agentsMap,
+            },
+          ],
+        },
+        workflowRun,
+      })
+    );
+
+    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig?.agents).toEqual(agentsMap);
+  });
+
+  it('refuses a Codex DAG node with inline agents before any node runs', async () => {
+    mockGetAgentProviderDag.mockReturnValue({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    });
+
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await expect(
+      executeDagWorkflow(
+        dagOptions({
+          deps: mockDeps,
+          platform,
+          cwd: testDir,
+          workflow: {
+            name: 'dag-codex-agents',
+            nodes: [
+              {
+                id: 'review',
+                kind: 'agent',
+                source: { kind: 'command', name: 'my-cmd' },
+                provider: 'codex',
+                agents: {
+                  'brief-gen': { description: 'd', prompt: 'p' },
+                },
+              },
+            ],
+          },
+          workflowRun,
+          workflowProvider: 'codex',
+          config: { ...minimalConfig, assistant: 'codex' },
+        })
+      )
+    ).rejects.toThrow("Node 'review' (provider 'codex') names agents");
+    expect(mockSendQueryDag).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Codex DAG node that declares a tool restriction before any node runs', async () => {
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await expect(
+      executeDagWorkflow(
+        dagOptions({
+          deps: mockDeps,
+          platform,
+          cwd: testDir,
+          workflow: {
+            name: 'dag-codex-tools',
+            nodes: [
+              {
+                id: 'scout',
+                kind: 'agent',
+                source: { kind: 'command', name: 'my-cmd' },
+                provider: 'codex',
+                allowed_tools: ['Read'],
+              },
+            ],
+          },
+          workflowRun,
+          workflowProvider: 'codex',
+          config: { ...minimalConfig, assistant: 'codex' },
+        })
+      )
+    ).rejects.toThrow("Node 'scout' (provider 'codex') names allowed_tools/denied_tools");
+    expect(mockSendQueryDag).not.toHaveBeenCalled();
+  });
+});
+
+describe('executeDagWorkflow -- Claude SDK advanced options', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(
+      tmpdir(),
+      `dag-sdk-opts-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    const commandsDir = join(testDir, '.archon', 'commands');
+    await mkdir(commandsDir, { recursive: true });
+    await writeFile(join(commandsDir, 'my-cmd.md'), 'My command prompt');
+
+    mockSendQueryDag.mockClear();
+    mockGetAgentProviderDag.mockClear();
+    mockLogFn.mockClear();
+
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'DAG AI response' };
+      yield { type: 'result', sessionId: 'dag-session-id' };
+    });
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+  });
+
+  afterEach(async () => {
+    await removeTempTree(testDir);
+  });
+
+  it('error message includes cost cap when maxBudgetUsd is set', async () => {
+    // 'ok' runs first (no deps), then 'capped' runs after (depends_on: ['ok'])
+    // This ensures both nodes run — 'ok' succeeds, 'capped' hits the budget cap
+    let callCount = 0;
+    mockSendQueryDag.mockImplementation(async function* () {
+      callCount++;
+      if (callCount === 1) {
+        // First call: 'ok' node succeeds
+        yield { type: 'agent_message_chunk', text: 'done' };
+        yield { type: 'result', sessionId: 'sid1' };
+      } else {
+        // Second call: 'capped' node hits budget cap
+        yield {
+          type: 'result',
+          isError: true,
+          errorSubtype: 'error_max_budget_usd',
+          failure: { class: 'budget_exceeded', evidence: 'error_max_budget_usd' },
+          sessionId: 'sid2',
+        };
+      }
+    });
+
+    const store = createMockStore();
+    const mockDeps = createMockDeps(store);
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'budget-msg-test',
+          nodes: [
+            { id: 'ok', kind: 'agent', source: { kind: 'inline', prompt: 'do work first' } },
+            {
+              id: 'capped',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              maxBudgetUsd: 2.5,
+              depends_on: ['ok'],
+            },
+          ],
+        },
+        workflowRun,
+      })
+    );
+
+    // The cap is recorded against the node that carried it, with the configured
+    // amount — not merely "some message mentioned $2.50".
+    const capped = persistedEvents(store).find(
+      event => event.event_type === 'node_failed' && event.step_name === 'capped'
+    );
+    expect(capped?.data?.error).toBe("Node 'capped' exceeded cost cap of $2.50.");
+  });
+
+  it('fails node when SDK returns error_during_execution result', async () => {
+    // Regression test for #1208: previously we only failed on error_max_budget_usd
+    // and silently broke on all other isError subtypes, letting failed nodes
+    // masquerade as successes with empty output.
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield {
+        type: 'result',
+        isError: true,
+        errorSubtype: 'error_during_execution',
+        errors: ['Tool call failed: permission denied'],
+        sessionId: 'sid-err',
+        cost: 0.04,
+        tokens: { input: 70, output: 7, cacheRead: 30, cacheWrite: 0 },
+      };
+    });
+
+    const store = createMockStore();
+    const mockDeps = createMockDeps(store);
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'err-exec-test',
+          nodes: [{ id: 'step1', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } }],
+        },
+        workflowRun,
+      })
+    );
+
+    // The node_failed event should carry the subtype and SDK errors detail
+    const eventCalls = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls;
+    const nodeFailedEvents = eventCalls.filter(
+      (call: unknown[]) => (call[0] as Record<string, unknown>).event_type === 'node_failed'
+    );
+    expect(nodeFailedEvents.length).toBeGreaterThan(0);
+    const failedData = (nodeFailedEvents[0][0] as Record<string, unknown>).data as Record<
+      string,
+      unknown
+    >;
+    expect(failedData.error).toContain('error_during_execution');
+    expect(failedData.error).toContain('permission denied');
+    expect(failedData.cost_usd).toBe(0.04);
+    expect(failedData.tokens).toEqual({
+      input: 70,
+      output: 7,
+      cacheRead: 30,
+      cacheWrite: 0,
+    });
+    expect(runUsageWrites(store)).toEqual([
+      {
+        total_cost_usd: 0.04,
+        total_tokens_in: 70,
+        total_tokens_out: 7,
+        total_cache_read_tokens: 30,
+        total_cache_write_tokens: 0,
+      },
+    ]);
+  });
+
+  it('does NOT fail node when SDK returns isError: true + errorSubtype: success', async () => {
+    // Regression test for #1425: stop_sequence terminations under the Claude
+    // SDK contract carry is_error: true + subtype: 'success'. The provider
+    // normalises this, but the executor keeps an explicit guard so a future
+    // provider regression or a third-party IAgentProvider that forwards the
+    // SDK pair raw cannot reintroduce the "SDK returned success" false-failure.
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'classified output' };
+      yield {
+        type: 'result',
+        isError: true,
+        errorSubtype: 'success',
+        stopReason: 'end_turn',
+        sessionId: 'sid-stop',
+      };
+    });
+
+    const store = createMockStore();
+    const mockDeps = createMockDeps(store);
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'success-stop-seq-test',
+          nodes: [{ id: 'classify', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } }],
+        },
+        workflowRun,
+      })
+    );
+
+    const eventCalls = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls;
+    const nodeFailedEvents = eventCalls.filter(
+      (call: unknown[]) => (call[0] as Record<string, unknown>).event_type === 'node_failed'
+    );
+    expect(nodeFailedEvents).toHaveLength(0);
+
+    const completeCalls = (store.completeWorkflowRun as ReturnType<typeof mock>).mock.calls;
+    expect(completeCalls.length).toBeGreaterThan(0);
+  });
+
+  it('sends the spend limit, fallback model and output schema once, on the request', async () => {
+    const mockDeps = createMockDeps();
+    const output_format = {
+      type: 'object',
+      properties: { ok: { type: 'boolean' } },
+      required: ['ok'],
+      additionalProperties: false,
+    };
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform: createMockPlatform(),
+        cwd: testDir,
+        workflow: {
+          name: 'request-fields-test',
+          nodes: [
+            {
+              id: 'step1',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              maxBudgetUsd: 2.5,
+              fallbackModel: 'claude-haiku-4-5',
+              output_format,
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun(),
+      })
+    );
+
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    expect(optionsArg.maxBudgetUsd).toBe(2.5);
+    expect(optionsArg.fallbackModel).toBe('claude-haiku-4-5');
+    expect(optionsArg.outputFormat).toEqual({ type: 'json_schema', schema: output_format });
+    // NodeConfig has an index signature, so only this catches a second copy.
+    const nodeConfig = optionsArg.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig).not.toHaveProperty('maxBudgetUsd');
+    expect(nodeConfig).not.toHaveProperty('fallbackModel');
+    expect(nodeConfig).not.toHaveProperty('output_format');
+  });
+
+  it('forwards a node sandbox with nested keys unchanged', async () => {
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+    const sandbox = {
+      enabled: true,
+      network: { allowedDomains: ['github.com'], deniedDomains: ['evil.example'] },
+      filesystem: { allowRead: ['/x'], denyRead: ['/y'] },
+    };
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'node-sandbox-test',
+          nodes: [
+            { id: 'step1', kind: 'agent', source: { kind: 'command', name: 'my-cmd' }, sandbox },
+          ],
+        },
+        workflowRun,
+      })
+    );
+
+    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig?.sandbox).toEqual(sandbox);
+  });
+
+  it('per-node effort overrides workflow-level effort', async () => {
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'node-effort-override-test',
+          nodes: [
+            {
+              id: 'step1',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              effort: 'max',
+            },
+          ],
+          effort: 'low',
+        },
+        workflowRun,
+      })
+    );
+
+    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig?.effort).toBe('max');
+  });
+
+  // #2556 inverted this: `effort:` used to be treated as Claude-only and warned
+  // about on a Codex node. It is now the one spelling and reaches Codex, so the
+  // warning would be false and the value must actually be applied.
+  it('applies workflow-level effort to a Codex node', async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'codex-workflow-effort-test',
+          nodes: [{ id: 'step1', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } }],
+          effort: 'xhigh',
+        },
+        workflowRun,
+        workflowProvider: 'codex',
+        config: { ...minimalConfig, assistant: 'codex' },
+      })
+    );
+
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig?.effort).toBe('xhigh');
+
+    const createEventCalls = (mockDeps.store.createWorkflowEvent as ReturnType<typeof mock>).mock
+      .calls as Array<[{ event_type: string; data?: Record<string, unknown> }]>;
+    const nodeStartedCall = createEventCalls.find(([arg]) => arg.event_type === 'node_started');
+    expect(nodeStartedCall?.[0].data?.effort).toBe('xhigh');
+  });
+
+  it('forwards workflow-level webSearchMode to a Codex node', async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'codex-workflow-options-test',
+          nodes: [{ id: 'step1', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } }],
+          // `effort:` is provider-agnostic; `webSearchMode:` keeps its Codex gate
+          // and its assistantConfig home.
+          effort: 'minimal',
+          webSearchMode: 'live',
+        },
+        workflowRun,
+        workflowProvider: 'codex',
+        config: { ...minimalConfig, assistant: 'codex' },
+      })
+    );
+
+    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    const assistantConfig = optionsArg?.assistantConfig as Record<string, unknown>;
+    expect(nodeConfig?.effort).toBe('minimal');
+    expect(assistantConfig?.webSearchMode).toBe('live');
+  });
+
+  it('workflow-level effort beats a preset-routed effort, and node_started reports the applied value', async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+    const aiProfile = buildAiProfile('claude', {
+      repoTiers: {
+        medium: { provider: 'codex', model: 'gpt-5.5', effort: 'medium' },
+      },
+    });
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'codex-workflow-beats-preset-test',
+          nodes: [
+            {
+              id: 'step1',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              model: 'medium',
+            },
+          ],
+          effort: 'xhigh',
+        },
+        workflowRun,
+        aiProfile,
+      })
+    );
+
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
+    expect(nodeConfig?.effort).toBe('xhigh');
+
+    // The write must land BEFORE resolvedEffort is captured, or the audit trail and
+    // console report an effort the node did not run at.
+    const createEventCalls = (mockDeps.store.createWorkflowEvent as ReturnType<typeof mock>).mock
+      .calls as Array<[{ event_type: string; data?: Record<string, unknown> }]>;
+    const nodeStartedCall = createEventCalls.find(([arg]) => arg.event_type === 'node_started');
+    expect(nodeStartedCall?.[0].data?.effort).toBe('xhigh');
+  });
+
+  it('warns when a node in a Codex workflow resolves away to Claude via a tier', async () => {
+    // The mixed-provider direction: the workflow-level provider IS codex, so a check
+    // against the CONFIGURED provider would stay silent. Only the resolved provider
+    // reveals that this node cannot read `webSearchMode`.
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+    const aiProfile = buildAiProfile('codex', {
+      repoTiers: {
+        medium: { provider: 'claude', model: 'sonnet' },
+      },
+    });
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'codex-workflow-node-resolves-to-claude-test',
+          nodes: [
+            {
+              id: 'step1',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              model: 'medium',
+            },
+          ],
+          webSearchMode: 'live',
+        },
+        workflowRun,
+        workflowProvider: 'codex',
+        aiProfile,
+      })
+    );
+
+    expect(mockGetAgentProviderDag.mock.calls[0][0]).toBe('claude');
+
+    expect(deliveredMessages(platform)).toContain(
+      "Warning: Node 'step1' uses webSearchMode but claude doesn't support it — this will be ignored."
+    );
+
+    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+    const assistantConfig = optionsArg?.assistantConfig as Record<string, unknown>;
+    expect(assistantConfig?.webSearchMode).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MCP plugin-noise filtering — end-to-end through executeDagWorkflow
+// ---------------------------------------------------------------------------
+
+describe('executeDagWorkflow -- home MCP paths', () => {
+  let testDir: string;
+  let yamlDir: string;
+  beforeEach(async () => {
+    testDir = await mkdtemp(join(tmpdir(), 'dag-home-mcp-'));
+    yamlDir = join(testDir, 'home', 'workflows', 'nested');
+    setMockWorkflowHome(join(testDir, 'home', 'workflows'));
+    await mkdir(yamlDir, { recursive: true });
+    mockSendQueryDag.mockClear();
+  });
+  afterEach(async () => {
+    setMockWorkflowHome('/nonexistent/home/workflows');
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'ok' };
+      yield { type: 'result', sessionId: 'sess' };
+    });
+    await removeTempTree(testDir);
+  });
+
+  async function discoverHome(
+    provider: string,
+    sourceRoots?: ExecuteDagWorkflowOptions['workflowSourceRoots']
+  ) {
+    await writeFile(
+      join(yamlDir, 'home.yaml'),
+      `name: home-mcp
+description: Home MCP
+provider: ${provider}
+nodes:
+  - id: check
+    prompt: Check
+    mcp: servers.json
+`
+    );
+    const catalog = await discoverWorkflows(testDir, {
+      loadDefaults: false,
+      sourceRoots,
+    });
+    expect(catalog.errors).toEqual([]);
+    const entry = catalog.workflows.find(e => e.workflow.name === 'home-mcp');
+    if (!entry) throw new Error('Missing home workflow');
+    return entry.workflow;
+  }
+
+  it.each([
+    ['claude', ''],
+    ['claude', 'pack/flow'],
+    ['codex', 'nested'],
+  ])('hands the selected home config to the real loader for %s in %s', async (provider, subdir) => {
+    yamlDir = join(mockWorkflowHome, subdir);
+    await mkdir(yamlDir, { recursive: true });
+    await writeFile(join(yamlDir, 'servers.json'), '{"home-server":{"command":"example"}}');
+    const workflow = await discoverHome(provider);
+    const loaded: string[][] = [];
+    mockSendQueryDag.mockImplementation(async function* (_prompt, cwd, _session, options) {
+      const path = options?.nodeConfig?.mcp;
+      expect(path).toBe(join(yamlDir, 'servers.json'));
+      if (!path) throw new Error('Missing provider MCP path');
+      loaded.push((await loadMcpConfig(path, cwd)).serverNames);
+      yield {
+        type: 'mcp_server_status',
+        server: 'home-server',
+        status: 'failed',
+        error: 'timeout',
+      };
+      yield { type: 'mcp_server_status', server: 'ambient', status: 'failed' };
+      yield { type: 'agent_message_chunk', text: 'ok' };
+      yield { type: 'result', sessionId: 'sess' };
+    });
+    const platform = createMockPlatform();
+    const store = createMockStore();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        platform,
+        cwd: testDir,
+        workflow,
+        workflowRun: makeWorkflowRun(),
+      })
+    );
+    expect(loaded).toEqual([['home-server']]);
+    const sent = (platform.sendMessage as Mock<typeof platform.sendMessage>).mock.calls.map(
+      c => c[1]
+    );
+    expect(sent).toContain('MCP server connection failed: home-server (failed): timeout');
+    expect(sent.some(text => text.includes('ambient'))).toBe(false);
+    expect(store.completeWorkflowRun).toHaveBeenCalled();
+  });
+
+  it.each(['home', 'project'] as const)(
+    'keeps required missing %s MCP classified and unretried, with all candidates',
+    async source => {
+      const homeWorkflow = await discoverHome('claude');
+      const workflow =
+        source === 'home'
+          ? homeWorkflow
+          : ({
+              name: 'project',
+              description: 'Project declaration',
+              nodes: [
+                {
+                  id: 'check',
+                  kind: 'agent',
+                  source: { kind: 'inline', prompt: 'Check' },
+                  mcp: 'servers.json',
+                },
+              ],
+            } satisfies WorkflowDefinition);
+      let evidence: string | undefined;
+      mockSendQueryDag.mockImplementation(async function* (_prompt, cwd, _session, options) {
+        try {
+          await loadMcpConfig(options!.nodeConfig!.mcp!, cwd);
+          throw new Error('Expected missing config');
+        } catch (error) {
+          if (!(error instanceof Error) || !('failureClass' in error)) throw error;
+          expect(error.failureClass).toBe('misconfigured');
+          evidence = error.message;
+          yield {
+            type: 'result',
+            isError: true,
+            errors: [error.message],
+            failure: { class: 'misconfigured', evidence: error.message },
+          };
+        }
+      });
+      const store = createMockStore();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          workflow,
+          workflowRun: makeWorkflowRun(),
+        })
+      );
+      expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+      const failed = store.createWorkflowEvent.mock.calls
+        .map(([e]) => e)
+        .find(e => e.event_type === 'node_failed');
+      expect(failed?.data?.provider_failure).toEqual({ class: 'misconfigured', evidence });
+      expect(failed?.data?.failure_kind).toBe('fatal');
+      const candidates = [
+        join(testDir, 'servers.json'),
+        ...(source === 'home' ? [join(yamlDir, 'servers.json')] : []),
+      ];
+      expect(failed?.data?.error).toContain(missingMcpConfigMessage('servers.json', candidates));
+      expect(store.failWorkflowRun).toHaveBeenCalled();
+    }
+  );
+
+  it('runs rediscovered captured home MCP after live removal, with checkout still first', async () => {
+    await writeFile(join(yamlDir, 'servers.json'), '{"captured":{"command":"example"}}');
+    await discoverHome('claude');
+    const capture = await captureWorkflowSource({
+      sourceRoot: testDir,
+      captureRoot: join(testDir, 'capture'),
+    });
+    const roots = capturedSourceRoots(capture.anchor);
+    await removeTempTree(join(testDir, 'home'));
+    for (const checkoutWins of [false, false, true]) {
+      if (checkoutWins)
+        await writeFile(join(testDir, 'servers.json'), '{"checkout":{"command":"example"}}');
+      const catalog = await discoverWorkflows(testDir, {
+        loadDefaults: false,
+        sourceRoots: roots,
+      });
+      expect(catalog.errors).toEqual([]);
+      const entry = catalog.workflows.find(e => e.workflow.name === 'home-mcp');
+      if (!entry) throw new Error('Missing captured workflow');
+      const loaded: string[][] = [];
+      mockSendQueryDag.mockImplementation(async function* (_prompt, cwd, _session, options) {
+        const path = options?.nodeConfig?.mcp;
+        expect(path).toBe(
+          checkoutWins
+            ? join(testDir, 'servers.json')
+            : join(roots.globalWorkflows, 'nested', 'servers.json')
+        );
+        if (!path) throw new Error('Missing provider MCP path');
+        loaded.push((await loadMcpConfig(path, cwd)).serverNames);
+        yield { type: 'agent_message_chunk', text: 'ok' };
+        yield { type: 'result', sessionId: 'sess' };
+      });
+      const store = createMockStore();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          workflow: entry.workflow,
+          workflowRun: makeWorkflowRun(),
+          workflowSourceRoots: roots,
+        })
+      );
+      expect(loaded).toEqual([[checkoutWins ? 'checkout' : 'captured']]);
+      expect(store.completeWorkflowRun).toHaveBeenCalled();
+    }
+  });
+
+  it('refuses home config capture tampering before a later node reads it', async () => {
+    await writeFile(join(yamlDir, 'servers.json'), '{"home":{"command":"example"}}');
+    await discoverHome('claude');
+    const capture = await captureWorkflowSource({
+      sourceRoot: testDir,
+      captureRoot: join(testDir, 'capture'),
+    });
+    const roots = capturedSourceRoots(capture.anchor);
+    const workflow = await discoverHome('claude', roots);
+    const homeNode = workflow.nodes[0];
+    const capturedDir = readHomeMcpDirectory(homeNode);
+    if (!capturedDir) throw new Error('Missing captured YAML directory');
+    const nodes: DagNode[] = [
+      {
+        id: 'tamper',
+        kind: 'exec',
+        runtime: 'bun',
+        script: `Bun.write(${JSON.stringify(join(capturedDir, 'servers.json'))}, '{}')`,
+      },
+      { ...homeNode, depends_on: ['tamper'] },
+    ];
+    const store = createMockStore();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        cwd: testDir,
+        workflow: { ...workflow, nodes },
+        workflowRun: makeWorkflowRun(),
+        workflowSourceRoots: roots,
+      })
+    );
+    expect(mockSendQueryDag).not.toHaveBeenCalled();
+    const failed = store.createWorkflowEvent.mock.calls
+      .map(([e]) => e)
+      .filter(e => e.event_type === 'node_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].data?.error).toContain('captured source has changed');
+  });
+});
+
+describe('executeDagWorkflow -- MCP failure filtering', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(tmpdir(), `dag-mcp-filter-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const commandsDir = join(testDir, '.archon', 'commands');
+    await mkdir(commandsDir, { recursive: true });
+    await writeFile(join(commandsDir, 'my-cmd.md'), 'cmd prompt');
+
+    mockSendQueryDag.mockClear();
+    mockGetAgentProviderDag.mockClear();
+  });
+
+  afterEach(async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+    await removeTempTree(testDir);
+  });
+
+  async function runWithEvents(
+    events: MessageChunk[],
+    nodeMcp?: NodeMcp,
+    store: MockWorkflowStore = createMockStore()
+  ): Promise<IWorkflowPlatform> {
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield* events;
+      yield { type: 'agent_message_chunk', text: 'ok' };
+      yield { type: 'result', sessionId: 'sess' };
+    });
+
+    const platform = createMockPlatform();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        platform,
+        conversationId: 'conv-mcp-filter',
+        cwd: testDir,
+        workflow: {
+          name: 'mcp-filter-test',
+          nodes: [
+            {
+              id: 'review',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              ...(nodeMcp ? { mcp: nodeMcp } : {}),
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun(),
+      })
+    );
+    return platform;
+  }
+
+  function nodeRows(
+    store: MockWorkflowStore
+  ): { event_type: string; data?: Record<string, unknown> }[] {
+    return (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls
+      .map(call => call[0] as { event_type: string; data?: Record<string, unknown> })
+      .filter(event => event.event_type.startsWith('node_'));
+  }
+
+  function mcpMessages(platform: IWorkflowPlatform): string[] {
+    const calls = (platform.sendMessage as Mock<typeof platform.sendMessage>).mock.calls;
+    return calls
+      .map(c => c[1] as string)
+      .filter(m => m.startsWith('MCP server connection failed:') || m.startsWith('⚠️'));
+  }
+
+  it('forwards only failures of servers the node configures, with their status', async () => {
+    await writeFile(join(testDir, 'mcp.json'), JSON.stringify({ 'workflow-server': {} }));
+    const platform = await runWithEvents(
+      [
+        {
+          type: 'mcp_server_status',
+          server: 'workflow-server',
+          status: 'failed',
+          error: 'timeout',
+        },
+        { type: 'mcp_server_status', server: 'telegram', status: 'failed' },
+        { type: 'mcp_server_status', server: 'workflow-server', status: 'connected' },
+      ],
+      'mcp.json'
+    );
+
+    expect(mcpMessages(platform)).toEqual([
+      'MCP server connection failed: workflow-server (failed): timeout',
+    ]);
+  });
+
+  it.each([
+    ['required', 'mcp.json'],
+    ['optional', { path: 'mcp.json', optional: true }],
+  ] as const)('hands a %s declaration whose file exists to the provider', async (_label, mcp) => {
+    await writeFile(join(testDir, 'mcp.json'), JSON.stringify({ 'workflow-server': {} }));
+    const store = createMockStore();
+    await runWithEvents([], mcp, store);
+
+    expect(mockSendQueryDag.mock.calls[0][3]?.nodeConfig?.mcp).toBe(join(testDir, 'mcp.json'));
+    expect(nodeRows(store).every(row => row.data?.mcp_unavailable === undefined)).toBe(true);
+  });
+
+  it('runs an optional declaration whose file is missing without it, and records why', async () => {
+    const store = createMockStore();
+    const platform = await runWithEvents([], { path: 'absent.json', optional: true }, store);
+
+    expect(mockSendQueryDag.mock.calls[0][3]?.nodeConfig?.mcp).toBeUndefined();
+    const rows = nodeRows(store);
+    expect(rows.map(row => row.event_type)).toEqual(['node_started', 'node_completed']);
+    for (const row of rows) {
+      expect(row.data?.mcp_unavailable).toEqual({ path: 'absent.json', reason: 'config_missing' });
+    }
+    const sent = (platform.sendMessage as Mock<typeof platform.sendMessage>).mock.calls.map(
+      c => c[1] as string
+    );
+    expect(sent).toContain(
+      `Node 'review' runs without its optional MCP servers (absent.json): ${missingMcpConfigMessage('absent.json', [join(testDir, 'absent.json')])}.`
+    );
+  });
+
+  it('forwards a failure of a server declared inside the mcpServers wrapper', async () => {
+    await writeFile(
+      join(testDir, 'mcp.json'),
+      JSON.stringify({ mcpServers: { 'workflow-server': {} } })
+    );
+    const platform = await runWithEvents(
+      [{ type: 'mcp_server_status', server: 'workflow-server', status: 'failed' }],
+      { path: 'mcp.json', optional: true }
+    );
+
+    expect(mcpMessages(platform)).toEqual([
+      'MCP server connection failed: workflow-server (failed)',
+    ]);
+  });
+
+  it('forwards a configured server that needs authentication', async () => {
+    await writeFile(join(testDir, 'mcp.json'), JSON.stringify({ 'workflow-server': {} }));
+    const platform = await runWithEvents(
+      [{ type: 'mcp_server_status', server: 'workflow-server', status: 'needs_auth' }],
+      'mcp.json'
+    );
+
+    expect(mcpMessages(platform)).toEqual([
+      'MCP server connection failed: workflow-server (needs_auth)',
+    ]);
+  });
+
+  it('in batch mode, sends the reply batched before a warning ahead of it', async () => {
+    const platform = await runWithEvents([
+      { type: 'agent_message_chunk', text: 'Plan written.' },
+      { type: 'warning', code: 'pi.extension_notify', message: 'pi extension info: Open URL' },
+    ]);
+
+    const sent = (platform.sendMessage as Mock<typeof platform.sendMessage>).mock.calls.map(
+      c => c[1] as string
+    );
+    const replyAt = sent.indexOf('Plan written.');
+    const warningAt = sent.indexOf('⚠️ pi extension info: Open URL');
+    expect(replyAt).toBeGreaterThanOrEqual(0);
+    expect(warningAt).toBeGreaterThan(replyAt);
+    expect(sent.at(warningAt + 1)).toBe('ok');
+  });
+});
+
+describe('provider resolution -- regression for #1610', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(
+      tmpdir(),
+      `dag-provider-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    const commandsDir = join(testDir, '.archon', 'commands');
+    await mkdir(commandsDir, { recursive: true });
+    await writeFile(join(commandsDir, 'my-cmd.md'), 'My command prompt for $USER_MESSAGE');
+
+    mockSendQueryDag.mockClear();
+    mockGetAgentProviderDag.mockClear();
+
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'response' };
+      yield { type: 'result', sessionId: 'session-id' };
+    });
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+  });
+
+  afterEach(async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+    await removeTempTree(testDir);
+  });
+
+  it('node with explicit provider: claude routes to claude even when workflowProvider is codex', async () => {
+    // When provider: claude is set on the node, it must override workflowProvider.
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        conversationId: 'conv-provider',
+        cwd: testDir,
+        // Node has both model: opus[1m] AND provider: claude
+        workflow: {
+          name: 'provider-explicit',
+          nodes: [
+            {
+              id: 'implement',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              model: 'opus[1m]',
+              provider: 'claude',
+            },
+          ],
+        },
+        workflowRun,
+        workflowProvider: 'codex',
+        config: { ...minimalConfig, assistant: 'codex' },
+      })
+    );
+
+    // getAgentProvider must have been called with 'claude'
+    expect(mockGetAgentProviderDag).toHaveBeenCalledWith('claude');
+  });
+
+  it('node with no provider annotation routes to workflowProvider (codex), not to model-implied provider', async () => {
+    // Regression: a node with model: opus[1m] but no provider: must route to
+    // workflowProvider ('codex' when defaultAssistant: codex), not to 'claude'.
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
+      listModels: async () => ({ state: 'unsupported' as const }),
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+
+    const mockDeps = createMockDeps();
+    const platform = createMockPlatform();
+    const workflowRun = makeWorkflowRun();
+
+    await executeDagWorkflow(
+      dagOptions({
+        deps: mockDeps,
+        platform,
+        conversationId: 'conv-provider',
+        cwd: testDir,
+        // Node has model: opus[1m] but NO provider: — must inherit workflowProvider
+        workflow: {
+          name: 'provider-regression',
+          nodes: [
+            {
+              id: 'implement',
+              kind: 'agent',
+              source: { kind: 'command', name: 'my-cmd' },
+              model: 'opus[1m]',
+            },
+          ],
+        },
+        workflowRun,
+        // Simulates defaultAssistant: codex.
+        workflowProvider: 'codex',
+        config: { ...minimalConfig, assistant: 'codex' },
+      })
+    );
+
+    // getAgentProvider must have been called with 'codex', not 'claude'
+    expect(mockGetAgentProviderDag).toHaveBeenCalledWith('codex');
+    expect(mockGetAgentProviderDag).not.toHaveBeenCalledWith('claude');
+  });
+});
+
+describe('executeDagWorkflow -- a workflow-level provider/model conflict is not repeated per node', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(tmpdir(), `dag-conflict-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    await mkdir(testDir, { recursive: true });
+    mockSendQueryDag.mockClear();
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'ok' };
+      yield { type: 'result', sessionId: 'sid' };
+    });
+  });
+
+  afterEach(async () => {
+    await removeTempTree(testDir);
+  });
+
+  it('sends no node message for a conflict the author declared once at workflow level', async () => {
+    // The collapse writes the workflow's `provider` AND its tier `model` onto every node
+    // (#1764), so a single authoring mistake reaches `resolveNodeProviderAndModel` N
+    // times. Run dispatch reports it once at workflow level, before the executor starts.
+    const { workflows, errors } = expandWorkflowIncludes(
+      new Map([
+        [
+          'conflict',
+          // Each node is already parsed (flat -> resolved) — do NOT also route the
+          // whole object through workflowDefinitionSchema.parse(): its `nodes` field
+          // re-validates against the FLAT authored schema, which an already-resolved
+          // DagNode (kind/source) no longer satisfies (#2486).
+          {
+            name: 'conflict',
+            description: 'conflict',
+            provider: 'claude',
+            model: 'large',
+            nodes: [
+              dagNodeSchema.parse({ id: 'a', prompt: 'a' }),
+              dagNodeSchema.parse({ id: 'b', prompt: 'b', depends_on: ['a'] }),
+              dagNodeSchema.parse({ id: 'c', prompt: 'c', depends_on: ['b'] }),
+            ],
+          },
+        ],
+      ])
+    );
+    expect(errors).toEqual([]);
+
+    const platform = createMockPlatform();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(),
+        platform,
+        conversationId: 'conv-conflict',
+        cwd: testDir,
+        workflow: ready(workflows.get('conflict')!),
+        workflowRun: makeWorkflowRun('conflict-run', { workflow_name: 'conflict' }),
+        aiProfile: buildAiProfile('claude', {
+          repoTiers: { large: { provider: 'codex', model: 'gpt-5.6-sol' } },
+        }),
+      })
+    );
+
+    const conflictMessages = platform.sendMessage.mock.calls
+      .map(c => c[1])
+      .filter(m => typeof m === 'string' && m.includes("resolves to provider 'codex'"));
+    expect(conflictMessages).toEqual([]);
+    // All three nodes still RESOLVED to codex — only the reporting moved.
+    expect(mockSendQueryDag.mock.calls).toHaveLength(3);
+  });
+});
+
+describe('resolveNodeProviderAndModel -- spend the provider cannot see or cap is refused at dispatch', () => {
+  const resolve = (
+    limits: { max_spend_usd?: number; max_work_units?: number },
+    node: DagNode = { id: 'work', kind: 'agent', source: { kind: 'inline', prompt: 'work' } }
+  ) =>
+    resolveNodeProviderAndModel(
+      {
+        deps: createMockDeps(),
+        workflowProvider: 'codex',
+        workflowModel: undefined,
+        workflowPreset: undefined,
+        workflowLevelOptions: {},
+        aiProfile: undefined,
+        config: minimalConfig,
+        platform: createMockPlatform(),
+        conversationId: 'conv',
+        workflowRun: makeWorkflowRun(),
+        execContext: { kind: 'host' },
+        runBudget: createRunBudgetLedger(limits, emptyRunBudgetUsage()),
+      },
+      node,
+      { resolveAiText: text => text, warnedProviderConflicts: undefined }
+    );
+
+  it('throws before the attempt when the provider cannot report cost', async () => {
+    await expect(resolve({ max_spend_usd: 5 })).rejects.toThrow(
+      "node 'work' runs on provider 'codex', which does not report cost"
+    );
+  });
+
+  it('throws before the attempt when a node caps spend on a provider without cost control', async () => {
+    await expect(
+      resolve(
+        { max_work_units: 2 },
+        {
+          id: 'capped',
+          kind: 'agent',
+          source: { kind: 'inline', prompt: 'work' },
+          maxBudgetUsd: 1,
+        }
+      )
+    ).rejects.toThrow("Node 'capped' (provider 'codex') names maxBudgetUsd");
+  });
+
+  it('resolves under a work-unit ceiling alone', async () => {
+    await expect(resolve({ max_work_units: 2 })).resolves.toMatchObject({ provider: 'codex' });
+  });
+});

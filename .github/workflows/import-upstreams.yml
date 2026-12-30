@@ -1,0 +1,100 @@
+name: Import pinned upstream source
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-upstreams.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: upstream-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout independent repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Copy and verify upstream trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config commit.gpgsign false
+          mkdir -p vendor
+          import() {
+            local name="$1" url="$2" sha="$3"
+            local prefix="vendor/$name"
+            git fetch --no-tags --depth=1 "$url" "$sha"
+            test "$(git rev-parse FETCH_HEAD)" = "$sha"
+            local expected
+            expected="$(git rev-parse "$sha^{tree}")"
+            if git cat-file -e "HEAD:$prefix" 2>/dev/null; then
+              test "$(git rev-parse "HEAD:$prefix")" = "$expected"
+            else
+              git subtree add --prefix="$prefix" "$sha" --squash
+              test "$(git rev-parse "HEAD:$prefix")" = "$expected"
+            fi
+            printf '%s %s %s\n' "$name" "$sha" "$expected"
+            git ls-tree -r "$sha" | awk '$1 == "160000" { print "SUBMODULE: " $0 }'
+          }
+          import archon https://github.com/coleam00/Archon.git 4a6c25c5013b026ed3432b665f238794cc4c3a39
+          import archon-software-factory https://github.com/dynamous-community/archon-software-factory.git 3c99c85db3eb7070fbcd77774b9680bb0f449273
+          import harness2 https://github.com/google-research/harness2.git 6868817518876de8fd170c6a8354daca273b6191
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          repos = [
+              ("archon", "https://github.com/coleam00/Archon", "4a6c25c5013b026ed3432b665f238794cc4c3a39", "MIT"),
+              ("archon-software-factory", "https://github.com/dynamous-community/archon-software-factory", "3c99c85db3eb7070fbcd77774b9680bb0f449273", "MIT"),
+              ("harness2", "https://github.com/google-research/harness2", "6868817518876de8fd170c6a8354daca273b6191", "Apache-2.0"),
+          ]
+          entries=[]
+          for name,url,sha,license in repos:
+              p=Path("vendor")/name
+              assert (p/"LICENSE").is_file(), name
+              tree=subprocess.check_output(["git","rev-parse","HEAD:"+str(p)], text=True).strip()
+              upstream=subprocess.check_output(["git","rev-parse",sha+"^{tree}"],text=True).strip()
+              assert tree==upstream, name
+              entries.append({"id":name,"repositoryUrl":url,"commitSha":sha,"treeSha":tree,"license":license,"integrationMode":"pinned-source-subtree","localPath":str(p)})
+          Path("upstreams.lock.json").write_text(json.dumps({"schemaVersion":1,"upstreams":entries},indent=2)+"\n")
+          PY
+          cat > THIRD_PARTY_NOTICES.md <<'NOTICE'
+          # Third-party source notices
+
+          OpenWorkFactory is an independent repository. The following source trees are imported at the exact commits in upstreams.lock.json.
+
+          - Archon — Cole Medin; MIT. See vendor/archon/LICENSE.
+          - Archon Software Factory — Rasmus Widing; MIT. See vendor/archon-software-factory/LICENSE.
+          - Harness² — Google LLC; Apache-2.0. See vendor/harness2/LICENSE and upstream dependency and third-party notices.
+
+          Each imported project retains its licenses, copyright, and notices. Additional dependencies remain subject to their own terms.
+          NOTICE
+          cat > README.md <<'README'
+          # OpenWorkFactory
+
+          An open-source, local-first autonomous work factory for independently verified AI workflows across software engineering, research, writing, and other domains.
+
+          ## Project status
+
+          Bootstrap only. The imported components are upstream source snapshots, not yet integrated or certified as a working product.
+
+          ## Source layout
+
+          - `vendor/archon/` — general-purpose workflow engine
+          - `vendor/archon-software-factory/` — software workflow pack
+          - `vendor/harness2/` — recursive agent harnessing research framework
+          - `upstreams.lock.json` — exact source pins and verified tree hashes
+          - `IMPLEMENTATION_PLAN.md` — architecture, implementation phases, acceptance criteria and engineering handoff
+          - `THIRD_PARTY_NOTICES.md` — attribution and license pointers
+
+          Start with Phase 00 in the implementation plan. Do not treat any later phase as complete until its acceptance checks have passed.
+          README
+          git add README.md THIRD_PARTY_NOTICES.md upstreams.lock.json
+          if ! git diff --cached --quiet; then git commit -m "Document imported upstream source versions and attribution"; fi
+          git status --porcelain
+          git push origin HEAD:main

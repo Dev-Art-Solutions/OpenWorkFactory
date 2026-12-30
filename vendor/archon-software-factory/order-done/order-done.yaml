@@ -1,0 +1,299 @@
+name: order-done
+description: |
+  When the last member of a work order is done: report the order, and when its members
+  landed together on a branch of their own, propose that branch against the project's
+  base branch, so the land gate decides whether it lands. A work order is an item other
+  items are part of: an order of several items, or an item a split cut into members. It
+  starts each time a member lands or ends without landing, and does nothing while a
+  member is still open. It merges nothing and changes no branch. When the order came
+  from an issue, it puts the report there and closes it.
+
+model: ['@reporter', medium]
+
+inputs:
+  ordered:
+    result_of: order
+    description: What the item's last order returned. Its `issue` is the issue the item was ordered from, where the order showed that the item is in work.
+  split:
+    result_of: split
+    description: What the last split of this item returned, when it was split. A member it kept for later is not an item yet, so the issue stays open.
+  member:
+    default: ""
+    description: The key of the member whose ending started this run. The binding names it; nothing reads it but whoever reads the run.
+
+# `observes: true`: its runs act on the work order's item without being steps of it. The
+# order or the split that named the members ended the item, so it is in no list while they
+# work. A run that finds a member open leaves that as it is: it cannot stop the item, open
+# its end or end it again. `proposed` starts the land gate through a binding, and the gate
+# is a step: its run opens the item, so its ask shows. No outcome is an end: after
+# `reported` the item is still ended as the order left it, and after `proposed` the land
+# stage's merge or the close step finishes it.
+observes: true
+returns: { node: end, outcome: outcome, summary: summary }
+
+display:
+  label: Order done
+  short: Reports finished orders
+  blurb: "When the last member of a work order is done, reports the order, and proposes the members' shared branch for the land gate when they landed together."
+  outcomes:
+    open: { label: members still open, story: A member of the work order is still open; nothing was reported }
+    already: { label: already reported, story: The work order was reported before; nothing changed }
+    unknown: { label: could not tell, story: The factory could not read whether every member is done }
+    reported: { label: reported, story: Every member is done; the work order was reported }
+    proposed: { label: proposed for landing, story: "Every member is done; their shared branch was proposed, and the land gate decides" }
+  phases:
+    - label: Read
+      cards:
+        - { title: Read the order, text: "Reads whether every member is done, and the branch they shared", icon: clipboard-list, kind: script, covers: [read] }
+    - label: Report
+      cards:
+        - { title: Report, text: "Reports the order, and proposes the shared branch when the members landed on one", icon: message-square, kind: agent, covers: [report] }
+    - label: Hand on
+      cards:
+        - { title: Hand on, text: Hands a proposed branch to the land gate, icon: send, kind: script, covers: [end] }
+        - { title: Close the issue, text: "Closes the issue the order came from, with the report on it, once every member is done", icon: check, kind: script, covers: [close] }
+
+nodes:
+  # The facts the engine holds: whether every member is done, whether this order was
+  # reported before, and the branch the members shared. A member is done when its change
+  # merged, it ended, or it is itself a work order whose members are all done.
+  - id: read
+    display: { label: Reads the order's members }
+    runtime: bun
+    mutates_checkout: false
+    script: |
+      import { emit, item, refuse, runId } from 'archon:script';
+      const read = item();
+      const order = read?.workOrder ?? null;
+      if (!read || !order) refuse('No item is part of this run\'s item, so it is no work order.');
+      else {
+        // A run's `pack.workflow` is the stage's own name whether the pack is in the project
+        // or installed; another pack's runs on the item can share a name, so the pack must match.
+        const pack = read.runs.find(run => run.id === runId())?.pack?.key;
+        const reported = read.runs.some(run => run.status === 'completed'
+          && run.pack?.key === pack && run.pack?.workflow === 'order-done'
+          && (run.outcome === 'reported' || run.outcome === 'proposed'));
+        // An order that is part of a larger one landed where that one lands. The larger
+        // order proposes the branch, when its own last member is done.
+        const inside = read.links.some(link => link.kind === 'part_of' && link.direction === 'outgoing' && !link.ended);
+        emit({
+          state: reported ? 'already' : order.state,
+          key: read.item.key,
+          members: order.members.map(member => ({ key: member.item.key, state: member.state })),
+          branch: !inside && read.landing?.from.kind === 'own' ? read.landing.branch : '',
+        });
+      }
+    output_format:
+      type: object
+      properties:
+        state: { type: string, enum: [open, done, unknown, already] }
+        key: { type: string }
+        members: { type: array }
+        branch: { type: string, description: 'The branch recorded on the order itself, which its members landed on. Empty when it records none, or is part of a larger order.' }
+      required: [state, key, members, branch]
+
+  - id: report
+    display: { label: Reports the order }
+    depends_on: [read]
+    when: "$read.output.state == 'done'"
+    command: order-done
+    mutates_checkout: false
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        summary: { type: string, description: 'One line: how many members, how they ended, and whether a change is proposed.' }
+        report: { type: string, description: 'The report as text that stands alone.' }
+        members:
+          type: array
+          description: 'One entry for each member.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              key: { type: string }
+              title: { type: string, description: 'What the member was, in one line.' }
+              change: { type: string, description: 'Where its change is proposed. Empty when it proposed none.' }
+              ended: { type: string, enum: [landed, dropped, reshape, split, other], description: 'landed: its change merged. dropped: an operator dropped it. reshape: an operator sent it back to shaping, so its work is still wanted. split: it was cut into further items, which are all done. other: anything else; say what in `note`.' }
+              note: { type: string, description: 'Why it did not land, or what is still open on it. Empty when it landed and nothing is.' }
+            required: [key, title, change, ended, note]
+        left_open: { type: array, items: { type: string }, description: 'Each thing that was ordered and is not delivered, or is still running. Empty when nothing is.' }
+        sequence:
+          type: array
+          description: 'Every member that landed, in the order they landed, first landed first.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              key: { type: string }
+              behind: { type: integer, description: 'How many of its land runs ended behind.' }
+              behind_after: { type: array, items: { type: string }, description: 'Keys of the other members whose landing put it behind.' }
+              would_follow: { type: array, items: { type: string }, description: 'Keys its last link run named in would_follow.' }
+              why: { type: string, description: 'Why it landed where it did, in one sentence.' }
+            required: [key, behind, behind_after, would_follow, why]
+        base: { type: string, description: 'The project''s base branch, as you found it. Empty when no shared branch was named.' }
+        change: { type: string, description: 'The address of the change that proposes the shared branch against the base branch, opened now or found open. Empty when there is nothing to propose or it could not be opened.' }
+        title: { type: string, description: 'The title you proposed it with. Empty when you proposed nothing.' }
+        description: { type: string, description: 'The description you proposed it with, as text. Empty when you proposed nothing.' }
+        why: { type: string, description: 'When a shared branch was named and `change` is empty: why, and what an operator has to do by hand. Empty otherwise.' }
+      required: [summary, report, members, left_open, sequence, base, change, title, description, why]
+
+  # The outcome the bindings route on. `proposed` hands the change to the land gate with
+  # the base branch as the branch it lands on; every other outcome starts nothing here.
+  - id: end
+    display: { label: Hands the order on }
+    depends_on: [read, report]
+    trigger_rule: none_failed_min_one_success
+    runtime: bun
+    mutates_checkout: false
+    with:
+      read: $read.output
+      report: { from: $report.output, if_skipped: "" }
+    script: |
+      import { emit, input, notice } from 'archon:script';
+      const parse = (name: string) => { try { return JSON.parse(input(name) || 'null'); } catch { return null; } };
+      const read = parse('read') ?? {};
+      const said = parse('report');
+      const open = (read.members ?? []).filter((m: any) => m.state === 'open').map((m: any) => m.key);
+      // Only an order whose members landed on a branch of its own has anything to propose: one
+      // whose members each landed on the base branch is reported, whatever the report agent
+      // named, so the land gate never starts on an item with no change of its own.
+      const base = String(said?.base ?? '').trim();
+      const change = read.branch && base ? String(said?.change ?? '').trim() : '';
+      const outcome = read.state !== 'done' ? String(read.state) : change ? 'proposed' : 'reported';
+      const summary = outcome === 'open' ? `Still open: ${open.join(', ')}.`
+        : outcome === 'already' ? 'This work order was reported before.'
+        : outcome === 'unknown' ? 'No member is open, but the state of one could not be read, so nothing was reported.'
+        : [said?.summary, said?.why].map(text => String(text ?? '').trim()).filter(Boolean).join(' ');
+      // The report asks nothing of anyone, so it is a notice, as is an order nobody can
+      // call done. A run that found a member open, or the order reported, says nothing.
+      if (outcome !== 'open' && outcome !== 'already')
+        // A notice is at most 300 characters (the engine refuses a longer one); the full
+        // summary is in this run's result.
+        try {
+          const line = `Work order ${read.key}: ${summary}`.replace(/\s+/g, ' ');
+          notice(line.length > 300 ? `${line.slice(0, 299)}…` : line, { stage: 'order-done', outcome });
+        } catch { /* the result says it too */ }
+      // The conflicts the order had, set beside the link stage's shadow: a pair of members
+      // that conflicted is one the shadow named when either names the other in `would_follow`.
+      const sequence = Array.isArray(said?.sequence) ? said.sequence : [];
+      const pairs = (field: string) => new Set(sequence.flatMap((m: any) =>
+        (m[field] ?? []).map((other: any) => [String(m.key), String(other)].sort().join(' '))));
+      const conflicted = pairs('behind_after');
+      const named = pairs('would_follow');
+      const count = (name: string, value: number) => ({ name, unit: 'pairs', subject: read.key || null, kind: 'count', value });
+      const metrics = said ? [
+        { ...count('sf.order_behind_rounds', sequence.reduce((sum: number, m: any) => sum + (Number(m.behind) || 0), 0)), unit: 'rounds' },
+        count('sf.order_conflict_pairs', conflicted.size),
+        count('sf.order_conflict_pairs_named', [...conflicted].filter(pair => named.has(pair)).length),
+        count('sf.order_named_pairs', named.size),
+      ] : [];
+      emit({
+        outcome,
+        summary,
+        // The land gate and the land stage read the report as the item.
+        report: String(said?.report ?? ''),
+        members: said?.members ?? read.members ?? [],
+        left_open: said?.left_open ?? [],
+        sequence,
+        metrics,
+        change,
+        land_on: change ? base : '',
+        title: String(said?.title ?? ''),
+        description: String(said?.description ?? ''),
+      });
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [open, already, unknown, reported, proposed] }
+        summary: { type: string }
+        report: { type: string, description: 'The work order as reported. The land gate reads it as the item.' }
+        members: { type: array }
+        left_open: { type: array }
+        sequence: { type: array, description: 'The members that landed, first landed first: how often each fell behind, after which members, what the link shadow would have built it after, and why it landed where it did.' }
+        change: { type: string, description: 'Where the shared branch is proposed against the base branch. Empty unless proposed.' }
+        land_on: { type: string, description: 'The branch that change lands on: the project''s base branch.' }
+        title: { type: string }
+        description: { type: string }
+      required: [outcome, summary, report, members, left_open, sequence, change, land_on, title, description]
+  # The item has ended: the issue it was ordered from no longer shows it as in work.
+  - id: unmark
+    display: { label: Takes the in-work label off the issue }
+    depends_on: [end]
+    when: "$end.output.outcome == 'reported'"
+    runtime: bun
+    mutates_checkout: false
+    script: mark
+    with:
+      mode: end
+      ordered_by: ""   # start only
+      ordered: $INPUTS.ordered
+      label: $INPUTS.in_work_label
+  # The issue the order was taken from (an epic or a PRD a split cut into members) stays
+  # open while any member is, and closes here, once every member is done and the order is
+  # reported, and the split kept no member for later and none went back to shaping. A PRD gets the report and stays
+  # open for its verdict, as the split policy says. Otherwise it closes: `completed` when a member was delivered, `not_planned` when none was. The
+  # report goes on the issue first, so a member that was dropped is closed with its reason.
+  # A `proposed` order closes its issue through the proposed change, when it lands. With
+  # `member_issues: off` the issue is left as it is. Like the in-work label, this gates
+  # nothing: a step that fails is a notice.
+  - id: close
+    display: { label: Closes the issue the order came from }
+    depends_on: [end]
+    when: "$end.output.outcome == 'reported'"
+    runtime: bun
+    mutates_checkout: false
+    with:
+      ordered: $INPUTS.ordered
+      split: $INPUTS.split
+      read: $read.output
+      done: $end.output
+    script: |
+      import { emit, forge, input, notice } from 'archon:script';
+      const parse = (name: string) => { try { return JSON.parse(input(name) || 'null'); } catch { return null; } };
+      const ref = parse('ordered')?.issue ?? null;
+      const done = parse('done') ?? {};
+      const key = String(parse('read')?.key ?? '');
+      const split = parse('split');
+      const reshaped = (done.members ?? []).filter((m: any) => m.ended === 'reshape').map((m: any) => String(m.key));
+      const later = (split?.members ?? []).filter((m: any) => m.start === 'later').map((m: any) => String(m.key));
+      if (!ref || input('member_issues').trim() === 'off') {
+        emit({ outcome: 'none', said: ref ? 'member_issues is off, so the issue is left open.' : 'The order came from no issue.' });
+      } else if (reshaped.length) {
+        const said = `The issue ${ref.repo.path}#${ref.number} stays open, because members went back to shaping and are still wanted: ${reshaped.join(', ')}. Close it by hand when they are done.`;
+        try { notice(said, { stage: 'order-done', item: key }); } catch { /* the result says it too */ }
+        emit({ outcome: 'none', said });
+      } else if (later.length) {
+        // The split kept these for a ruling or a signal: they are not items, so the order
+        // reads as done without them. Nothing reports the order again when they finish.
+        const said = `The issue ${ref.repo.path}#${ref.number} stays open, because members the split kept for later have not started: ${later.join(', ')}. Close it by hand when they are done.`;
+        try { notice(said, { stage: 'order-done', item: key }); } catch { /* the result says it too */ }
+        emit({ outcome: 'none', said });
+      } else {
+        const delivered = (done.members ?? []).some((m: any) => m.ended === 'landed' || m.ended === 'split' || m.state === 'merged' || m.state === 'done');
+        const reason = delivered ? 'completed' : 'not_planned';
+        // A PRD stays open for its verdict, judged on real use after release (policy/split.md).
+        const prd = split?.kind === 'prd';
+        const marker = '<!-- software-factory:order-done -->';
+        try {
+          forge('workitem.comment.upsert', {
+            subject: { kind: 'issue', ref }, marker,
+            body: `${marker}\n\nEvery piece this issue was split into is done, ${prd ? 'so it stays open only for its verdict on real use' : 'so it is closed'}.\n\n${String(done.report ?? done.summary ?? '').trim()}`,
+          });
+          if (prd) emit({ outcome: 'reported', said: 'A PRD stays open for its verdict; the report is on it.' });
+          else {
+            forge('workitem.close', { ref, reason });
+            emit({ outcome: 'closed', said: reason });
+          }
+        } catch (error) {
+          const said = `Closing the issue ${ref.repo.path}#${ref.number} failed; close it by hand: ${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 300)}`;
+          try { notice(said, { stage: 'order-done', item: key }); } catch { /* the result says it too */ }
+          emit({ outcome: 'failed', said });
+        }
+      }
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [none, closed, reported, failed] }
+        said: { type: string }
+      required: [outcome, said]

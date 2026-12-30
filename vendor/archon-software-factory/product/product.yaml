@@ -1,0 +1,81 @@
+name: product
+description: |
+  Review the change for the product's users: the commands, output, errors,
+  documentation and screens they meet, held to the project's own product
+  and design documents. Changes nothing in the change.
+
+model: ['@product-reviewer', large]
+
+inputs:
+  item:
+    description: The work item as text.
+  answers:
+    default: "None."
+    description: Decisions an operator already made on this item.
+  base:
+    description: The commit the change was built on.
+  product_policy:
+    default: ""
+    description: The pack setting of the same name, declared here so a workflow that includes this stage can pass it through.
+  returned_before:
+    default: "Nothing. This is the first time this change is checked."
+    description: What the checks returned the last time this change was checked.
+  builder_reply:
+    default: "Nothing."
+    description: What the builder says it did about what was returned.
+  scope:
+    default: "Read the whole change. When the factory's report from an earlier round names the commit it checked, read what changed since that commit first, and the rest only where that changes what it means."
+    description: What this round reads, from the check stage's `scope` step. A later round reads only what changed since the commit the previous round reviewed.
+
+returns: { node: product, outcome: outcome }
+
+nodes:
+  - id: product
+    display: { label: Product check }
+    command: product
+    asks: true
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        outcome: { type: string, enum: [approve, return, ask] }
+        summary: { type: string, description: 'For a maintainer deciding whether to land it.' }
+        used:
+          type: array
+          description: 'Each thing you used the way a user would, and what you met.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              what: { type: string, description: 'The command, message, page or passage.' }
+              how: { type: string, enum: [used, read] }
+              met: { type: string, description: 'What a user sees or has to do.' }
+            required: [what, how, met]
+        findings:
+          type: array
+          description: 'With return: each thing a user should not have to meet. Empty otherwise.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              who: { type: string, description: 'Who meets it: an operator at the CLI, an agent reading output, a workflow author, a reader of the docs.' }
+              where: { type: string }
+              sees: { type: string, description: 'What they see, quoted where it is text.' }
+              needs: { type: string, description: 'What they would need instead.' }
+              says_so: { type: string, description: 'The project document and passage this rests on.' }
+              evidence_kind: { type: string, enum: [used, read] }
+            required: [who, where, sees, needs, says_so, evidence_kind]
+        noticed:
+          type: array
+          description: 'Things wrong or odd for users that this change did not cause.'
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              what: { type: string }
+              where: { type: string }
+              kind: { type: string, enum: [defect, odd] }
+            required: [what, where, kind]
+        notes: { type: string, description: 'Anything worth saying that has no field here.' }
+        for_next: { type: string, description: 'Anything the engineer who fixes what you returned, or the maintainer who lands it needs from you that has no field here. Write it to them.' }
+      required: [outcome, summary, used, findings, noticed, notes, for_next]

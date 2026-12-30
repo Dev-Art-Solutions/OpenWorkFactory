@@ -1,0 +1,106 @@
+name: catchup
+description: |
+  The short way back to landing. A change that was approved and then fell behind its
+  landing branch is brought up to date by its builder. This stage compares the change
+  itself before and after, and waits for the host's checks at the new head. When the lines
+  the change adds and removes are the same as what was approved, or differ only in files it
+  no longer touches at all, which hold the landing branch's version, and the checks are green,
+  it goes straight back to the land stage: the approval was for this change and still
+  holds. Anything else goes to the host round and the land gate, as a host fix does.
+
+model: ['@host', large]
+
+inputs:
+  item:
+    description: The work item as text.
+  change:
+    description: Where the change is proposed.
+  answers:
+    default: "None."
+    description: Decisions an operator already made on this item.
+  landing:
+    result_of: land
+    description: What the land run that found the change behind ended with. Read from the item, for what the checks noticed.
+
+# No outcome ends the item: `ready` starts the land stage, `changed` the host round, and
+# `waiting` leaves a wait on the checks at the new head, which `catchup-after-checks` wakes.
+returns: { node: end, outcome: outcome, waits: waits, summary: summary }
+
+display:
+  label: Catch up
+  short: "Still what was approved?"
+  blurb: "The short way back to merging. A change brought up to date with its landing branch goes straight back to land when the change itself is unchanged and CI is green; otherwise CI and the reviews read it again."
+  outcomes:
+    changed: { label: changed, story: "Catch up found the change differs from what was approved, or its CI is not green, and sent it to CI and the reviews" }
+    ready: { label: unchanged and green, story: "Catch up found the change unchanged and CI green, and sent it back to land" }
+    waiting: { label: waiting on CI, story: "Catch up found the change unchanged and CI still running; it reads CI again when it settles" }
+  phases:
+    - label: Compare
+      cards:
+        - { title: Landing branch, text: Finds the branch the change lands on, icon: git-branch, kind: script, covers: [onto] }
+        - { title: Compare, text: Compares the lines the change adds and removes with what was approved, icon: search-code, kind: script, covers: [same] }
+    - label: CI
+      cards:
+        - { title: Read CI, text: "Reads the checks at the new head, when the change is unchanged", icon: monitor-check, kind: agent, covers: [checks] }
+    - label: Hand on
+      cards:
+        - { title: Hand on, text: "Back to land, or to CI and the reviews", icon: send, kind: script, covers: [end] }
+
+nodes:
+  # The branch the change lands on, as the builder's checkout knows it after its merge.
+  - id: onto
+    display: { label: Finds the landing branch }
+    bash: |
+      onto=$BASE_BRANCH
+      git rev-parse --verify -q "origin/$onto" >/dev/null && echo "origin/$onto" || echo "$onto"
+
+  # Code compares; nobody judges whether two diffs mean the same.
+  - id: same
+    display: { label: Compares the change before and after }
+    depends_on: [onto]
+    runtime: bun
+    mutates_checkout: false
+    script: catchup
+    with:
+      onto: $onto.output
+
+  # The host's checks at the new head. Asked only when the change itself is unchanged:
+  # a changed one goes to the host round, which reads the checks and the reviews.
+  - id: checks
+    display: { label: Reads CI at the new head }
+    depends_on: [same]
+    when: "$same.output.same == true"
+    command: catchup-checks
+    mutates_checkout: false
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        checks: { type: string, enum: [green, red, waiting], description: 'green: every check the host requires at the head finished and passed. red: one failed. waiting: some are still running or have not started.' }
+        head: { type: string, description: 'The commit you read the checks at.' }
+        merges: { type: boolean, description: 'Whether the host says the change merges with the branch it targets now.' }
+        summary: { type: string, description: 'One or two sentences: what you read.' }
+      required: [checks, head, merges, summary]
+
+  - id: end
+    display: { label: Hands the change on }
+    depends_on: [same, checks]
+    trigger_rule: none_failed_min_one_success
+    runtime: bun
+    mutates_checkout: false
+    with:
+      same: $same.output
+      checks: { from: $checks.output, if_skipped: "" }
+      change: $INPUTS.change
+      landing: $INPUTS.landing
+    script: hand-on
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [ready, changed, waiting] }
+        change: { type: string }
+        summary: { type: string }
+        returned: { type: string }
+        reply: { type: string }
+        noticed: { type: array }
+      required: [outcome, change, summary, returned, reply, noticed]

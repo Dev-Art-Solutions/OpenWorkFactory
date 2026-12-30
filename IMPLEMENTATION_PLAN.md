@@ -656,3 +656,30 @@ state the exact blocker; never weaken quality gates to make a task pass.
 At each completed phase, provide a PR summary, migration/security notes,
 tests actually executed, and the next incomplete task ID.
 ```
+
+
+## 17. OpenCode incremental implementation and independent PR review
+
+The root AGENTS.md is mandatory operational guidance for the implementing agent.
+Do not implement the entire plan as one change. At the earliest meaningful
+checkpoint (approximately 2–4 coherent subtasks, a phase boundary, or 60–90 minutes
+of work, whichever comes first), commit and open a reviewable PR. If work is not
+ready, publish a draft and identify remaining blockers rather than claiming success.
+The suggested cadence does not override correctness or testing.
+
+For each PR: identify phase and task IDs, current SHA, changes, architecture and
+migration impact, acceptance evidence, actual test commands and outcomes, risks,
+out-of-scope work, next task and PR URL. Update progress.md. The operator forwards
+the PR to an independent reviewer (such as ChatGPT) for review and possible fixes.
+OpenCode must not merge or approve its own changes. If a separate reviewer pushes
+fixes, fetch and preserve them. Address remaining review comments on the same
+branch, re-run relevant tests, and request re-review. Any dependent phase must
+wait until the required preceding changes are accepted and merged; unrelated
+tasks may proceed separately if they do not depend on unmerged code. No direct
+push to main, bypass of required checks, automatic production deployment, or
+unverified claims of completion.
+
+The independent reviewer should inspect actual diff and acceptance criteria,
+check architecture and security, run applicable tests, and record actionable
+findings or fixes. Human approval remains the authority for merging the current
+revision.

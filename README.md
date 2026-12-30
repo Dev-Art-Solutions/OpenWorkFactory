@@ -12,7 +12,9 @@ Bootstrap only. The imported components are upstream source snapshots, not yet i
 - `vendor/archon-software-factory/` — software workflow pack
 - `vendor/harness2/` — recursive agent harnessing research framework
 - `upstreams.lock.json` — exact source pins and verified tree hashes
-- `IMPLEMENTATION_PLAN.md` — architecture, implementation phases, acceptance criteria and engineering handoff
+- `IMPLEMENTATION_PLAN.md` — indexed implementation roadmap and individual task links
 - `THIRD_PARTY_NOTICES.md` — attribution and license pointers
 
-Start with Phase 00 in the implementation plan. Do not treat any later phase as complete until its acceptance checks have passed.
+## Start implementing
+
+OpenCode and other coding agents: read [AGENTS.md](AGENTS.md), then [NEXT.md](docs/implementation/NEXT.md) and its single task card. Work on a task branch, submit a PR against main, and await review. Do not scan the full vendor tree or read the complete architecture at startup. The imported source snapshots are not yet integrated or certified.

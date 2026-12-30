@@ -1,0 +1,70 @@
+import type { AuthoredNode, WorkflowDefinition } from '../schemas';
+import {
+  isComposeFanOutNode,
+  isIncludeDirective,
+  isLoopGroupNode,
+  isWaitNode,
+  isWorkflowNode,
+} from '../schemas';
+
+export interface ComposedSuspensionPath {
+  id: string;
+  reason: string;
+}
+
+type SuspensionWorkflow = Pick<WorkflowDefinition, 'name'> & {
+  readonly nodes: readonly AuthoredNode[];
+};
+
+/**
+ * Find every path in a static include/workflow closure that can pause an instance.
+ * Composed fan-out currently owns one parent cursor, not one cursor per item, so both
+ * load-time validation and the execution-time source-drift preflight use this proof.
+ * Durable interactive instances are tracked separately in #2810.
+ */
+export function collectComposedSuspensionPaths(
+  root: SuspensionWorkflow,
+  definitions: readonly SuspensionWorkflow[]
+): ComposedSuspensionPath[] {
+  const byName = new Map(definitions.map(definition => [definition.name, definition]));
+  const visited = new Set<string>();
+  const found: ComposedSuspensionPath[] = [];
+
+  const visitDefinition = (definition: SuspensionWorkflow): void => {
+    if (visited.has(definition.name)) return;
+    visited.add(definition.name);
+    visitNodes(definition.nodes);
+  };
+
+  const visitTarget = (name: string, ownerId: string, kind: 'include' | 'workflow'): void => {
+    const target = byName.get(name);
+    if (target === undefined) {
+      found.push({ id: ownerId, reason: `${kind} target '${name}' cannot be resolved` });
+      return;
+    }
+    visitDefinition(target);
+  };
+
+  const visitNodes = (nodes: readonly AuthoredNode[]): void => {
+    for (const candidate of nodes) {
+      if (isIncludeDirective(candidate)) {
+        visitTarget(candidate.include, candidate.id, 'include');
+        continue;
+      }
+      if (isWaitNode(candidate)) {
+        found.push({ id: candidate.id, reason: 'durable wait' });
+      } else if (isLoopGroupNode(candidate)) {
+        visitNodes(candidate.loop_group.nodes);
+      }
+
+      if (isComposeFanOutNode(candidate)) {
+        visitTarget(candidate.include, candidate.id, 'include');
+      } else if (isWorkflowNode(candidate)) {
+        visitTarget(candidate.workflow, candidate.id, 'workflow');
+      }
+    }
+  };
+
+  visitDefinition(root);
+  return found;
+}

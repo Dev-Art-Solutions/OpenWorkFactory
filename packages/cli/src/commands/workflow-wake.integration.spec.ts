@@ -1,0 +1,609 @@
+// @archon-test-isolated
+/**
+ * A cold continuation host: `workflow wake`, `signal` and `answer` continue a
+ * run another host paused, from the store and the run's captured workflow source alone.
+ *
+ * The seed pauses a run with its own engine and owner, then rewrites the live workflow
+ * file, so a continuation that read the live file instead of the captured source would
+ * run `changed` and never write the marker. Every pass runs in this process against real
+ * SQLite. Only `wake --watch` keeps a process: its recurring passes and its SIGTERM handling are the proof.
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { removeTempTree } from '@archon/paths/test-utils';
+import { loadConfig } from '@archon/core/config/config-loader';
+import { createCodebase } from '@archon/core/db/codebases';
+import {
+  create as registerCheckout,
+  updateMetadata as updateCheckoutMetadata,
+  withCheckoutRemoval,
+} from '@archon/core/db/isolation-environments';
+import { getDatabase } from '@archon/core/db/connection';
+import { getOrCreateConversation } from '@archon/core/db/conversations';
+import { findOrCreateUserByPlatformIdentity } from '@archon/core/db/users';
+import { startRunLiveOwner } from '@archon/core/services/run-live-owner';
+import { HeadlessPlatform } from '@archon/core/workflows/headless-platform';
+import { createWorkflowDeps } from '@archon/core/workflows/store-adapter';
+import { toBranchName } from '@archon/git';
+import { WORKTREE_REMOVAL_OWNER } from '@archon/isolation/types';
+import { currentProcessOwner } from '@archon/paths/process-owner';
+import { InProcessWorkflowEngine } from '@archon/workflows/in-process-engine';
+import { prepareWorkflowSource } from '@archon/workflows/run-source';
+import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
+import { captureCli, captureWorkflowCommand } from '../test-support/command';
+import { spyOnJsonStdout } from '../test-support/workflow-harness-output';
+import { operatorOperationCommand } from './operator-operations';
+import { workflowContinuationCommand } from './workflow-continuations';
+import { readArchonDb, writeArchonDb } from '../test-support/archon-db';
+
+const roots: string[] = [];
+const children = new Set<Bun.Subprocess>();
+afterEach(async () => {
+  for (const child of children) {
+    child.kill();
+    await child.exited;
+  }
+  children.clear();
+  for (const root of roots.splice(0)) await removeTempTree(root);
+});
+const cli = resolve(import.meta.dir, '../cli.ts');
+interface Fixture {
+  root: string;
+  project: string;
+  home: string;
+}
+interface RunRow {
+  id: string;
+  status: string;
+  metadata: string;
+  conversation_id: string;
+  codebase_id: string | null;
+  user_id: string | null;
+}
+const HOST_ENV = { TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32) };
+const FROZEN = 'frozen-original-input-original-config\n';
+
+function row(f: Fixture): RunRow {
+  return readArchonDb(f.home, db => {
+    const run = db
+      .query<RunRow, []>(
+        'SELECT * FROM remote_agent_workflow_runs ORDER BY started_at DESC LIMIT 1'
+      )
+      .get();
+    if (!run) throw new Error('no run');
+    return run;
+  });
+}
+
+/** Run one command in this process with a fresh CLI host, capturing its `--json` documents. */
+async function command(
+  f: Fixture,
+  run: (host: Parameters<Parameters<typeof captureWorkflowCommand>[1]>[0]) => Promise<number>
+): Promise<{ exitCode: number; docs: Record<string, unknown>[]; stderr: string }> {
+  let exitCode = -1;
+  const docs: Record<string, unknown>[] = [];
+  const captured = await captureWorkflowCommand(
+    f.home,
+    async host => {
+      const stdout = spyOnJsonStdout();
+      try {
+        exitCode = await run(host);
+      } finally {
+        for (const [chunk] of stdout.mock.calls)
+          docs.push(JSON.parse(String(chunk)) as Record<string, unknown>);
+        stdout.mockRestore();
+      }
+    },
+    HOST_ENV
+  );
+  expect(captured.status, captured.stderr).toBe(0);
+  return { exitCode, docs, stderr: captured.stderr };
+}
+
+async function wake(f: Fixture): Promise<{ exitCode: number; doc: Record<string, unknown> }> {
+  const { exitCode, docs, stderr } = await command(f, host =>
+    workflowContinuationCommand(host, [], { json: true })
+  );
+  expect(docs, stderr).toHaveLength(1);
+  return { exitCode, doc: docs[0] ?? {} };
+}
+
+function setMetadata(f: Fixture, path: string, value: string): void {
+  writeArchonDb(f.home, db =>
+    db.run(`UPDATE remote_agent_workflow_runs SET metadata = json_set(metadata, '${path}', ?)`, [
+      value,
+    ])
+  );
+}
+
+/** Make the paused wait due now, instead of sleeping until its recorded deadline. */
+function makeDue(f: Fixture): void {
+  setMetadata(f, '$.wait.resumeAt', new Date(Date.now() - 1000).toISOString());
+}
+
+/** `first` is the body of the paused first node; `second` an optional node between it and finish. */
+async function seed(first: string, second = ''): Promise<Fixture> {
+  // Canonical, so the CLI's project lookup from the project directory finds the codebase.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'archon-cold-wake-')));
+  roots.push(root);
+  const project = join(root, 'project');
+  const home = join(root, 'home');
+  mkdirSync(join(project, '.archon/workflows'), { recursive: true });
+  // Conversations need a configured default provider.
+  mkdirSync(home);
+  writeFileSync(join(home, 'config.yaml'), 'defaultAssistant: claude\n');
+  const workflowPath = join(project, '.archon/workflows/cold.yaml');
+  writeFileSync(
+    workflowPath,
+    `name: cold\ndescription: cold continuation\nprovider: claude\ninputs:\n  proof:\n    required: true\nnodes:\n  - id: first\n${first}\n${second}  - id: finish\n    depends_on: [${second ? 'second' : 'first'}]\n    bash: echo "frozen-$INPUTS_PROOF-$WAKE_CONFIG_PROOF" >> marker\n`
+  );
+  const fixture = { root, project, home };
+  await command(fixture, async () => {
+    const codebase = await createCodebase({ name: 'cold', default_cwd: project, kind: 'folder' });
+    const user = await findOrCreateUserByPlatformIdentity('cli', 'cold-operator');
+    const conversation = await getOrCreateConversation(
+      'cli',
+      'cold-fixture',
+      codebase.id,
+      undefined,
+      user.id
+    );
+    const deps = createWorkflowDeps();
+    const source = await prepareWorkflowSource(deps, { sourceRoot: project });
+    const discovery = await discoverWorkflowsWithConfig(project, loadConfig, source.roots);
+    const workflow = discovery.workflows.find(entry => entry.workflow.name === 'cold')?.workflow;
+    if (!workflow) throw new Error(JSON.stringify(discovery.errors));
+    // The seed's owner closes before any continuation, as the seeding process exiting did.
+    const owner = await startRunLiveOwner(source.runId);
+    try {
+      const result = await new InProcessWorkflowEngine(deps).submit({
+        platform: new HeadlessPlatform(),
+        conversationId: conversation.id,
+        origin: { conversationId: conversation.id, userId: user.id },
+        cwd: project,
+        workflow,
+        userMessage: 'original request',
+        options: {
+          codebaseId: codebase.id,
+          preparedSource: source,
+          inputs: { proof: 'original-input' },
+          runConfig: {
+            layer: { envVars: { WAKE_CONFIG_PROOF: 'original-config' } },
+            source: { kind: 'cli', label: 'cold-fixture' },
+          },
+        },
+      });
+      if (!('paused' in result)) throw new Error(JSON.stringify(result));
+    } finally {
+      await owner.close();
+    }
+    return 0;
+  });
+  expect(row(fixture).status).toBe('paused');
+  writeFileSync(workflowPath, 'name: changed\nnodes:\n  - id: fail\n    bash: exit 1\n');
+  return fixture;
+}
+function metadata(f: Fixture): {
+  wait: { resumeAt: string; pauseId: string; signaledAt?: string; payload?: unknown };
+  continuation_retry_at?: string;
+  continuation_given_up?: { reason?: string };
+  workflow_source: { root: string };
+  stop_reason?: { reason: string };
+} {
+  return JSON.parse(row(f).metadata) as ReturnType<typeof metadata>;
+}
+
+/** Run `act` against the fixture's store, as a command of this host would reach it. */
+async function inStore<T>(f: Fixture, act: () => Promise<T>): Promise<T> {
+  let result: T | undefined;
+  await command(f, async () => {
+    result = await act();
+    return 0;
+  });
+  return result as T;
+}
+
+/** Register `path` as a worktree of the run's project and make it the run's checkout. */
+function moveToCheckout(f: Fixture, path: string): ReturnType<typeof registerCheckout> {
+  return inStore(f, async () => {
+    const { id, codebase_id } = row(f);
+    if (codebase_id === null) throw new Error('the seeded run has no codebase');
+    await getDatabase().query(
+      'UPDATE remote_agent_workflow_runs SET working_path = $1 WHERE id = $2',
+      [path, id]
+    );
+    return registerCheckout({
+      codebase_id,
+      workflow_type: 'task',
+      workflow_id: 'removed',
+      working_path: path,
+      branch_name: toBranchName('removed'),
+    });
+  });
+}
+
+/** Put a deferred continuation's retry time in the past, instead of sleeping until it. */
+function pastRetry(f: Fixture): void {
+  setMetadata(f, '$.continuation_retry_at', new Date(Date.now() - 1000).toISOString());
+}
+
+/** The structured output node `nodeId` of the fixture's run completed with. */
+function nodeOutput(f: Fixture, nodeId: string): unknown {
+  return readArchonDb(f.home, db => {
+    const data = db
+      .query<{ data: string }, [string]>(
+        "SELECT data FROM remote_agent_workflow_events WHERE event_type = 'node_completed' AND step_name = ? ORDER BY created_at DESC LIMIT 1"
+      )
+      .get(nodeId)?.data;
+    if (data === undefined) return undefined;
+    const { node_output: output } = JSON.parse(data) as { node_output?: unknown };
+    return typeof output === 'string' ? (JSON.parse(output) as unknown) : output;
+  });
+}
+
+function events(f: Fixture, type: string): number {
+  return readArchonDb(f.home, db => {
+    return (
+      db
+        .query<{ count: number }, [string]>(
+          'SELECT COUNT(*) AS count FROM remote_agent_workflow_events WHERE event_type = ?'
+        )
+        .get(type)?.count ?? 0
+    );
+  });
+}
+
+describe('cold CLI continuation host', () => {
+  test('a pass whose drain fails prints one failed result naming the trigger file', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'archon-wake-drain-')));
+    roots.push(root);
+    const home = join(root, 'home');
+    mkdirSync(join(home, 'triggers'), { recursive: true });
+    writeFileSync(join(home, 'triggers', 'bad.json'), '{ not json');
+    const output = await wake({ root, project: root, home });
+    expect(output.exitCode).toBe(1);
+    expect(output.doc).toMatchObject({
+      ok: false,
+      action: 'wake',
+      drainErrors: [expect.stringContaining('bad.json')],
+    });
+  }, 30_000);
+
+  test('two concurrent passes wake a due wait once using captured source', async () => {
+    const f = await seed('    wait:\n      duration_ms: 1000');
+    const original = row(f);
+    expect(original.user_id).toBeString();
+    makeDue(f);
+    // Two passes on one store. The race between two connections is the resume CAS's own
+    // proof (core/src/db/workflows.resume-cas.integration.test.ts).
+    const { docs, stderr } = await command(f, async host => {
+      const codes = await Promise.all([
+        workflowContinuationCommand(host, [], { json: true }),
+        workflowContinuationCommand(host, [], { json: true }),
+      ]);
+      expect(codes).toEqual([0, 0]);
+      return 0;
+    });
+    expect(docs, stderr).toHaveLength(2);
+    expect(docs.reduce((sum, batch) => sum + Number(batch.accepted), 0)).toBe(1);
+    expect(row(f)).toMatchObject({
+      id: original.id,
+      status: 'completed',
+      conversation_id: original.conversation_id,
+      user_id: original.user_id,
+    });
+    expect(readFileSync(join(f.project, 'marker'), 'utf8')).toBe(FROZEN);
+    expect(events(f, 'workflow_completed')).toBe(1);
+    expect((await wake(f)).doc.accepted).toBe(0);
+  }, 30_000);
+
+  test('a missing directory is retried until its worktree record is retired, then given up once', async () => {
+    const f = await seed('    wait:\n      duration_ms: 1000');
+    makeDue(f);
+    const checkout = await moveToCheckout(f, join(f.root, 'removed-worktree'));
+
+    expect((await wake(f)).doc.outcomes).toMatchObject([{ kind: 'unavailable' }]);
+    expect(metadata(f).continuation_given_up).toBeUndefined();
+
+    await inStore(f, () =>
+      withCheckoutRemoval(checkout, { force: true }, markDestroyed => markDestroyed())
+    );
+    pastRetry(f);
+    expect((await wake(f)).doc.outcomes).toMatchObject([{ kind: 'failed' }]);
+    expect(metadata(f).continuation_given_up).toMatchObject({ reason: 'checkout_gone' });
+    pastRetry(f);
+    expect((await wake(f)).doc.outcomes).toEqual([]);
+  }, 30_000);
+
+  for (const missing of ['directory', 'source'] as const) {
+    test(`a run whose worktree is being removed is retried with its ${missing} missing, and continues if the removal fails`, async () => {
+      const f = await seed('    wait:\n      duration_ms: 1000');
+      makeDue(f);
+      const worktree = join(f.root, 'worktree');
+      mkdirSync(worktree);
+      const checkout = await moveToCheckout(f, worktree);
+      const lost = missing === 'directory' ? worktree : metadata(f).workflow_source.root;
+      renameSync(lost, `${lost}-away`);
+      await inStore(f, () =>
+        updateCheckoutMetadata(checkout.id, { [WORKTREE_REMOVAL_OWNER]: currentProcessOwner })
+      );
+
+      // One pass more than the three failed source reads a host gives up after.
+      for (let pass = 0; pass < 4; pass += 1) {
+        pastRetry(f);
+        expect((await wake(f)).doc.outcomes).toMatchObject([
+          { kind: 'failed', error: expect.stringContaining('is being removed') },
+        ]);
+        expect(metadata(f).continuation_given_up).toBeUndefined();
+      }
+
+      renameSync(`${lost}-away`, lost);
+      await inStore(f, () =>
+        getDatabase().query(
+          "UPDATE remote_agent_isolation_environments SET metadata = '{}' WHERE id = $1",
+          [checkout.id]
+        )
+      );
+      pastRetry(f);
+      expect((await wake(f)).doc.accepted).toBe(1);
+      expect(row(f).status).toBe('completed');
+    }, 30_000);
+  }
+
+  // The link is the run's one reference to its shared store entry and is never recreated, so
+  // a resume that finds either gone fails the run rather than leave it paused.
+  test('a resume by hand fails a run whose source link is gone, and says why', async () => {
+    const f = await seed('    wait:\n      duration_ms: 60000');
+    const { id } = row(f);
+    const link = metadata(f).workflow_source.root;
+    rmSync(link);
+
+    const resumed = await command(f, host =>
+      operatorOperationCommand(host, 'runResume', { run: id }, true, process.env)
+    );
+
+    expect(resumed.exitCode).toBe(2);
+    expect(resumed.docs).toMatchObject([
+      {
+        ok: false,
+        refusal: {
+          code: 'source_unavailable',
+          final: true,
+          message: expect.stringContaining(
+            `link to its stored workflow source, ${link}, is missing`
+          ),
+          restartCommand: `archon workflow restart --run ${id}`,
+        },
+      },
+    ]);
+    expect(row(f).status).toBe('failed');
+    expect(metadata(f).stop_reason).toEqual({ reason: 'source_unavailable' });
+  }, 30_000);
+
+  test('a wake fails a due run whose stored source entry is gone at once, and never lists it again', async () => {
+    const f = await seed('    wait:\n      duration_ms: 1000');
+    makeDue(f);
+    const entry = realpathSync(metadata(f).workflow_source.root);
+    // Within its own parent: a sealed directory cannot move to another one.
+    renameSync(entry, `${entry}-away`);
+
+    expect((await wake(f)).doc.outcomes).toMatchObject([
+      { kind: 'failed', error: expect.stringContaining(`${entry} is missing`) },
+    ]);
+    expect(row(f).status).toBe('failed');
+    expect(metadata(f).stop_reason).toEqual({ reason: 'source_unavailable' });
+    expect(metadata(f).continuation_given_up).toBeUndefined();
+    expect((await wake(f)).doc.outcomes).toEqual([]);
+  }, 30_000);
+
+  for (const { form, options, refused, choose, reads, recorded } of [
+    {
+      form: 'message',
+      options: '',
+      refused: ['approve'],
+      choose: [],
+      reads: 'text',
+      recorded: 'ship it',
+    },
+    {
+      form: 'approval',
+      options: '',
+      refused: ['maybe'],
+      choose: ['reject'],
+      reads: 'decision',
+      recorded: 'reject',
+    },
+    {
+      form: 'select',
+      options: '\n      options:\n        - { id: use-main }\n        - { id: use-dev }',
+      refused: ['use-main', 'use-dev'],
+      choose: ['use-dev'],
+      reads: 'decision',
+      recorded: 'use-dev',
+    },
+    {
+      form: 'multi_select',
+      options: '\n      options:\n        - { id: lint }\n        - { id: test }',
+      refused: ['build'],
+      choose: ['lint', 'test'],
+      reads: 'decisions',
+      recorded: '["lint","test"]',
+    },
+  ]) {
+    test(`a ${form} attention answer is refused when undeclared, then continued by the next wake`, async () => {
+      const f = await seed(
+        `    wait:\n      attention: Decide\n      form: ${form}${options}`,
+        `  - id: second\n    depends_on: [first]\n    bash: answer=$first.output.${reads}; printf '%s\\n' "$answer" >> answer\n`
+      );
+      const id = row(f).id;
+      const occurrence = metadata(f).wait.pauseId;
+      const answer = (pause: string, chosen: string[], text?: string) =>
+        command(f, host =>
+          operatorOperationCommand(
+            host,
+            'attentionAnswer',
+            { ref: `${id}:${pause}`, choose: chosen, ...(text === undefined ? {} : { text }) },
+            true,
+            process.env
+          )
+        );
+      // A refused `--json` answer reports `ok: false` with its typed refusal.
+      const bad = await answer(occurrence, refused);
+      expect(bad.docs).toMatchObject([{ ok: false, refusal: { code: 'answer_invalid' } }]);
+      expect(bad.exitCode).toBe(2);
+      const stale = await answer('stale', choose);
+      expect(stale.docs).toMatchObject([
+        { ok: false, refusal: { code: 'item_moved', movedTo: `${id}:${occurrence}` } },
+      ]);
+      expect(stale.exitCode).toBe(2);
+      expect(row(f).status).toBe('paused');
+      expect(events(f, 'wait_answered')).toBe(0);
+
+      const answered = await answer(occurrence, choose, 'ship it');
+      expect(answered.exitCode, JSON.stringify(answered.docs)).toBe(0);
+      expect(row(f).status).toBe('paused');
+      expect(events(f, 'wait_answered')).toBe(1);
+      const woken = await wake(f);
+      expect(woken.exitCode).toBe(0);
+      expect(woken.doc.accepted).toBe(1);
+      expect(row(f).status).toBe('completed');
+      expect(readFileSync(join(f.project, 'answer'), 'utf8')).toBe(`${recorded}\n`);
+    }, 60_000);
+  }
+
+  test('signals an event wait by its ref and continues it at once, and refuses the stale ref', async () => {
+    const f = await seed(
+      '    wait:\n      event: ready\n      deadline_ms: 60000',
+      '  - id: second\n    depends_on: [first]\n    wait:\n      event: ready\n      deadline_ms: 60000\n'
+    );
+    const id = row(f).id;
+    const first = `${id}:${metadata(f).wait.pauseId}`;
+    const input = (ref: string) => {
+      const file = join(f.root, 'signal.json');
+      writeFileSync(file, JSON.stringify({ ref, data: { answer: 42 } }));
+      return file;
+    };
+    // Through the CLI's own argument parsing and dispatch, as an operator types it.
+    const a = await captureCli(
+      ['workflow', 'signal', '--data-file', input(first), '--json', '--cwd', f.project],
+      { ARCHON_HOME: f.home, ...HOST_ENV }
+    );
+    expect(a.status, a.output).toBe(0);
+    expect(JSON.parse(a.stdout)).toMatchObject({
+      ok: true,
+      ref: first,
+      action: 'signal',
+      runId: id,
+      event: 'ready',
+      // The CLI continued the run itself, to its next wait; no waker was needed.
+      continuation: { kind: 'accepted', status: 'paused' },
+    });
+    // The resumed node read the data as its event's payload.
+    expect(nodeOutput(f, 'first')).toMatchObject({
+      status: 'satisfied',
+      event: 'ready',
+      payload: { answer: 42 },
+    });
+    const second = `${id}:${metadata(f).wait.pauseId}`;
+    expect(second).not.toBe(first);
+    const signal = (ref: string) =>
+      command(f, host =>
+        operatorOperationCommand(host, 'waitSignal', { 'data-file': input(ref) }, true, process.env)
+      );
+    const stale = await signal(first);
+    expect(stale.exitCode).toBe(2);
+    expect(stale.docs).toMatchObject([
+      { ok: false, refusal: { code: 'item_moved', movedTo: second } },
+    ]);
+    expect(metadata(f).wait.signaledAt).toBeUndefined();
+    expect(events(f, 'wait_signaled')).toBe(1);
+    const b = await signal(second);
+    expect(b.exitCode, b.stderr).toBe(0);
+    expect(b.docs).toMatchObject([{ ok: true, continuation: { status: 'completed' } }]);
+    expect(row(f).status).toBe('completed');
+    expect(events(f, 'wait_signaled')).toBe(2);
+  }, 30_000);
+
+  test('a signal stands when its continuation is refused, and reports the refusal beside it', async () => {
+    const f = await seed('    wait:\n      event: ready\n      deadline_ms: 60000');
+    setMetadata(f, '$.isolation', 'container');
+    const ref = `${row(f).id}:${metadata(f).wait.pauseId}`;
+    const output = await command(f, host =>
+      operatorOperationCommand(host, 'waitSignal', { ref }, true, process.env)
+    );
+    expect(output.exitCode).toBe(0);
+    expect(output.docs).toMatchObject([
+      {
+        ok: true,
+        continuation: { kind: 'unavailable', reason: expect.stringContaining('container') },
+      },
+    ]);
+    expect(row(f).status).toBe('paused');
+    expect(metadata(f).wait.signaledAt).toBeString();
+  }, 30_000);
+
+  test('watch scans again after an empty pass, wakes a deadline that fell due while it idled, and SIGTERM exits cleanly', async () => {
+    // The deadline is ahead at the first pass, so that pass admits nothing; it is made due
+    // only after that report. Admitting it therefore needs a later pass after the idle
+    // sleep, and the SIGTERM afterwards lands while the watch idles again.
+    const f = await seed('    wait:\n      duration_ms: 3600000');
+    const child = Bun.spawn([process.execPath, cli, 'workflow', 'wake', '--watch', '--json'], {
+      cwd: f.root,
+      env: {
+        ...process.env,
+        ...HOST_ENV,
+        ARCHON_HOME: f.home,
+        DATABASE_URL: '',
+        ARCHON_TELEMETRY_DISABLED: '1',
+        LOG_LEVEL: 'silent',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    children.add(child);
+    const stderr = new Response(child.stderr).text();
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    const readPass = async (): Promise<{ accepted: number }> => {
+      while (!pending.includes('\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('Watcher stdout ended before the next wake report');
+        pending += decoder.decode(chunk.value, { stream: true });
+      }
+      const end = pending.indexOf('\n');
+      const line = pending.slice(0, end);
+      pending = pending.slice(end + 1);
+      const parsed: Record<string, unknown> = JSON.parse(line);
+      // The watch writes other reports beside its passes (retention, engine unknown,
+      // observe); only a pass report carries a numeric `accepted`.
+      const { accepted } = parsed;
+      return typeof accepted === 'number' ? { accepted } : readPass();
+    };
+    expect(await readPass()).toMatchObject({ accepted: 0 });
+    makeDue(f);
+    // Observe the report before SIGTERM, which terminates outright on Windows.
+    let pass = await readPass();
+    while (pass.accepted === 0) pass = await readPass();
+    expect(pass.accepted).toBe(1);
+    expect(row(f).status).toBe('completed');
+    child.kill('SIGTERM');
+    const exitCode = await child.exited;
+    // Windows has no catchable SIGTERM: Bun terminates the child outright (143), so only
+    // POSIX can prove the handler drains and exits cleanly.
+    if (process.platform !== 'win32') expect(exitCode).toBe(0);
+    children.delete(child);
+    expect(await stderr).not.toContain('fatal');
+    expect(readFileSync(join(f.project, 'marker'), 'utf8')).toBe(FROZEN);
+  }, 30_000);
+});

@@ -1,0 +1,125 @@
+/**
+ * Shared workflow business logic — status, resume, cancel, abandon, and the answer to a pause.
+ *
+ * Both CLI and command-handler are thin formatting adapters over these functions.
+ * Operations throw on errors; callers catch and format for their platform. Each
+ * operation lives in its own module under `./workflow/`; this factory composes them
+ * over one set of supplied effects, and this path is the public entry for all of them.
+ */
+import type { RecordSurface } from '@archon/workflows/schemas/record-surface';
+import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
+import type { IWorkflowStore } from '@archon/workflows/store';
+import type { RunActor, RunAction } from './run-authorization';
+import { createOperationContext, type WorkflowOperationsDeps } from './workflow/context';
+import type { AnswerOrigin } from './workflow/answer-admission';
+import {
+  answerWorkflow,
+  type AttentionAnswerOperationResult,
+  type AttentionAnswerRequest,
+} from './workflow/answer';
+import {
+  abandonResumableRunsForConversation,
+  abandonWorkflow,
+  type AbandonConversationRunsResult,
+} from './workflow/abandon';
+import { cancelWorkflow, type CancelWorkflowResult } from './workflow/cancel';
+import { pauseWorkflow, type PauseWorkflowResult } from './workflow/pause';
+import { releaseRunContainer } from './workflow/release-container';
+import type { AbandonOwnerOutcome, AbandonWorkflowResult } from './workflow/teardown';
+import { getWorkflowStatus, resumeWorkflow, type WorkflowStatusData } from './workflow/run-actions';
+
+export type { WorkflowOperationsDeps } from './workflow/context';
+export {
+  assertAnswerAdmissible,
+  ChildRunRedirectError,
+  ClaimHeldError,
+  expectedPauseForOccurrence,
+  StalePauseAnswerError,
+  workflowOperationErrorMessage,
+  type AnswerOrigin,
+} from './workflow/answer-admission';
+export {
+  assertAnswerable,
+  AttentionAnswerInvalidError,
+  attentionAnswerFor,
+  type AttentionAnswerOperationResult,
+  type AttentionAnswerRequest,
+  RecommendationRefusedError,
+} from './workflow/answer';
+export {
+  abandonOwnerFacts,
+  abandonOwnerSchema,
+  describeAbandonOwner,
+  type AbandonOwner,
+  type AbandonOwnerOutcome,
+  type AbandonWorkflowResult,
+} from './workflow/teardown';
+export {
+  AbandonRefusedError,
+  describeReleasedWorktrees,
+  type AbandonRefusal,
+  type AbandonConversationRunsResult,
+} from './workflow/abandon';
+export { CancelRefusedError, type CancelWorkflowResult } from './workflow/cancel';
+export { isCancellableRun } from './workflow/run-executor-probe';
+export { PauseRefusedError, type PauseWorkflowResult } from './workflow/pause';
+export {
+  ReleaseContainerRefusedError,
+  type ReleaseContainerRefusal,
+} from './workflow/release-container';
+export { restartCommandFor, type WorkflowStatusData } from './workflow/run-actions';
+export { ResumeRefusedError, resumeRefusalOf, type ResumeRefusal } from './workflow/resume-refusal';
+
+export interface WorkflowOperations {
+  assertRunActionAllowed: (run: WorkflowRun, actor: RunActor, action: RunAction) => Promise<void>;
+  listWorkflowRuns: IWorkflowStore['listWorkflowRuns'];
+  findWorkflowRunsByIdPrefix: IWorkflowStore['findWorkflowRunsByIdPrefix'];
+  /** Active runs; `every` drops the dashboard bound for a read whose answer must be complete. */
+  getWorkflowStatus: (options?: {
+    codebaseId?: string;
+    every?: boolean;
+  }) => Promise<WorkflowStatusData>;
+  resumeWorkflow: (runId: string, actor: RunActor) => Promise<WorkflowRun>;
+  abandonWorkflow: (
+    runId: string,
+    actor: RunActor
+  ) => Promise<AbandonWorkflowResult & { owner: AbandonOwnerOutcome }>;
+  cancelWorkflow: (runId: string, actor: RunActor) => Promise<CancelWorkflowResult>;
+  pauseWorkflow: (
+    runId: string,
+    actor: RunActor,
+    via: RecordSurface
+  ) => Promise<PauseWorkflowResult>;
+  /** Retry the removal of an ended run's managed container; refused with its reason. */
+  releaseRunContainer: (runId: string, actor: RunActor) => Promise<{ envId: string }>;
+  abandonResumableRunsForConversation: (
+    conversationId: string,
+    actor: RunActor
+  ) => Promise<AbandonConversationRunsResult>;
+  answerWorkflow: (
+    runId: string,
+    request: AttentionAnswerRequest,
+    actor: RunActor,
+    origin: AnswerOrigin
+  ) => Promise<AttentionAnswerOperationResult>;
+}
+
+export function createWorkflowOperations(deps: WorkflowOperationsDeps): WorkflowOperations {
+  const ctx = createOperationContext(deps);
+  return {
+    listWorkflowRuns: options => deps.store.listWorkflowRuns(options),
+    findWorkflowRunsByIdPrefix: (prefix, codebaseId) =>
+      deps.store.findWorkflowRunsByIdPrefix(prefix, codebaseId),
+    getWorkflowStatus: options => getWorkflowStatus(ctx, options),
+    assertRunActionAllowed: ctx.assertMayAct,
+    resumeWorkflow: (runId, actor) => resumeWorkflow(ctx, runId, actor),
+    abandonWorkflow: (runId, actor) => abandonWorkflow(ctx, runId, actor),
+    cancelWorkflow: (runId, actor) => cancelWorkflow(ctx, runId, actor),
+    pauseWorkflow: (runId, actor, via) => pauseWorkflow(ctx, runId, actor, via),
+    releaseRunContainer: (runId, actor) => releaseRunContainer(ctx, runId, actor),
+    abandonResumableRunsForConversation: (conversationId, actor) =>
+      abandonResumableRunsForConversation(ctx, conversationId, actor),
+    answerWorkflow: (runId, request, actor, origin) =>
+      answerWorkflow(ctx, runId, request, actor, origin),
+  };
+}

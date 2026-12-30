@@ -1,0 +1,343 @@
+name: Release CLI Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g., v0.2.0)'
+        required: true
+        type: string
+      dry-run:
+        description: 'Build and smoke-test every published binary on its own platform, publish nothing (run before tagging)'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  BUN_VERSION: '1.4.5'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  web-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build web UI
+        run: bun --filter @archon/web build
+
+      - name: Package web dist
+        run: |
+          mkdir -p dist
+          # Deterministic tar so an independent rebuild from source produces the
+          # same bytes (and same SHA-256) as the released artifact. ubuntu-latest
+          # ships GNU tar; --mtime='@0' clamps timestamps, --sort=name removes
+          # filesystem-order variance, --owner/--group/--numeric-owner zero out
+          # runner identity. Gzip stays default — its mtime header is in the
+          # tarball payload only when --no-name is omitted; we accept that.
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \
+            -czf dist/archon-web.tar.gz -C packages/web/dist .
+
+      - name: Upload web dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archon-web-dist
+          path: dist/archon-web.tar.gz
+          retention-days: 1
+
+  build:
+    needs: web-dist
+    strategy:
+      # One run reports every platform; `release` needs them all, so any failure still blocks it.
+      fail-fast: false
+      matrix:
+        # Each target builds on a runner of its own platform, so the smoke step can run every
+        # binary before it is uploaded.
+        include:
+          - os: ubuntu-latest
+            target: bun-linux-x64
+            binary: archon-linux-x64
+          - os: ubuntu-26.04-arm
+            target: bun-linux-arm64
+            binary: archon-linux-arm64
+          - os: windows-latest
+            target: bun-windows-x64
+            binary: archon-windows-x64.exe
+          - os: macos-26-intel
+            target: bun-darwin-x64
+            binary: archon-darwin-x64
+          - os: macos-latest
+            target: bun-darwin-arm64
+            binary: archon-darwin-arm64
+
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The binaries embed text files from the checkout (packs, skills), which git on Windows
+      # would check out with CRLF. `input`, not `false`: under `* text=auto`, `false` still
+      # writes the platform's own line endings.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        env:
+          BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-install-cache
+
+      - name: Download packaged web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: archon-web-dist
+          path: web-dist-artifact
+
+      - name: Stage packaged web dist for binary build
+        run: cp web-dist-artifact/archon-web.tar.gz ./archon-web.tar.gz
+
+      - name: Build binary
+        env:
+          # On workflow_dispatch, github.ref_name is the branch name (e.g. 'main'),
+          # not the version tag — fall back to the user-supplied `version` input.
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          GIT_COMMIT: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          OUTFILE: dist/${{ matrix.binary }}
+        run: |
+          # Strip 'v' prefix from tag (e.g. v0.3.1 → 0.3.1)
+          VERSION="${VERSION#v}"
+          # Short commit (first 8 chars of SHA)
+          GIT_COMMIT="${GIT_COMMIT::8}"
+          mkdir -p dist
+          VERSION="$VERSION" GIT_COMMIT="$GIT_COMMIT" TARGET="$TARGET" OUTFILE="$OUTFILE" bash scripts/build-binaries.sh
+
+      - name: Smoke-test release binaries
+        env:
+          RAW_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        # The one list of release smokes; test.yml's serve-binary job runs the same script.
+        run: bun scripts/smoke-release-binaries.ts dist "$TARGET" "${RAW_VERSION#v}" archon-web.tar.gz
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.binary }}
+          path: |
+            dist/${{ matrix.binary }}
+            dist/archon-server-*
+            dist/archon-provider-*
+            dist/archon-forge-*
+            dist/archon-chat-*
+          retention-days: 1
+
+  release:
+    # A dry run proves every published binary builds and passes the release smokes on its own
+    # platform, without publishing.
+    if: ${{ github.event_name == 'push' || !inputs.dry-run }}
+    needs:
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum archon-* > checksums.txt
+          cat checksums.txt
+
+      - name: Get version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build release notes
+        id: notes
+        run: |
+          RAW_VERSION="${{ steps.version.outputs.version }}"
+          RAW_VERSION="${RAW_VERSION#v}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          HEADER="## [$RAW_VERSION]"
+
+          # CHANGELOG.md at this tag's commit is the one source of truth for the
+          # release body — the same curated text the /release skill's Step 6
+          # wrote there, in the category order its Step 5 defines (Breaking
+          # first). This step always (re)writes the body from it, so it does
+          # not matter whether the skill already created the release with its
+          # own placeholder notes: this step's output wins, every time.
+          # Previously `body:` was hardcoded to install instructions and
+          # `generate_release_notes: true` appended a one-line "What's Changed"
+          # summary — softprops/action-gh-release replaces the release's body
+          # with those two when the release already exists, silently discarding
+          # curated notes the skill had set (see v0.11.0, hand-fixed after the
+          # fact). Reading from one file removes that race entirely.
+          if grep -qF -- "$HEADER" CHANGELOG.md; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            awk -v hdr="$HEADER" '
+              index($0, hdr) == 1 { found=1; next }
+              found && index($0, "## [") == 1 { exit }
+              found { print }
+            ' CHANGELOG.md > "$NOTES_FILE"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No CHANGELOG.md section for $RAW_VERSION — falling back to GitHub's auto-generated notes"
+            : > "$NOTES_FILE"
+          fi
+
+          cat >> "$NOTES_FILE" << 'EOF'
+
+          ## Installation
+
+          ### Quick Install (Recommended)
+
+          **macOS / Linux**
+          ```bash
+          curl -fsSL https://archon.diy/install | bash
+          ```
+
+          **Windows (PowerShell)**
+          ```powershell
+          irm https://archon.diy/install.ps1 | iex
+          ```
+
+          **Homebrew (macOS / Linux)**
+          ```bash
+          brew install coleam00/archon/archon
+          ```
+
+          **Docker**
+          ```bash
+          docker run --rm -v "$PWD:/workspace" ghcr.io/coleam00/archon:latest workflow list
+          ```
+
+          ### Manual Installation
+
+          **macOS (Apple Silicon)**
+          ```bash
+          curl -fsSL https://github.com/coleam00/Archon/releases/latest/download/archon-darwin-arm64 -o /usr/local/bin/archon
+          chmod +x /usr/local/bin/archon
+          ```
+
+          **macOS (Intel)**
+          ```bash
+          curl -fsSL https://github.com/coleam00/Archon/releases/latest/download/archon-darwin-x64 -o /usr/local/bin/archon
+          chmod +x /usr/local/bin/archon
+          ```
+
+          **Linux (x64)**
+          ```bash
+          curl -fsSL https://github.com/coleam00/Archon/releases/latest/download/archon-linux-x64 -o /usr/local/bin/archon
+          chmod +x /usr/local/bin/archon
+          ```
+
+          **Linux (ARM64)**
+          ```bash
+          curl -fsSL https://github.com/coleam00/Archon/releases/latest/download/archon-linux-arm64 -o /usr/local/bin/archon
+          chmod +x /usr/local/bin/archon
+          ```
+
+          **Windows (Manual)**
+          Download `archon-windows-x64.exe` from the assets below, rename to `archon.exe`, and add to your PATH.
+
+          ### Release assets
+
+          | Asset | Purpose |
+          | --- | --- |
+          | `archon-<os>-<arch>[.exe]` | CLI |
+          | `archon-server-<os>-<arch>[.exe]` | Version-matched server executable fetched by `archon serve` |
+          | `archon-forge-github-<os>-<arch>[.exe]` | GitHub forge plugin |
+          | `archon-chat-slack-<os>-<arch>[.exe]` | Slack chat plugin |
+          | `archon-provider-claude-<os>-<arch>[.exe]` | Claude provider plugin, installed by `archon provider add claude` |
+          | `archon-provider-codex-<os>-<arch>[.exe]` | Codex provider plugin, installed by `archon provider add codex` |
+          | `archon-provider-pi-<os>-<arch>[.exe]` | Pi provider plugin, installed by `archon provider add pi` |
+          | `archon-provider-pi-photon_rs_bg.wasm` | Image library the Pi provider plugin loads, installed beside it by `archon provider add pi` |
+          | `archon-web.tar.gz` | Web UI |
+          | `checksums.txt` | SHA-256 checksums for every asset |
+
+          ### Verify installation
+          ```bash
+          archon version
+          ```
+          EOF
+
+          echo "file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Archon CLI ${{ steps.version.outputs.version }}
+          draft: false
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
+          body_path: ${{ steps.notes.outputs.file }}
+          files: |
+            dist/archon-*
+            dist/archon-web.tar.gz
+            dist/checksums.txt
+
+  update-homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Get version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Wait for release assets
+        run: sleep 30
+
+      - name: Update Homebrew formula
+        run: bash scripts/update-homebrew.sh ${{ steps.version.outputs.version }}
+
+      - name: Commit updated formula
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add homebrew/archon.rb
+          git diff --cached --quiet || git commit -m "chore: update Homebrew formula for ${{ steps.version.outputs.version }}"
+          git push origin dev

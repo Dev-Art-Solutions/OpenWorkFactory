@@ -1,0 +1,100 @@
+import type { WorkflowDeps } from '@archon/workflows/deps';
+import { createRunResourceRelease } from '../services/cleanup/run-verification-images';
+import { createLogger } from '@archon/paths';
+import { WORKFLOW_EVENT_NOTIFY_CHANNEL } from '../db/adapters/types';
+import * as connection from '../db/connection';
+import type { IWorkflowHostStore, WorkflowHost } from './host-store';
+import * as isolationDb from '../db/isolation-environments';
+import * as codebases from '../db/codebases';
+import * as users from '../db/users';
+import * as conversations from '../db/conversations';
+import * as messages from '../db/messages';
+import { createWorkflowStore, createWorkflowDeps } from './store-adapter';
+import type { IWorkflowStore } from '@archon/workflows/store';
+import { InProcessWorkflowEngine } from '@archon/workflows/in-process-engine';
+import {
+  createWorkflowOperations,
+  type WorkflowOperations,
+} from '../operations/workflow-operations';
+import { requestDetachedRunStop } from '../services/run-owner-stop';
+import { runOwnerLossWatch } from '../services/run-attention-watch';
+import { attentionQueueSource, watchSource } from '../operations/attention-queue';
+import { isRunOwnedByThisProcess, probeRunOwner } from '../services/run-live-owner';
+
+export function createWorkflowHostStore(): IWorkflowHostStore {
+  return {
+    codebases,
+    users,
+    conversations,
+    messages,
+    isolation: {
+      ...isolationDb.createIsolationStore(),
+      listByCodebase: isolationDb.listByCodebase,
+      findActiveByBranchName: isolationDb.findActiveByBranchName,
+      findLatestByCodebaseAndWorkingPath: isolationDb.findLatestByCodebaseAndWorkingPath,
+    },
+  };
+}
+
+export function createSqlWorkflowOperations(
+  store: IWorkflowStore = createWorkflowStore(),
+  hostStore: IWorkflowHostStore = createWorkflowHostStore(),
+  effects: Pick<WorkflowDeps, 'releaseRunResources'> = {
+    releaseRunResources: createRunResourceRelease(store),
+  }
+): WorkflowOperations {
+  return createWorkflowOperations({
+    getUserRole: async userId => (await hostStore.users.getUserById(userId))?.role,
+    store,
+    hostStore,
+    releaseRunResources: effects.releaseRunResources,
+    requestDetachedRunStop,
+    isRunOwnedByThisProcess,
+    probeRunOwner,
+    reclaimRunWorktree: async (run, isolation) => {
+      const { reclaimRunWorktree } = await import('../services/cleanup/run-worktree');
+      return reclaimRunWorktree(run, isolation);
+    },
+    reclaimContainerEnv: async (envId, isolation) => {
+      const { reclaimContainerEnv } = await import('../services/cleanup/containers');
+      await reclaimContainerEnv(envId, isolation);
+    },
+  });
+}
+
+export function createSqlWorkflowHost(deps = createWorkflowDeps()): WorkflowHost {
+  const records = createWorkflowHostStore();
+  return {
+    deps,
+    records,
+    engine: new InProcessWorkflowEngine(deps, {
+      ...watchSource(attentionQueueSource(deps.store, records.isolation)),
+      ownerLoss: runOwnerLossWatch(deps.store),
+      doorbell: subscribeToSqlEventDoorbell,
+    }),
+    operations: createSqlWorkflowOperations(deps.store, records, deps),
+  };
+}
+
+/**
+ * Rings for every committed workflow event, and for each advance of the attention sequence,
+ * which shares the channel: one notification listener, whatever the run.
+ */
+export async function subscribeToSqlEventDoorbell(
+  onEvent: () => void
+): Promise<(() => void) | null> {
+  const listener = connection.getDbNotificationListener();
+  if (!listener) return null;
+  try {
+    return await listener.listen(
+      WORKFLOW_EVENT_NOTIFY_CHANNEL,
+      () => onEvent(),
+      err => {
+        createLogger('run-attention').debug({ err }, 'run_attention.doorbell_dropped');
+      }
+    );
+  } catch (err) {
+    createLogger('run-attention').debug({ err }, 'run_attention.doorbell_unavailable');
+    return null;
+  }
+}

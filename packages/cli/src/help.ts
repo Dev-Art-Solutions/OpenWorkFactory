@@ -1,0 +1,309 @@
+/**
+ * Help tables preserve an explicit display order. Commands, flags and examples
+ * carry owners so renderHelp can select the matching scoped slice.
+ * An empty flag owners array means global help only; scoped-only flags belong
+ * to their enclosing command entry.
+ *
+ * Each command group's rows live in its own help-table/ module. The global index
+ * lists the groups' entries in `HELP_GROUPS` order, so each group must stay one
+ * contiguous run of the index. Options and examples have their own global order,
+ * which interleaves groups, so each is one list (help-table/options.ts, examples.ts).
+ */
+
+import { orderedExamples } from './help-table/examples';
+import { forgeHelp } from './help-table/forge';
+import { installHelp } from './help-table/install';
+import { metaHelp } from './help-table/meta';
+import { homeHelp } from './help-table/home';
+import { metricsHelp } from './help-table/metrics';
+import { operatorHelp } from './help-table/operator';
+import type { CliAddress } from '@archon/core/operations/operation';
+import { operatorDeclarations } from '@archon/core/operations/operator-declarations';
+import { type CommandMode, modeOf } from './accepted-flags';
+import { operationFlags } from './routes/operator-operations';
+import { kebab } from '@archon/core/operations/operation-names';
+import { GLOBAL_FLAGS } from './args';
+import { flagsIn, inputFlagRows, OPERATION_FLAG_ROWS, orderedFlags } from './help-table/options';
+import { stateHelp } from './help-table/state';
+import { trackerHelp } from './help-table/tracker';
+import type { ExampleHelp, FlagHelp, FlagOwner, HelpEntry, HelpGroup } from './help-table/types';
+import { workflowHelp } from './help-table/workflow';
+import { worktreeHelp } from './help-table/worktree';
+
+const HELP_GROUPS: readonly HelpGroup[] = [
+  stateHelp,
+  metricsHelp,
+  homeHelp,
+  trackerHelp,
+  forgeHelp,
+  operatorHelp,
+  workflowHelp,
+  worktreeHelp,
+  installHelp,
+  metaHelp,
+];
+
+const commandHelp: HelpEntry[] = HELP_GROUPS.flatMap(group => group.entries);
+
+// Every command entry in display order: the global entries, then the scoped-only ones.
+export const helpEntries: readonly HelpEntry[] = [
+  ...commandHelp,
+  ...HELP_GROUPS.flatMap(group => group.scopedOnly ?? []),
+];
+
+// Description column in the Commands/Options block. Each line aligns its
+// description to this column. Existing entries sit at spec.length <= 35
+// (one space separator when padding has no room) or wrap to the next line
+// when the spec itself overflows.
+const HELP_DESC_COLUMN = 29;
+const HELP_SPEC_WRAP_THRESHOLD = 35;
+
+export function formatSpecLine(spec: string, description: string): string {
+  const parts = description.split('\n');
+  const first = parts[0] ?? '';
+  const rest = parts.slice(1);
+  let firstLine: string;
+  if (spec.length > HELP_SPEC_WRAP_THRESHOLD) {
+    // Spec overflows the column: description goes on its own line at col 29.
+    firstLine = `  ${spec}\n${' '.repeat(HELP_DESC_COLUMN)}${first}`;
+  } else if (spec.length + 2 <= HELP_DESC_COLUMN) {
+    // Pad toward col 29, always leaving a separator.
+    const pad = ' '.repeat(Math.max(1, HELP_DESC_COLUMN - spec.length - 2));
+    firstLine = `  ${spec}${pad}${first}`;
+  } else {
+    // Spec fills 28–35 chars: one space separator.
+    firstLine = `  ${spec} ${first}`;
+  }
+  const continuations = rest.map(part => ' '.repeat(HELP_DESC_COLUMN) + part).join('\n');
+  return continuations ? `${firstLine}\n${continuations}` : firstLine;
+}
+
+function ownerKey(owner: FlagOwner): string {
+  return `${owner.command}|${owner.subcommand ?? ''}`;
+}
+
+/** The CLI addresses of the operator operations an entry's command runs. */
+function operationsOf(entry: HelpEntry): CliAddress[] {
+  return Object.values(operatorDeclarations)
+    .map(({ cli }) => cli)
+    .filter(
+      cli => cli.command[0] === entry.command && cli.command.slice(1).join(' ') === entry.subcommand
+    );
+}
+
+/**
+ * The rows of `selected`'s Options blocks, the rows of the mode a block shows first (`own`).
+ * Scoped flags come first so they appear at the top of the scoped Options block: for an
+ * operation's block, its input flags from its declaration, then the entry's own; for the
+ * command's own block, the other way round. The flags every operation takes come last, so a
+ * global row that also covers the command's other modes is the one shown. A row whose flags
+ * an earlier row already shows is dropped, so a flag both modes take (`workflow run --branch`)
+ * reads in each block as that mode describes it.
+ */
+function selectFlagsFor(selected: HelpEntry[], own: CommandMode['kind'] = 'operation'): FlagHelp[] {
+  const keys = new Set(selected.map(e => ownerKey(e)));
+  const operationRows = selected.flatMap(e => operationsOf(e).flatMap(inputFlagRows));
+  const commandRows = [
+    ...selected.flatMap(e => e.scopedFlags ?? []),
+    ...orderedFlags.filter(f => f.owners?.some(o => keys.has(ownerKey(o)))),
+  ];
+  const rows = [
+    ...(own === 'operation'
+      ? [...operationRows, ...commandRows]
+      : [...commandRows, ...operationRows]),
+    ...Object.entries(OPERATION_FLAG_ROWS).flatMap(([flag, row]) =>
+      selected.some(e => operationsOf(e).some(cli => operationFlags(cli).includes(flag)))
+        ? [row]
+        : []
+    ),
+  ];
+  const shown = new Set<string>();
+  const specs = new Set<string>();
+  return rows.filter(f => {
+    const flags = flagsIn(f.spec);
+    if (specs.has(f.spec) || (flags.length > 0 && flags.every(flag => shown.has(flag))))
+      return false;
+    specs.add(f.spec);
+    for (const flag of flags) shown.add(flag);
+    return true;
+  });
+}
+
+function selectExamplesFor(selected: HelpEntry[]): ExampleHelp[] {
+  // An example owned by a command alone belongs to every slice of that command.
+  const keys = new Set(selected.flatMap(e => [ownerKey(e), ownerKey({ command: e.command })]));
+  return orderedExamples.filter(ex => keys.has(ownerKey(ex.owner)));
+}
+
+function selectEntries(command: string | undefined, subcommand: string | undefined): HelpEntry[] {
+  if (command === undefined) return commandHelp;
+  return helpEntries.filter(
+    e => e.command === command && (subcommand === undefined || e.subcommand === subcommand)
+  );
+}
+
+/** An Options block: the rows one mode of a command accepts, under a title naming the mode. */
+export interface FlagGroup {
+  title: string;
+  flags: FlagHelp[];
+}
+
+/** The rows `mode` accepts: every flag a row's spec names is one the mode reads. */
+function acceptedBy(mode: CommandMode, rows: FlagHelp[]): FlagHelp[] {
+  return rows.filter(row => flagsIn(row.spec).every(flag => mode.flags.has(flag)));
+}
+
+/**
+ * The Options blocks of one command's help, from the entries of its path. With a mode
+ * selected, only the rows that mode accepts. Bare, the overview: a command whose operator
+ * operation is beside its command mode shows each mode in its own block, titled by the flag
+ * that selects it; a command with one mode shows all its rows, including those of the
+ * sub-invocations its specs name (`schedule install --interval`).
+ */
+function flagGroupsFor(
+  path: readonly string[],
+  entries: HelpEntry[],
+  selected: CommandMode | undefined
+): FlagGroup[] {
+  const rows = selectFlagsFor(entries);
+  if (selected !== undefined)
+    return [
+      { title: 'Options:', flags: acceptedBy(selected, selectFlagsFor(entries, selected.kind)) },
+    ];
+  // An operation selected by a flag is a mode beside the command's own: by its mode flag
+  // alone, or by its selecting input flag or `--data-file`.
+  // Every entry of the path runs the same operations, so they are counted once.
+  const operations = [...new Set(entries.flatMap(operationsOf))];
+  const operationModes = operations.flatMap(({ selectedBy, modeFlag }) => {
+    const selector =
+      modeFlag !== undefined
+        ? { flag: modeFlag.flag, title: `Options with --${modeFlag.flag}:` }
+        : selectedBy === undefined
+          ? undefined
+          : {
+              flag: kebab(selectedBy),
+              title: `Options with --${kebab(selectedBy)} or --data-file:`,
+            };
+    const mode = selector === undefined ? undefined : modeOf(path, { [selector.flag]: true });
+    return mode === undefined || selector === undefined ? [] : [{ title: selector.title, mode }];
+  });
+  const commandMode = modeOf(path, {});
+  if (operationModes.length === 0 || commandMode === undefined)
+    return [{ title: 'Options:', flags: rows }];
+  return [
+    { title: 'Options:', flags: acceptedBy(commandMode, selectFlagsFor(entries, 'command')) },
+    ...operationModes.map(({ title, mode }) => ({ title, flags: acceptedBy(mode, rows) })),
+  ];
+}
+
+/** The help slice argv names, and the mode it selects, if it selects one. */
+interface HelpSlice {
+  command: string | undefined;
+  subcommand: string | undefined;
+  selected: CommandMode | undefined;
+}
+
+/**
+ * The slice CLI positionals and the flags given with them name. A multi-word subcommand such
+ * as `cleanup schedule` spans its words; otherwise the second positional is it. A flag beyond
+ * the global ones, or a positional beyond the command's words, selects a mode as dispatch
+ * selects it (`modeOf`); with neither, the help is the command's overview. So a slice always
+ * has entries: an unknown command names the global index; a word that names none of a command's
+ * subcommands names its overview and selects no mode; a command with no subcommands reads the
+ * word as its positional (`chat <message>`).
+ */
+function sliceOf(
+  positionals: readonly string[],
+  values: Readonly<Record<string, unknown>>
+): HelpSlice {
+  const [command, ...rest] = positionals;
+  const entries = helpEntries.filter(e => e.command === command);
+  if (entries.length === 0)
+    return { command: undefined, subcommand: undefined, selected: undefined };
+  const words = `${rest.join(' ')} `;
+  const spanned = entries.find(
+    e => e.subcommand?.includes(' ') && words.startsWith(`${e.subcommand} `)
+  );
+  const word = spanned?.subcommand ?? rest[0];
+  const hasSubcommands = entries.some(e => e.subcommand !== undefined);
+  if (hasSubcommands && word !== undefined && !entries.some(e => e.subcommand === word))
+    return { command, subcommand: undefined, selected: undefined };
+  const subcommand = hasSubcommands ? word : undefined;
+  const named = 1 + (subcommand?.split(' ').length ?? 0);
+  const globals: readonly string[] = GLOBAL_FLAGS;
+  const selects =
+    positionals.length > named ||
+    Object.keys(values).some(flag => values[flag] !== undefined && !globals.includes(flag));
+  return { command, subcommand, selected: selects ? modeOf(positionals, values) : undefined };
+}
+
+function optionGroups(entries: HelpEntry[], { command, selected }: HelpSlice): FlagGroup[] {
+  // The global index lists every flag; a group of commands, every flag its commands read.
+  const [entry] = entries;
+  if (command === undefined) return [{ title: 'Options:', flags: orderedFlags }];
+  if (entry === undefined || new Set(entries.map(ownerKey)).size !== 1)
+    return [{ title: 'Options:', flags: selectFlagsFor(entries) }];
+  const path = [entry.command, ...(entry.subcommand?.split(' ') ?? [])];
+  return flagGroupsFor(path, entries, selected);
+}
+
+/** The Options blocks `archon <positionals> --help` prints with these flags, in order. */
+export function helpOptionGroups(
+  positionals: readonly string[],
+  values: Readonly<Record<string, unknown>> = {}
+): FlagGroup[] {
+  const slice = sliceOf(positionals, values);
+  return optionGroups(selectEntries(slice.command, slice.subcommand), slice);
+}
+
+/** Render help for CLI positionals and the flags given with them (`sliceOf`). */
+export function renderHelpFor(
+  positionals: readonly string[],
+  values: Readonly<Record<string, unknown>> = {}
+): string {
+  const { command, subcommand, selected } = sliceOf(positionals, values);
+  return renderHelp(command, subcommand, selected);
+}
+
+/**
+ * Render the help slice for `command`/`subcommand`. With no arguments the
+ * output is the global index. With a (command, subcommand) tuple, only that
+ * slice is shown: with a mode selected, only that mode's flags.
+ */
+export function renderHelp(command?: string, subcommand?: string, selected?: CommandMode): string {
+  const entries = selectEntries(command, subcommand);
+  const sections: string[] = [];
+  sections.push('Archon CLI - Run AI workflows from the command line');
+  sections.push('');
+  sections.push('Usage:');
+  sections.push('  archon <command> [subcommand] [options] [arguments]');
+  sections.push('');
+  sections.push('Commands:');
+  sections.push(entries.map(e => formatSpecLine(e.spec, e.description)).join('\n'));
+  const groups = optionGroups(entries, { command, subcommand, selected });
+  for (const { title, flags } of groups) {
+    if (flags.length === 0) continue;
+    sections.push('');
+    sections.push(title);
+    sections.push(flags.map(f => formatSpecLine(f.spec, f.description)).join('\n'));
+  }
+  // One entry's own help also states the request it reads; a group's help lists many.
+  const request = entries.length === 1 ? entries[0]?.request : undefined;
+  if (request) {
+    sections.push('');
+    sections.push('Request (--data):');
+    sections.push(request.type.replace(/^/gm, '  '));
+    if (request.notes.length > 0) {
+      sections.push('');
+      sections.push(request.notes.map(note => `  ${note}`).join('\n'));
+    }
+  }
+  const examples = command === undefined ? orderedExamples : selectExamplesFor(entries);
+  const exampleLines = [...(request?.examples ?? []), ...examples.map(ex => ex.text)];
+  if (exampleLines.length > 0) {
+    sections.push('');
+    sections.push('Examples:');
+    sections.push(exampleLines.map(text => `  ${text}`).join('\n'));
+  }
+  return `\n${sections.join('\n')}\n`;
+}

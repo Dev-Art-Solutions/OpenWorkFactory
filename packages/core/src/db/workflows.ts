@@ -1,0 +1,82 @@
+/**
+ * Public entry for workflow-run persistence. Callers import from here, and
+ * tests aim `mock.module()` and `spyOn()` at this module. The SQL lives in the
+ * `workflow-run-*.ts` siblings, which never import this entry, so a mock or spy
+ * on it does not reach calls between siblings.
+ */
+export {
+  WorkflowNotResumableError,
+  WorkflowResourceBusyError,
+} from '@archon/workflows/store';
+export type {
+  DashboardWorkflowRun,
+  DashboardRunsResult,
+  ListedWorkflowRun,
+} from '../schemas/workflow-run';
+export {
+  getWorkflowRun,
+  getWorkflowRunsByIds,
+  getWorkflowRunForAttention,
+  getRunByIsolationEnvId,
+  getRunIdsByIsolationEnvId,
+  findWorkflowRunsByIdPrefix,
+  getWorkflowRunStatus,
+  WorkflowStatusReadError,
+  getActiveWorkflowRun,
+  getPausedWorkflowRun,
+  findChildRuns,
+  getRunAncestry,
+  isRunTranscriptConversation,
+  listConversationDetachBlockers,
+} from './workflow-run-reads';
+export {
+  getRunningWorkflows,
+  listDashboardRuns,
+  listAttentionQueueRows,
+  listWorkflowRuns,
+  findOpenWorkRuns,
+  findAdoptingRuns,
+  listNotifiedTerminalRuns,
+} from './workflow-run-lists';
+export {
+  listResumableRunsByParentConversation,
+  listResumableRunsForConversation,
+  resumeWorkflowRun,
+  recoverCancelledFanOutRun,
+  releasePausedRunSlot,
+} from './workflow-run-resume';
+export {
+  pauseWorkflowRunForWait,
+  clearWorkflowWaitContext,
+  listDueWorkflowContinuations,
+  listWorkflowEventSignalCandidates,
+  deferWorkflowContinuation,
+  answerAttentionWait,
+  labelAttentionWait,
+  signalWorkflowWait,
+  type WorkflowEventSignalCandidate,
+} from './workflow-run-waits';
+export {
+  insertWorkflowRun,
+  createWorkflowRun,
+  claimPendingWorkflowRun,
+  completeWorkflowRun,
+  failWorkflowRun,
+  cancelWorkflowRun,
+  cancelFanOutRun,
+  cancelResumableRunsForConversation,
+  releaseRunForUnreadableSource,
+  pauseWorkflowRunForOperator,
+  requestOperatorPause,
+  requestRunStop,
+} from './workflow-run-transitions';
+export {
+  updateWorkflowRun,
+  updateWorkflowRunMetadataIfRunning,
+  updateWorkflowActivity,
+  recordWorkflowRunCheckoutBaseline,
+  setToolCallAttention,
+  claimWriteback,
+  releaseWritebackClaim,
+  deleteOldWorkflowRuns,
+} from './workflow-run-writes';

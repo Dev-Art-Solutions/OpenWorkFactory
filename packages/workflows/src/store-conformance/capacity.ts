@@ -1,0 +1,260 @@
+import { beforeEach, describe, expect, test } from 'bun:test';
+import { resourceStartFixtures } from '../resource-start-conformance';
+import type { ResourceStartIntent } from '../schemas/resource-start';
+import type { IWorkflowStore } from '../store';
+import type { WorkflowStoreHarness } from '../store-conformance';
+import { CONFORMANCE_CODEBASE_ID, CONFORMANCE_CONVERSATION_ID } from './fixtures';
+
+/**
+ * A resource's limit, as its starts declare it or leave it and as the install config changes
+ * it: a slot read reports what admission applies, a raise lets the next drain admit the queue,
+ * and a lower ends nothing. A request queued for the slot is listed by the host whose drain
+ * admits it, and a host's failed drain is recorded until one succeeds.
+ */
+export function describeCapacityConformance(getHarness: () => WorkflowStoreHarness): void {
+  describe('resource capacity', () => {
+    let harness: WorkflowStoreHarness;
+    let store: IWorkflowStore;
+    beforeEach(() => {
+      harness = getHarness();
+      store = harness.store;
+    });
+
+    const { launch, start } = resourceStartFixtures(
+      CONFORMANCE_CODEBASE_ID,
+      CONFORMANCE_CONVERSATION_ID
+    );
+    /** `intent`'s run as a slot read lists it. */
+    const holderOf = (intent: ResourceStartIntent) => ({
+      runId: intent.launch.run.id,
+      workflowName: intent.launch.run.workflow_name,
+    });
+    const queuedOf = (intent: ResourceStartIntent) => ({
+      requestId: intent.launch.run.id,
+      hostId: intent.hostId,
+      workflowName: intent.launch.run.workflow_name,
+    });
+    // Holders taken in one second tie on SQL's acquisition time, so their order is compared
+    // apart from the rest of the read.
+    const slotsRead = async (options?: { resources?: readonly string[] }) =>
+      (await store.listResourceSlots(options)).map(slot => ({
+        ...slot,
+        holders: [...slot.holders].sort((a, b) => a.runId.localeCompare(b.runId)),
+      }));
+    const byRun = (holders: { runId: string; workflowName: string }[]) =>
+      [...holders].sort((a, b) => a.runId.localeCompare(b.runId));
+    const statusOf = async (intent: ResourceStartIntent) =>
+      (await store.getWorkflowRun(intent.launch.run.id))?.status;
+    /** Prepare `count` starts of one binding onto its workflow's declared resource. */
+    async function startBinding(
+      count: number,
+      workflow: { name: string; capacity?: number },
+      bindingCapacity?: number
+    ): Promise<string[]> {
+      const statuses: string[] = [];
+      for (let index = 0; index < count; index++) {
+        const receiptId = crypto.randomUUID();
+        await store.acceptStartReceipt({
+          receipt: {
+            id: receiptId,
+            sourceInstanceId: 'source',
+            deliveryId: null,
+            contentDigest: receiptId,
+            receivedAt: new Date().toISOString(),
+            occurredAt: null,
+            sourceActor: null,
+          },
+          outcome: 'matched',
+          bindings: [
+            {
+              bindingId: 'binding',
+              bindingRevision: null,
+              hostId: 'host',
+              runAsUserId: 'operator',
+              resource: 'resource',
+              overlap: 'queue',
+              launch: {
+                cwd: '/conformance',
+                workflowName: 'conformance',
+                inputs: {},
+                isolation: { kind: 'in-place' },
+              },
+              ...(bindingCapacity === undefined ? {} : { capacity: bindingCapacity }),
+            },
+          ],
+        });
+        const identity = { receiptId, bindingId: 'binding', ownerId: 'o' };
+        expect(await store.claimStartBindingPreparation(identity)).toBe(true);
+        const result = await store.completeStartBindingPreparation({
+          ...identity,
+          launch: launch(),
+          resource: workflow,
+        });
+        statuses.push(result?.status ?? 'lost');
+      }
+      return statuses;
+    }
+    const recordedLimit = async (resource: string): Promise<number | undefined> =>
+      (await store.listResourceSlots({ resources: [resource] }))[0]?.limit;
+    const admitted = (count: number): string[] => Array<string>(count).fill('admitted');
+    test("a binding without a capacity takes its workflow's declared capacity", async () => {
+      expect(await startBinding(4, { name: 'build', capacity: 3 })).toEqual([
+        ...admitted(3),
+        'queued',
+      ]);
+      expect(await startBinding(2, { name: 'undeclared' })).toEqual([...admitted(1), 'queued']);
+      expect(await recordedLimit('undeclared')).toBe(1);
+    });
+    test("a binding's own capacity wins over its workflow's", async () => {
+      expect(await startBinding(3, { name: 'build', capacity: 3 }, 2)).toEqual([
+        ...admitted(2),
+        'queued',
+      ]);
+    });
+    test("the install config's capacity wins over the binding's and the workflow's", async () => {
+      await harness.setResourceCapacity('lower', 1);
+      await harness.setResourceCapacity('higher', 4);
+      expect(await startBinding(2, { name: 'lower', capacity: 3 })).toEqual([
+        ...admitted(1),
+        'queued',
+      ]);
+      expect(await startBinding(5, { name: 'higher', capacity: 3 }, 2)).toEqual([
+        ...admitted(4),
+        'queued',
+      ]);
+    });
+    test('a binding start that declares no capacity keeps the one its slot recorded', async () => {
+      expect(await startBinding(1, { name: 'build', capacity: 3 })).toEqual(['admitted']);
+      expect(await startBinding(3, { name: 'build' })).toEqual([...admitted(2), 'queued']);
+      expect(await recordedLimit('build')).toBe(3);
+    });
+    test("the install config's capacity wins over the recorded one when a start declares none", async () => {
+      expect(await startBinding(1, { name: 'build', capacity: 3 })).toEqual(['admitted']);
+      await harness.setResourceCapacity('build', 2);
+      expect(await startBinding(2, { name: 'build' })).toEqual(['admitted', 'queued']);
+    });
+    test('a direct start that declares no capacity is checked against the recorded one', async () => {
+      const holder = start('queue', 'host', 3);
+      expect(await store.admitResourceStart(holder)).toMatchObject({ status: 'admitted' });
+      const admit = async () => {
+        const direct = launch();
+        await store.createWorkflowRun({ ...direct.run, working_path: direct.execution.cwd });
+        const full = await store.pendingRunSlotFull({
+          resource: 'resource',
+          runId: direct.run.id,
+        });
+        return {
+          full,
+          blocker: await store.admitPendingRun({ resource: 'resource', launch: direct }),
+        };
+      };
+      for (let free = 2; free > 0; free--)
+        expect(await admit()).toEqual({ full: false, blocker: null });
+      expect((await admit()).blocker).toMatchObject({ holds: 'slot' });
+      expect(await store.listResourceSlots({ resources: ['resource'] })).toMatchObject([
+        { limit: 3 },
+      ]);
+      await harness.setResourceCapacity('resource', 4);
+      expect(await admit()).toEqual({ full: false, blocker: null });
+      expect((await admit()).blocker).toMatchObject({ holds: 'slot' });
+    });
+    test('raising the install capacity lets the next drain admit the queue, ending nothing', async () => {
+      const holder = start(),
+        first = start(),
+        second = start();
+      for (const intent of [holder, first, second]) await store.admitResourceStart(intent);
+      await store.claimPendingWorkflowRun(holder.launch.run.id);
+      const full = {
+        resource: 'resource',
+        limit: 1,
+        source: 'start' as const,
+        holders: [holderOf(holder)],
+        queued: [queuedOf(first), queuedOf(second)],
+      };
+      expect(await store.listResourceSlots()).toEqual([full]);
+      await harness.setResourceCapacity('resource', 3);
+      // The raise alone admits nothing: a drain does.
+      expect(await store.listResourceSlots()).toEqual([
+        { ...full, limit: 3, source: 'install_config' },
+      ]);
+      expect(await store.drainResourceStarts({ resource: 'resource', hostId: 'host' })).toEqual(
+        [first, second].map(intent => ({
+          status: 'admitted',
+          requestId: intent.launch.run.id,
+          runId: intent.launch.run.id,
+        }))
+      );
+      expect(await statusOf(holder)).toBe('running');
+      expect(await slotsRead({ resources: ['resource', 'absent'] })).toEqual([
+        {
+          resource: 'resource',
+          limit: 3,
+          source: 'install_config',
+          holders: byRun([holder, first, second].map(holderOf)),
+          queued: [],
+        },
+      ]);
+    });
+    test('lowering the install capacity below its holders admits nothing and ends nothing', async () => {
+      await harness.setResourceCapacity('resource', 3);
+      const holders = [start(), start(), start()];
+      for (const intent of holders)
+        expect(await store.admitResourceStart(intent)).toMatchObject({ status: 'admitted' });
+      await harness.setResourceCapacity('resource', 1);
+      const drain = () => store.drainResourceStarts({ resource: 'resource', hostId: 'host' });
+      expect(await drain()).toEqual([]);
+      const late = start();
+      expect(await store.admitResourceStart(late)).toMatchObject({ status: 'queued' });
+      expect(await drain()).toEqual([]);
+      for (const intent of holders) expect(await statusOf(intent)).toBe('pending');
+      expect(await slotsRead()).toEqual([
+        {
+          resource: 'resource',
+          limit: 1,
+          source: 'install_config',
+          holders: byRun(holders.map(holderOf)),
+          queued: [queuedOf(late)],
+        },
+      ]);
+    });
+
+    test('a queued request on a host outside the given set is listed with the run it waits behind', async () => {
+      const [holder, here, elsewhere] = [start(), start(), start('queue', 'other-host')];
+      expect(await store.admitResourceStart(holder)).toMatchObject({ status: 'admitted' });
+      expect(await store.admitResourceStart(here)).toMatchObject({ status: 'queued' });
+      expect(await store.admitResourceStart(elsewhere)).toMatchObject({ status: 'queued' });
+      const listed = await store.listQueuedStartsOffHosts(['host']);
+      expect(listed).toEqual([
+        expect.objectContaining({
+          requestId: elsewhere.launch.run.id,
+          resource: 'resource',
+          hostId: 'other-host',
+          itemId: null,
+          blockerRunId: holder.launch.run.id,
+        }),
+      ]);
+      expect(await store.listQueuedStartsOffHosts(['host', 'other-host'])).toEqual([]);
+    });
+
+    test("a host's failed drain is listed from its first failure until a drain of it succeeds", async () => {
+      // A success on a host that never failed records nothing.
+      await store.recordHostDrain({ hostId: 'host', failure: null });
+      expect(await store.listFailedHostDrains()).toEqual([]);
+
+      await store.recordHostDrain({ hostId: 'host', failure: { cause: 'first' } });
+      const [first] = await store.listFailedHostDrains();
+      expect(first).toEqual({ hostId: 'host', cause: 'first', failedAt: expect.any(String) });
+      await store.recordHostDrain({ hostId: 'other-host', failure: { cause: 'elsewhere' } });
+      await store.recordHostDrain({ hostId: 'host', failure: { cause: 'again' } });
+      const byHost = async () =>
+        [...(await store.listFailedHostDrains())].sort((a, b) => a.hostId.localeCompare(b.hostId));
+      expect(await byHost()).toEqual([
+        { hostId: 'host', cause: 'again', failedAt: first?.failedAt },
+        { hostId: 'other-host', cause: 'elsewhere', failedAt: expect.any(String) },
+      ]);
+
+      await store.recordHostDrain({ hostId: 'host', failure: null });
+      expect(await byHost()).toEqual([expect.objectContaining({ hostId: 'other-host' })]);
+    });
+  });
+}

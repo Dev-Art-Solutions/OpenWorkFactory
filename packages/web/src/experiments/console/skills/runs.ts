@@ -1,0 +1,194 @@
+import type { paths } from '@/lib/api.generated';
+import type { ListRunsOptions, RunsAttention } from '../primitives/run';
+export type { ListRunsOptions, RunsAttention } from '../primitives/run';
+import { requestJson, buildApiUrl, failedResponse } from '../lib/http';
+import { isItemAsk, toAttentionEntries, toStuckRuns, toRun, type Run } from '../primitives/run';
+import { toRunEvent, type RunEvent, type RunNodeState } from '../primitives/event';
+import type { KnownPath } from '../lib/run-paths';
+import type { components } from '@/lib/api.generated';
+
+type DashboardRunsResponse = components['schemas']['DashboardRunsResponse'];
+export type RunCounts = DashboardRunsResponse['counts'];
+export type EndTurnStalls = NonNullable<
+  paths['/api/run/end-turn']['post']['requestBody']['content']['application/json']['stalls']
+>;
+
+function normalizeCounts(c: Partial<RunCounts>): RunCounts {
+  return {
+    all: c.all ?? 0,
+    running: c.running ?? 0,
+    paused: c.paused ?? 0,
+    failed: c.failed ?? 0,
+    completed: c.completed ?? 0,
+    cancelled: c.cancelled ?? 0,
+    pending: c.pending ?? 0,
+  };
+}
+
+export async function listRuns(
+  opts: ListRunsOptions = {}
+): Promise<{ runs: Run[]; counts: RunCounts; total: number }> {
+  const res = await requestJson('/api/dashboard/runs', 'get', {
+    query: {
+      codebaseId: opts.codebaseId,
+      status: opts.status,
+      limit: opts.limit,
+      offset: opts.offset,
+    },
+  });
+  return {
+    runs: res.runs.map(toRun),
+    counts: normalizeCounts(res.counts),
+    total: res.total,
+  };
+}
+
+/**
+ * The attention list: the whole install's, or, given a project (its registered id), what
+ * `archon workflow attention --project` lists for it, selected by the server's queue rule.
+ */
+export async function listRunsNeedingAttention(project?: string): Promise<RunsAttention> {
+  const askedAt = performance.now();
+  const res = await requestJson('/api/runs/attention', 'get', { query: { project } });
+  if (!('runs' in res)) throw new Error('Attention endpoint returned counts instead of runs');
+  // A sub-run's row names no item; the queue gives it its root run's.
+  const itemKeys = new Map(
+    res.items.flatMap(item =>
+      'run' in item && item.run !== undefined ? [[item.run.id, item.item?.key ?? null]] : []
+    )
+  );
+  const stuck = toStuckRuns(res.items);
+  const isStuck = new Set(stuck.map(run => run.runId));
+  return {
+    askedAt,
+    // A run nothing can read or continue has a row too, and is drawn from its entry instead.
+    runs: res.runs
+      .filter(raw => !isStuck.has(raw.id))
+      .map(raw => {
+        const run = toRun(raw);
+        return { ...run, itemKey: itemKeys.get(run.id) ?? run.itemKey };
+      }),
+    stuck,
+    asks: res.items.filter(isItemAsk),
+    entries: toAttentionEntries(res.items, res.lines),
+    answerRefusals: res.answerRefusals,
+    itemIds: new Set(res.items.flatMap(item => (item.item === undefined ? [] : [item.item.id]))),
+    refs: new Set(res.items.map(item => item.ref)),
+    degraded: res.degraded ?? [],
+  };
+}
+
+export async function getRun(
+  id: string
+): Promise<{ run: Run; events: RunEvent[]; nodes: RunNodeState[]; knownPaths: KnownPath[] }> {
+  const res = await requestJson('/api/workflows/runs/{runId}', 'get', { params: { runId: id } });
+  return {
+    run: toRun(res.run),
+    events: res.events.map(toRunEvent),
+    nodes: res.run.nodes,
+    knownPaths: res.run.known_paths,
+  };
+}
+
+/**
+ * Cancels the run; resolves to what the console tells the operator: that it is still stopping,
+ * the sub-runs the cancel could not reach, and what its cleanup left, a run hold among them.
+ * Null when it ended with nothing to say.
+ */
+export async function cancelRun(id: string): Promise<string | null> {
+  const { runs } = await requestJson('/api/run/cancel', 'post', { body: { run: id } });
+  const said = runs.flatMap(run => {
+    const missed = 'cascadeFailures' in run ? (run.cascadeFailures ?? 0) : 0;
+    return [
+      ...(run.stop === 'stopping'
+        ? ['Cancel requested; the run reads cancelled once its executor has stopped it.']
+        : []),
+      ...(missed > 0
+        ? [`${String(missed)} sub-run(s) could not be stopped and may still be running.`]
+        : []),
+      ...run.cleanupWarnings,
+    ];
+  });
+  return said.length === 0 ? null : said.join(' ');
+}
+
+/** Requests a pause at the run's next node boundary; says whether one was already requested. */
+export async function pauseRun(id: string): Promise<{ alreadyRequested: boolean }> {
+  const res = await requestJson('/api/run/pause', 'post', { body: { run: id } });
+  return res.runs[0];
+}
+
+/**
+ * Records a request to end the stalled turns `stalls` names, through the end-turn operation the
+ * CLI's `workflow end-turn` uses; resolves to what the console tells the operator.
+ */
+export async function endTurnRequest(id: string, stalls: EndTurnStalls): Promise<string> {
+  const res = await requestJson('/api/run/end-turn', 'post', { body: { run: id, stalls } });
+  return res.runs
+    .map(
+      run =>
+        `Recorded an end-turn request for ${run.nodes.join(', ')}. A live owner ends the observed stall if it is still active.`
+    )
+    .join('\n');
+}
+
+/**
+ * Answer an attention item by its ref, through the answer operation the CLI's
+ * `workflow answer --ref` uses: a gate, an attention wait, or an ask a completed run left.
+ */
+export async function answerAttentionItem(
+  ref: string,
+  choose: string[],
+  text?: string
+): Promise<void> {
+  await requestJson('/api/attention/answer', 'post', { body: { ref, choose, text } });
+}
+
+/** Asks the server to resume a run; resolves once it continues, to what the console tells the operator. */
+export async function resumeRun(id: string): Promise<string> {
+  const res = await requestJson('/api/run/resume', 'post', { body: { run: id } });
+  return res.runs.map(run => `Resuming workflow: ${run.workflowName}`).join('\n');
+}
+
+/** Where a restart's start stands, and the id of the run that replaces the stopped one. */
+export type Restarted = Pick<
+  components['schemas']['RunRestartResult']['runs'][0],
+  'status' | 'newRunId'
+>;
+
+/**
+ * Asks the server to start a stopped run again from its record (`runRestart`); resolves to where
+ * its start stands: `admitted` as the run `newRunId`, `queued` with the id its run will have, or
+ * `pending` with none until its host prepares it.
+ */
+export async function restartRun(id: string): Promise<Restarted> {
+  const res = await requestJson('/api/run/restart', 'post', { body: { run: id } });
+  const { status, newRunId } = res.runs[0] ?? { status: 'pending', newRunId: null };
+  return { status, newRunId };
+}
+
+export async function abandonRun(id: string): Promise<void> {
+  await requestJson('/api/run/abandon', 'post', { body: { run: id } });
+}
+
+/**
+ * Re-exported from the generated OpenAPI types so the console doesn't drift
+ * from the server contract. Schema lives in
+ * packages/server/src/routes/schemas/workflow.schemas.ts.
+ */
+export type ArtifactFile = components['schemas']['ArtifactFile'];
+
+export async function listRunArtifacts(runId: string): Promise<ArtifactFile[]> {
+  const res = await requestJson('/api/runs/{runId}/artifacts', 'get', { params: { runId } });
+  return res.files;
+}
+
+/** Fetch a single artifact file as text (markdown or plain). */
+export async function fetchArtifact(runId: string, path: string): Promise<string> {
+  const url = buildApiUrl('/api/artifacts/{runId}/{filename}', 'get', {
+    params: { runId, filename: path },
+  });
+  const res = await fetch(url);
+  if (!res.ok) throw await failedResponse(res, url);
+  return res.text();
+}

@@ -1,0 +1,244 @@
+// @archon-test-isolated
+import { describe, test, expect, mock, afterAll } from 'bun:test';
+import { useProxyHeader } from '../test-support/proxy-identity';
+import { getArchonWorkspacesPath } from '@archon/paths/archon-paths';
+import { OpenAPIHono } from '@hono/zod-openapi';
+import type { ConversationLockManager } from '@archon/core';
+import type { WebAdapter } from '../adapters/web';
+import { validationErrorHook } from './openapi-defaults';
+import { mockAllWorkflowModules } from '../test/workflow-mock-factories';
+
+const mockFindConversationByPlatformId = mock(
+  async (_platformId: string) =>
+    null as null | {
+      id: string;
+      ai_assistant_type: string;
+      platform_conversation_id: string;
+      title: string | null;
+      created_at: Date;
+      updated_at: Date;
+      platform_type: string;
+      deleted_at: Date | null;
+      codebase_id: string | null;
+    }
+);
+const mockSoftDeleteConversation = mock(async (_id: string) => {});
+const mockUpdateConversationTitle = mock(async (_id: string, _title: string) => {});
+
+import { generateTitle } from '../../../core/src/services/title-credential';
+import { resolveTitleRequest } from '../../../core/src/orchestrator/chat-request';
+mock.module('@archon/core', () => ({
+  handleMessage: mock(async () => {}),
+  getDatabaseType: () => 'sqlite',
+  loadConfig: mock(async () => ({})),
+  getWorkflowFolderSearchPaths: mock(() => ['.archon/workflows']),
+  getCommandFolderSearchPaths: mock(() => ['.archon/commands']),
+  getBundledWorkflowsPath: mock(() => '/tmp/.archon-test-nonexistent/workflows'),
+  ProjectRegistrationError: class ProjectRegistrationError extends Error {},
+  inspectProjectBaseBranch: mock(async () => ({
+    kind: 'repo',
+    defaultBranch: 'dev',
+    reason: null,
+  })),
+  cloneRepository: mock(async () => {}),
+  registerRepository: mock(async () => ({ success: true })),
+  removeWorktree: mock(async () => ({ success: true })),
+  ConversationNotFoundError: class ConversationNotFoundError extends Error {
+    constructor(id: string) {
+      super(`Conversation not found: ${id}`);
+      this.name = 'ConversationNotFoundError';
+    }
+  },
+  generateTitle,
+  resolveTitleRequest,
+  getArchonWorkspacesPath,
+  createLogger: () => ({
+    fatal: mock(() => undefined),
+    error: mock(() => undefined),
+    warn: mock(() => undefined),
+    info: mock(() => undefined),
+    debug: mock(() => undefined),
+    trace: mock(() => undefined),
+    child: mock(function (this: unknown) {
+      return this;
+    }),
+    bindings: mock(() => ({ module: 'test' })),
+    isLevelEnabled: mock(() => true),
+    level: 'info',
+  }),
+}));
+
+mockAllWorkflowModules();
+
+mock.module('@archon/core/db/conversations', () => ({
+  bindConversationCheckout: mock(async () => true),
+  selectConversationProject: mock(() => Promise.resolve()),
+  findConversationByPlatformId: mockFindConversationByPlatformId,
+  getConversationByPlatformId: (_platform: string, id: string) =>
+    mockFindConversationByPlatformId(id),
+  softDeleteConversation: mockSoftDeleteConversation,
+  updateConversationTitle: mockUpdateConversationTitle,
+  listConversations: mock(async () => []),
+  getOrCreateConversation: mock(async () => ({
+    id: 'internal-uuid-123',
+    ai_assistant_type: 'claude',
+    platform_conversation_id: 'web-test-abc',
+    title: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    platform_type: 'web',
+    deleted_at: null,
+    codebase_id: null,
+  })),
+}));
+
+mock.module('@archon/core/db/isolation-environments', () => ({ withCheckoutRemoval: mock() }));
+mock.module('@archon/core/db/workflows', () => ({
+  pauseWorkflowRunForOperator: mock(async () => ({ paused: false })),
+  requestRunStop: mock(async () => undefined),
+  listResumableRunsForConversation: mock(async () => []),
+  requestOperatorPause: mock(async () => undefined),
+  getRunIdsByIsolationEnvId: mock(async (): Promise<string[]> => []),
+  getWorkflowRunsByIds: mock(async () => []),
+  getWorkflowRunForAttention: mock(async () => null),
+}));
+mock.module('@archon/core/db/workflow-events', () => ({
+  readEventRowsIn: mock(async () => []),
+  listUsageHistories: mock(async () => new Map()),
+  listRunNodeActivity: mock(async () => new Map()),
+  listLatestEventTimes: mock(async () => new Map()),
+  listLatestAgentMessages: mock(async () => new Map()),
+}));
+const mockAddMessage = mock(async (_convId: string, _role: string, _content: string) => ({
+  id: 'msg-uuid-1',
+}));
+mock.module('@archon/core/db/messages', () => ({
+  addMessage: mockAddMessage,
+}));
+mock.module('@archon/core/db/codebases', () => ({
+  listCodebaseClaims: mock(async () => [{ default_cwd: '/tmp/project' }]),
+  getCodebase: mock(async () => null),
+}));
+
+mock.module('../../../core/src/config/config-loader', () => ({
+  loadConfig: async () => ({ assistants: {}, tiers: {}, aliases: {} }),
+}));
+const requireUserAiPrefs = mock(async (_userId: string) => ({}));
+mock.module('../../../core/src/db/user-ai-prefs-store', () => ({
+  getUserAiPrefs: async () => ({}),
+  getUserAiPrefsWithProblems: async () => ({}),
+  requireUserAiPrefs,
+}));
+// The install stores an anthropic credential and chose none: selection refuses.
+const listCredentials = mock(async () => [
+  { id: '1', vendor: 'anthropic', name: 'work', kind: 'api_key' as const },
+]);
+mock.module('../../../core/src/db/named-credentials', () => ({
+  saveCredential: async () => {},
+  removeCredential: async () => false,
+  listCredentials,
+  findCredential: async () => null,
+  findDefault: async () => null,
+  listDefaults: async () => [],
+  setDefault: async () => {},
+  clearDefault: async () => false,
+  readCredential: async () => {
+    throw new Error('no test reads a stored credential');
+  },
+  getCredentialStatus: async () => ({ state: 'not_connected', source: 'archon' }),
+  storedCredentialReader: () => async () => {
+    throw new Error('no test reads the stored credential again');
+  },
+}));
+const findUser = mock(async () => ({ id: 'requesting-user', role: 'member' }));
+mock.module('@archon/core/db/users', () => ({
+  findUserByPlatformIdentity: mock(async () => null),
+  findOrCreateUserByPlatformIdentity: findUser,
+}));
+const send = mock(async function* () {
+  yield { type: 'agent_message_chunk', text: 'Title' };
+});
+mock.module('../../../core/src/services/provider-admission', () => ({
+  getAgentProvider: () => ({ sendQuery: send }),
+}));
+import { registerInProcessProviders } from '@archon/providers/in-process';
+registerInProcessProviders();
+import { registerApiRoutes } from './api';
+const previousHostKey = process.env.ANTHROPIC_API_KEY;
+useProxyHeader();
+
+afterAll(() => {
+  if (previousHostKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+  else process.env.ANTHROPIC_API_KEY = previousHostKey;
+});
+const untitledConversation = {
+  id: 'workflow-conversation',
+  ai_assistant_type: 'claude',
+  platform_conversation_id: 'web-workflow',
+  title: null,
+  created_at: new Date(),
+  updated_at: new Date(),
+  platform_type: 'web',
+  deleted_at: null,
+  codebase_id: null,
+};
+
+function createTitleApp(): OpenAPIHono {
+  const app = new OpenAPIHono({ defaultHook: validationErrorHook });
+  registerApiRoutes(
+    app,
+    {
+      emitLockEvent() {},
+      async emitSSE() {},
+    } as unknown as WebAdapter,
+    {
+      async acquireLock(_id: string, run: () => Promise<void>) {
+        await run();
+        return { status: 'started' };
+      },
+    } as unknown as ConversationLockManager
+  );
+  return app;
+}
+
+describe('Web title credential isolation', () => {
+  test('a conversation gets no title on the host login when the install stores a credential but chose none', async () => {
+    listCredentials.mockClear();
+    send.mockClear();
+    process.env.ANTHROPIC_API_KEY = 'host-sentinel';
+    mockFindConversationByPlatformId.mockResolvedValueOnce(untitledConversation);
+    const response = await createTitleApp().request('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Archon-User': 'requesting-user' },
+      body: JSON.stringify({ message: 'Explain the project' }),
+    });
+    expect(response.status).toBe(200);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(listCredentials).toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test('a conversation gets no title when the AI preferences cannot be used', async () => {
+    const path = '/api/conversations';
+    const body = { message: 'Explain the project' };
+    listCredentials.mockClear();
+    send.mockClear();
+    const post = async () => {
+      mockFindConversationByPlatformId.mockResolvedValueOnce(untitledConversation);
+      const response = await createTitleApp().request(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Archon-User': 'requesting-user' },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    };
+    requireUserAiPrefs.mockClear();
+    requireUserAiPrefs.mockRejectedValueOnce(new Error('read failed'));
+    await post();
+    expect(requireUserAiPrefs).toHaveBeenCalledWith('requesting-user');
+    // Title generation starts by resolving the credential it would run on.
+    expect(listCredentials).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+});

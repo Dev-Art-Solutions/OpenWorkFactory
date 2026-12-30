@@ -1,0 +1,404 @@
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { readFileSync, mkdtempSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+import * as prompts from '@clack/prompts';
+import { removeTempTree } from '@archon/paths/test-utils';
+import { PiProvider } from '@archon/providers/community/pi';
+import {
+  collectPiConfig,
+  detectClaudeExecutablePath,
+  PI_BACKENDS,
+  PI_DEFAULT_MODELS,
+  piBackendEnvVar,
+} from './setup-provider-auth';
+import * as providerAuth from './setup-provider-auth';
+import { SetupExit } from './setup-shared';
+
+describe('detectClaudeExecutablePath probe order', () => {
+  // Use spies on the exported probe wrappers so each tier can be controlled
+  // independently without touching the real filesystem or shell.
+  let fileExistsSpy: ReturnType<typeof spyOn>;
+  let npmRootSpy: ReturnType<typeof spyOn>;
+  let whichSpy: ReturnType<typeof spyOn>;
+
+  beforeEach(() => {
+    fileExistsSpy = spyOn(providerAuth, 'probeFileExists').mockReturnValue(false);
+    npmRootSpy = spyOn(providerAuth, 'probeNpmRoot').mockReturnValue(null);
+    whichSpy = spyOn(providerAuth, 'probeWhichClaude').mockReturnValue(null);
+  });
+
+  afterEach(() => {
+    fileExistsSpy.mockRestore();
+    npmRootSpy.mockRestore();
+    whichSpy.mockRestore();
+  });
+
+  it('returns the native installer path when present (tier 1 wins)', () => {
+    // Native path exists; subsequent probes must not be called.
+    fileExistsSpy.mockImplementation(
+      (p: string) => p.includes('.local/bin/claude') || p.includes('.local\\bin\\claude')
+    );
+    const result = detectClaudeExecutablePath();
+    expect(result).toBeTruthy();
+    expect(result).toMatch(/\.local[\\/]bin[\\/]claude/);
+    // Tier 2 / 3 must not have been consulted.
+    expect(npmRootSpy).not.toHaveBeenCalled();
+    expect(whichSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls through to npm cli.js when native is missing (tier 2 wins)', () => {
+    // Use path.join so the expected result matches whatever separator the
+    // production code produces on the current platform (backslash on Windows,
+    // forward slash elsewhere).
+    const npmRoot = join('fake', 'npm', 'root');
+    const expectedCliJs = join(npmRoot, '@anthropic-ai', 'claude-code', 'cli.js');
+    npmRootSpy.mockReturnValue(npmRoot);
+    fileExistsSpy.mockImplementation((p: string) => p === expectedCliJs);
+    const result = detectClaudeExecutablePath();
+    expect(result).toBe(expectedCliJs);
+    // Tier 3 must not have been consulted.
+    expect(whichSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls through to which/where when native and npm probes both miss (tier 3 wins)', () => {
+    npmRootSpy.mockReturnValue('/fake/npm/root');
+    // Native miss, npm cli.js miss, but `which claude` returns a path that exists.
+    whichSpy.mockReturnValue('/opt/homebrew/bin/claude');
+    fileExistsSpy.mockImplementation((p: string) => p === '/opt/homebrew/bin/claude');
+    const result = detectClaudeExecutablePath();
+    expect(result).toBe('/opt/homebrew/bin/claude');
+  });
+
+  it('returns null when every probe misses', () => {
+    // All defaults already return false/null; nothing to override.
+    expect(detectClaudeExecutablePath()).toBeNull();
+  });
+
+  it('does not return a which-resolved path that fails the existsSync check', () => {
+    // `which` returns a path string but the file is not actually present
+    // (stale PATH entry, dangling symlink, etc.) — must not be returned.
+    npmRootSpy.mockReturnValue('/fake/npm/root');
+    whichSpy.mockReturnValue('/stale/path/claude');
+    fileExistsSpy.mockReturnValue(false);
+    expect(detectClaudeExecutablePath()).toBeNull();
+  });
+
+  it('skips npm tier when probeNpmRoot returns null (e.g. npm not installed)', () => {
+    // npm probe fails; tier 3 must still run.
+    whichSpy.mockReturnValue('/usr/local/bin/claude');
+    fileExistsSpy.mockImplementation((p: string) => p === '/usr/local/bin/claude');
+    const result = detectClaudeExecutablePath();
+    expect(result).toBe('/usr/local/bin/claude');
+    expect(npmRootSpy).toHaveBeenCalled();
+  });
+});
+
+describe('Pi backend key variables', () => {
+  it("saves a default model from Pi's built-in catalog for every backend", async () => {
+    // An empty Pi directory, so only the built-in catalog counts, not a user's models.json.
+    // A key for every backend makes each backend's catalog available to the install listing.
+    const piDir = mkdtempSync(join(tmpdir(), 'archon-setup-pi-catalog-'));
+    const savedDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    try {
+      const listed = await new PiProvider().listModels({
+        scope: 'install',
+        env: Object.fromEntries(
+          PI_BACKENDS.map(backend => [piBackendEnvVar(backend.id), 'setup-catalog-key'])
+        ),
+        signal: new AbortController().signal,
+      });
+      if (listed.state !== 'models') throw new Error(`Pi listing answered ${listed.state}`);
+      const catalog = new Set(listed.models.map(model => model.id));
+      expect(catalog.size).toBeGreaterThan(0);
+      const missing = PI_BACKENDS.map(backend => PI_DEFAULT_MODELS[backend.id]).filter(
+        model => !catalog.has(model ?? '')
+      );
+      expect(missing).toEqual([]);
+    } finally {
+      if (savedDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = savedDir;
+      await removeTempTree(piDir);
+    }
+  });
+
+  it('has a key variable from Pi for every backend setup offers', () => {
+    for (const backend of PI_BACKENDS) expect(() => piBackendEnvVar(backend.id)).not.toThrow();
+    expect(piBackendEnvVar('huggingface')).toBe('HF_TOKEN');
+  });
+
+  it('asks for HF_TOKEN when the backend is Hugging Face', async () => {
+    const select = spyOn(prompts, 'select')
+      .mockRejectedValue(new Error('unexpected select'))
+      .mockResolvedValueOnce('huggingface')
+      .mockResolvedValueOnce('apiKey');
+    const password = spyOn(prompts, 'password').mockResolvedValue('hf-key');
+    try {
+      expect(await collectPiConfig()).toMatchObject({
+        apiKey: 'hf-key',
+        apiKeyEnvVar: 'HF_TOKEN',
+      });
+    } finally {
+      select.mockRestore();
+      password.mockRestore();
+    }
+  });
+});
+
+describe('collectPiConfig', () => {
+  const spies: { mockRestore(): void }[] = [];
+  let home: string;
+  let savedHome: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'archon-collect-pi-'));
+    savedHome = process.env.ARCHON_HOME;
+    process.env.ARCHON_HOME = home;
+  });
+
+  afterEach(async () => {
+    if (savedHome === undefined) delete process.env.ARCHON_HOME;
+    else process.env.ARCHON_HOME = savedHome;
+    await removeTempTree(home);
+  });
+
+  const saveModel = (model: string): void =>
+    writeFileSync(join(home, 'config.yaml'), `assistants:\n  pi:\n    model: ${model}\n`);
+
+  // Answers each select in order; any further select rejects.
+  function answerAll(...choices: unknown[]): ReturnType<typeof spyOn> {
+    const select = spyOn(prompts, 'select').mockRejectedValue(new Error('unexpected select'));
+    for (const choice of choices) select.mockResolvedValueOnce(choice);
+    spies.push(select);
+    return select;
+  }
+
+  it('checks the credential for the backend of a kept model, not the backend just picked', async () => {
+    saveModel('openai/gpt-4o');
+    const select = answerAll('xai', 'keep', 'piLogin');
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'openai/gpt-4o',
+      apiKeyEnvVar: 'OPENAI_API_KEY',
+      apiKeyEnvVars: ['OPENAI_API_KEY'],
+      piLogin: true,
+    });
+    const modelQuestion = select.mock.calls[1]?.[0] as {
+      initialValue: string;
+      options: { value: string; hint?: string }[];
+    };
+    expect(modelQuestion.initialValue).toBe('switch');
+    expect(modelQuestion.options.find(o => o.value === 'keep')?.hint).toContain('openai');
+    expect(select.mock.calls[2]?.[0]).toMatchObject({
+      message: 'How do you want Pi to authenticate with OpenAI?',
+    });
+  });
+
+  it('switches to the picked backend and checks its key when the user switches', async () => {
+    saveModel('openai/gpt-4o');
+    answerAll('xai', 'switch', 'piLogin');
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'xai/grok-4.7',
+      apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
+      piLogin: true,
+    });
+  });
+
+  it('defaults to keeping a saved model for the same backend', async () => {
+    saveModel('xai/grok-4.5');
+    const select = answerAll('xai', 'keep', 'piLogin');
+
+    expect(await collectPiConfig()).toMatchObject({
+      model: 'xai/grok-4.5',
+    });
+    expect(select.mock.calls[1]?.[0]).toMatchObject({ initialValue: 'keep' });
+  });
+
+  it('does not ask about the model when the saved one matches', async () => {
+    saveModel('xai/grok-4.7');
+    answerAll('xai', 'piLogin');
+
+    expect(await collectPiConfig()).toMatchObject({
+      model: 'xai/grok-4.7',
+      piLogin: true,
+    });
+  });
+
+  it('stops setup when the model question is cancelled', async () => {
+    saveModel('openai/gpt-4o');
+    const cancelled = Symbol('cancelled');
+    answerAll('xai', cancelled);
+    spies.push(spyOn(prompts, 'isCancel').mockImplementation(value => value === cancelled));
+    spies.push(spyOn(prompts, 'cancel').mockImplementation(() => undefined));
+
+    await expect(collectPiConfig()).rejects.toBeInstanceOf(SetupExit);
+  });
+
+  it('stops setup when another config block fails validation, before any question', async () => {
+    // loadGlobalConfig refuses `tiers.bad`, and so would the model write: stop and save nothing.
+    const configPath = join(home, 'config.yaml');
+    const content = 'assistants:\n  pi:\n    model: openai/gpt-4o\ntiers:\n  bad: 3\n';
+    writeFileSync(configPath, content);
+    const cancel = spyOn(prompts, 'cancel').mockImplementation(() => undefined);
+    spies.push(cancel);
+    const select = answerAll();
+
+    await expect(collectPiConfig()).rejects.toBeInstanceOf(SetupExit);
+    expect(select).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledWith(expect.stringContaining(configPath));
+    expect(cancel).toHaveBeenCalledWith(expect.stringContaining('tiers.bad'));
+    expect(readFileSync(configPath, 'utf-8')).toBe(content);
+  });
+
+  it('skips the credential question when the kept model has no key variable', async () => {
+    saveModel('amazon-bedrock/anthropic.claude-sonnet-4');
+    answerAll('xai', 'keep');
+    const password = spyOn(prompts, 'password').mockResolvedValue('');
+    spies.push(password);
+    const info = spyOn(prompts.log, 'info').mockImplementation(() => undefined);
+    spies.push(info);
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'amazon-bedrock/anthropic.claude-sonnet-4',
+      piLogin: false,
+      // No key variable, so there is no name for the credential check to look for.
+      apiKeyEnvVars: [],
+    });
+    expect(password).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      expect.stringContaining('Pi has no API key variable for amazon-bedrock')
+    );
+  });
+
+  // Answers the backend question with xAI, then the auth question with `auth`.
+  // Any further select rejects, so a new question fails the test instead of
+  // opening a real prompt.
+  function answer(auth: 'piLogin' | 'apiKey'): void {
+    spies.push(
+      spyOn(prompts, 'select')
+        .mockRejectedValue(new Error('unexpected select'))
+        .mockResolvedValueOnce('xai')
+        .mockResolvedValueOnce(auth)
+    );
+  }
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  it('skips the key prompt and writes no key when Pi already has a login', async () => {
+    answer('piLogin');
+    // Resolves instead of opening a real prompt, so a regression fails fast.
+    const password = spyOn(prompts, 'password').mockResolvedValue('');
+    spies.push(password);
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'xai/grok-4.7',
+      apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
+      piLogin: true,
+    });
+    expect(password).not.toHaveBeenCalled();
+  });
+
+  it("leaves the chosen model to Pi's stored login for that backend", async () => {
+    const piDir = mkdtempSync(join(tmpdir(), 'archon-setup-pi-login-'));
+    const envKeys = ['PI_CODING_AGENT_DIR', 'OPENROUTER_API_KEY'] as const;
+    const saved = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+    try {
+      for (const key of envKeys) delete process.env[key];
+      process.env.PI_CODING_AGENT_DIR = piDir;
+      // The entry Pi's OpenRouter login writes.
+      writeFileSync(
+        join(piDir, 'auth.json'),
+        JSON.stringify({
+          openrouter: {
+            type: 'oauth',
+            access: 'stored',
+            refresh: '',
+            expires: Number.MAX_SAFE_INTEGER,
+          },
+        })
+      );
+      spies.push(
+        spyOn(prompts, 'select')
+          .mockRejectedValue(new Error('unexpected select'))
+          .mockResolvedValueOnce('openrouter')
+          .mockResolvedValueOnce('piLogin')
+      );
+      const password = spyOn(prompts, 'password').mockResolvedValue('');
+      spies.push(password);
+
+      const config = await collectPiConfig();
+      expect(config).toEqual({
+        model: 'openrouter/qwen/qwen3-coder',
+        apiKeyEnvVar: 'OPENROUTER_API_KEY',
+        apiKeyEnvVars: ['OPENROUTER_API_KEY'],
+        piLogin: true,
+      });
+      expect(password).not.toHaveBeenCalled();
+      expect(
+        await new PiProvider().checkCredential({
+          model: config.model,
+          env: {},
+          signal: new AbortController().signal,
+        })
+      ).toEqual({ state: 'usable', source: 'native' });
+    } finally {
+      for (const key of envKeys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      await removeTempTree(piDir);
+    }
+  });
+
+  it('returns the key and its env var when the user provides one', async () => {
+    answer('apiKey');
+    spies.push(spyOn(prompts, 'password').mockResolvedValue('  xai-key  '));
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'xai/grok-4.7',
+      apiKey: 'xai-key',
+      apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
+      piLogin: false,
+    });
+  });
+
+  it('hints that a Claude subscription login through Pi is not supported', async () => {
+    const select = spyOn(prompts, 'select')
+      .mockRejectedValue(new Error('unexpected select'))
+      .mockResolvedValueOnce('anthropic')
+      .mockResolvedValueOnce('piLogin');
+    spies.push(select);
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'anthropic/claude-haiku-4-5',
+      apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+      apiKeyEnvVars: ['ANTHROPIC_API_KEY'],
+      piLogin: true,
+    });
+    const authQuestion = select.mock.calls[1]?.[0] as {
+      options: { value: string; hint?: string }[];
+    };
+    const piLogin = authQuestion.options.find(o => o.value === 'piLogin');
+    expect(piLogin?.hint).toContain('`provider: claude`');
+  });
+
+  it('treats an empty key as skipped instead of crashing', async () => {
+    answer('apiKey');
+    // clack 1.x resolves `undefined` when Enter is pressed on an empty password.
+    spies.push(spyOn(prompts, 'password').mockResolvedValue(undefined as unknown as string));
+
+    expect(await collectPiConfig()).toEqual({
+      model: 'xai/grok-4.7',
+      apiKeyEnvVar: 'XAI_API_KEY',
+      apiKeyEnvVars: ['XAI_API_KEY'],
+      piLogin: false,
+    });
+  });
+});

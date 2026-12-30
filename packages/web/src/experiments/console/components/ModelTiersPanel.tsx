@@ -1,0 +1,257 @@
+import { useState, type ReactElement } from 'react';
+import * as skill from '../skills';
+import type {
+  ConfigResponse,
+  ProviderInfo,
+  ProviderKeyList,
+  SafeConfig,
+  TiersForm,
+  TierName,
+  TierRowForm,
+  SettingsScope,
+  UserAiPrefProblem,
+  UserAiPrefs,
+} from '../skills';
+import { TIER_ORDER } from '../skills';
+import { useEntity } from '../store/cache';
+import { K } from '../store/keys';
+import { providerOptionHint } from '../lib/agent-status';
+import { effortOptionsForAgent, normalizeEffortForAgent } from '../lib/model-options';
+import { changedEntries, useSettingsSave } from '../lib/use-settings-save';
+import { useStoredForm } from '../lib/use-stored-form';
+import { DroppedEntriesNotice } from './DroppedEntriesNotice';
+import { UnusablePrefsNotice } from './UnusablePrefsNotice';
+import { SettingsSection } from './SettingsSection';
+import { UserScopeSlot, userScopeStatus } from './ScopeToggle';
+import { SELECT_CLASS, SelectShell, UninstalledProviderOption } from './SettingsFormPrimitives';
+import { ModelPickerField } from './ModelPickerField';
+
+/** Seed the editable tier form from a tier map (configured tiers only). */
+function seedTiers(tiers: SafeConfig['tiers']): TiersForm {
+  const row = (t: TierName): TierRowForm => {
+    const set = tiers?.[t];
+    return { provider: set?.provider ?? '', model: set?.model ?? '', effort: set?.effort ?? '' };
+  };
+  return { small: row('small'), medium: row('medium'), large: row('large') };
+}
+
+/** The form for what `scope` stores, undefined until it has loaded. */
+function storedTiers(
+  scope: SettingsScope,
+  config: ConfigResponse | undefined,
+  userPrefs: UserAiPrefs | undefined
+): TiersForm | undefined {
+  if (scope === 'user') return userPrefs && seedTiers(userPrefs.tiers);
+  return config && seedTiers(config.config.tiers);
+}
+
+/**
+ * "provider/model" hint for an unset tier. Install scope falls back to the
+ * built-in default; user scope falls back to the install tier first (that's
+ * what an unset per-user tier resolves to), then the built-in default. Only
+ * claude and codex ship built-ins — for any other provider an unset tier
+ * resolves to nothing, and the hint must say so instead of implying a fallback.
+ */
+function defaultHint(cfg: SafeConfig, t: TierName, scope: SettingsScope): string {
+  if (scope === 'user') {
+    const installSet = cfg.tiers?.[t];
+    if (installSet) return `${installSet.provider}/${installSet.model}`;
+  }
+  const d = cfg.tierDefaults?.[t];
+  return d ? `${d.provider}/${d.model}` : 'no built-in — set a model';
+}
+
+/**
+ * Editor for the model tiers (small/medium/large → provider/model) in two
+ * scopes: "This install" writes PATCH /api/config/tiers → ~/.archon/config.yaml
+ * (ungated; works on solo installs), "Just me" writes the caller's per-user
+ * prefs row via PATCH /api/auth/me/ai-prefs/tiers (highest precedence at run
+ * time). The "Just me" scope is hidden when GET /api/auth/me/ai-prefs 401s (no
+ * web identity — solo-PAT or logged out), mirroring AgentsPanel; any other
+ * failure of that read is shown in its place.
+ * A row left on "Default" falls back to the next layer.
+ */
+export function ModelTiersPanel(): ReactElement {
+  const { data: config, error: configError } = useEntity(K.config, skill.getConfig);
+  const { data: providers, error: providersError } = useEntity<ProviderInfo[]>(
+    K.providers,
+    skill.listProviders
+  );
+  const { data: userPrefs, error: userPrefsError } = useEntity<UserAiPrefs>(
+    K.userAiPrefs,
+    skill.getUserAiPrefs
+  );
+  // Agent credential matrix for readiness hints in the provider dropdowns.
+  // Shares the AgentsPanel cache key (one fetch); a 401/error means no hints.
+  const { data: keyData } = useEntity<ProviderKeyList>(
+    K.providerConnections,
+    skill.listProviderKeys
+  );
+
+  const userScope = userScopeStatus(userPrefsError);
+  const [selectedScope, setScope] = useState<SettingsScope>('install');
+  // Without per-user prefs the editor is install-only, so it never labels
+  // install values as "Just me".
+  const scope: SettingsScope = userScope.kind === 'available' ? selectedScope : 'install';
+
+  const { form, setForm, dirty, reset } = useStoredForm(
+    storedTiers(scope, config, userPrefs),
+    scope
+  );
+  const { saving, saveError, dropped, saveInstall, saveUser } = useSettingsSave(
+    userPrefs,
+    'Failed to save tiers.',
+    reset
+  );
+
+  const loadError = configError ?? providersError;
+  if (loadError !== undefined) {
+    return (
+      <SettingsSection title="Model Tiers">
+        <p className="font-mono text-console-11 text-error">{loadError.message}</p>
+      </SettingsSection>
+    );
+  }
+  if (form === null || providers === undefined || config === undefined) {
+    return (
+      <SettingsSection title="Model Tiers">
+        <p className="font-mono text-console-11 text-text-tertiary">Loading…</p>
+      </SettingsSection>
+    );
+  }
+
+  const cfg = config.config;
+
+  const setRow = (t: TierName, partial: Partial<TierRowForm>): void => {
+    setForm(f => ({ ...f, [t]: { ...f[t], ...partial } }));
+  };
+
+  const onSave = (): void => {
+    const { tiers } = skill.buildTiersUpdate(form);
+    if (scope === 'install') {
+      void saveInstall(() => skill.updateTiers({ tiers: changedEntries(tiers, cfg.tiers) }));
+      return;
+    }
+    void saveUser(() => skill.updateUserTiers({ tiers: changedEntries(tiers, userPrefs?.tiers) }));
+  };
+
+  // A write that names no tier still removes the stored ones that are not valid.
+  const onRemove = ({ name }: UserAiPrefProblem): void => {
+    setScope('user');
+    void saveUser(() =>
+      skill.updateUserTiers({ tiers: name === undefined ? {} : { [name]: null } })
+    );
+  };
+
+  return (
+    <SettingsSection title="Model Tiers" saving={saving}>
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <p className="min-w-65 flex-1 text-console-13 leading-relaxed text-text-tertiary">
+          Bundled workflows resolve <code className="font-mono">small</code> /{' '}
+          <code className="font-mono">medium</code> / <code className="font-mono">large</code> to
+          these models. Leave a row on “Default” to use the next layer’s preset.
+          {scope === 'user' ? ' Your rows override the install rows for runs you start.' : ''}
+        </p>
+        <UserScopeSlot status={userScope} scope={scope} onChange={setScope} />
+      </div>
+
+      <UnusablePrefsNotice
+        part="tiers"
+        status={userScope}
+        prefs={userPrefs}
+        scope={scope}
+        // Both actions load the rows again, which would discard an unsaved edit.
+        disabled={dirty || saving}
+        onEdit={() => {
+          setScope('user');
+        }}
+        onRemove={onRemove}
+      />
+
+      <div className="flex flex-col gap-2.75">
+        {TIER_ORDER.map(tier => {
+          const row = form[tier];
+          const unset = row.provider === '';
+          return (
+            <div
+              key={tier}
+              className="flex flex-wrap items-center gap-3.5 rounded-xl border border-border bg-surface-elevated p-4"
+            >
+              <div className="w-19.5 shrink-0 text-console-14 font-bold capitalize text-text-primary">
+                {tier}
+              </div>
+              <SelectShell className="w-40 shrink-0">
+                <select
+                  value={row.provider}
+                  onChange={e => {
+                    // Carry effort across the switch only when the new agent's
+                    // vocabulary accepts it; clear it otherwise (the field
+                    // hides for agents where tier effort doesn't route).
+                    const provider = e.target.value;
+                    setRow(tier, {
+                      provider,
+                      effort: normalizeEffortForAgent(provider, row.effort, providers),
+                    });
+                  }}
+                  className={SELECT_CLASS}
+                >
+                  <option value="">Default ({defaultHint(cfg, tier, scope)})</option>
+                  <UninstalledProviderOption provider={row.provider} providers={providers} />
+                  {providers.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.displayName}
+                      {providerOptionHint(keyData?.agents, p.id)}
+                    </option>
+                  ))}
+                </select>
+              </SelectShell>
+              <ModelPickerField
+                providerId={row.provider}
+                scope={scope}
+                value={row.model}
+                onChange={v => {
+                  setRow(tier, { model: v });
+                }}
+                disabled={unset}
+                placeholder={unset ? `default: ${defaultHint(cfg, tier, scope)}` : 'model ID'}
+                ariaLabel={`${tier} model`}
+                className="min-w-40 flex-1"
+                effort={{
+                  value: row.effort,
+                  onChange: effort => {
+                    setRow(tier, { effort });
+                  },
+                  ladder: effortOptionsForAgent(row.provider, providers),
+                  ariaLabel: `${tier} effort`,
+                }}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {TIER_ORDER.filter(t => form[t].provider !== '').length === 1 ? (
+        <p className="mt-3 font-mono text-console-11 text-text-tertiary">
+          Heads up: only one tier is set{scope === 'user' ? ' for you' : ''} — runs asking for the
+          other tiers fall back to the nearest configured preset.
+        </p>
+      ) : null}
+
+      {scope === 'user' ? <DroppedEntriesNotice column="tiers" dropped={dropped} /> : null}
+
+      <div className="mt-4.5 flex items-center justify-end gap-3">
+        {saveError !== null ? (
+          <span className="font-mono text-console-11 text-error">{saveError}</span>
+        ) : null}
+        <button
+          type="button"
+          onClick={onSave}
+          disabled={!dirty || saving}
+          className="brand-bar rounded-lg px-4.5 py-2.5 text-console-13 font-bold text-white shadow-[0_8px_22px_-10px_color-mix(in_oklch,var(--brand-magenta),transparent_20%)] transition-all hover:-translate-y-px hover:brightness-110 disabled:translate-y-0 disabled:opacity-40 disabled:shadow-none"
+        >
+          {saving ? 'Saving…' : 'Save changes'}
+        </button>
+      </div>
+    </SettingsSection>
+  );
+}

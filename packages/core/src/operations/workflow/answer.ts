@@ -1,0 +1,191 @@
+import {
+  attentionAnswerProblem,
+  attentionAnswererSchema,
+  attentionForm,
+  pausedAttentionWait,
+  runAttention,
+  workflowWaitStepName,
+} from '@archon/workflows/schemas/workflow-run';
+import type {
+  AttentionAnswer,
+  WorkflowAttentionWaitContext,
+  WorkflowRun,
+} from '@archon/workflows/schemas/workflow-run';
+import { callingRun } from '../item-act';
+import { answererOf, type RunActor, type RunAction } from '../run-authorization';
+import type { OperationContext } from './context';
+import {
+  assertAnswerAdmissible,
+  ChildRunRedirectError,
+  ClaimHeldError,
+  lostPauseError,
+  type AnswerOrigin,
+} from './answer-admission';
+
+/**
+ * An answer to an attention wait: the declared option ids it chooses, or the option the
+ * wait recommends, and free text.
+ */
+export type AttentionAnswerRequest =
+  | { choose: readonly string[]; text?: string }
+  | { recommended: true; text?: string };
+
+/**
+ * An answer that does not fit the form of the wait or ask it answers: the caller's
+ * mistake, refused before anything is recorded. Paused waits and item asks share it.
+ */
+export class AttentionAnswerInvalidError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AttentionAnswerInvalidError';
+  }
+}
+
+/** Why an answer that accepts the recommendation cannot: the wait has none to accept. */
+export class RecommendationRefusedError extends AttentionAnswerInvalidError {
+  constructor(
+    readonly reason: 'form_takes_none' | 'none_recorded',
+    message: string
+  ) {
+    super(message);
+    this.name = 'RecommendationRefusedError';
+  }
+}
+
+/** The option `wait` recommends, as an answer accepting the recommendation chooses it. */
+function recommendedOption(run: WorkflowRun, wait: WorkflowAttentionWaitContext): string {
+  const form = attentionForm(wait);
+  const subject = `Run ${run.id}'s attention wait`;
+  if (form !== 'select' && form !== 'approval')
+    throw new RecommendationRefusedError(
+      'form_takes_none',
+      `${subject} (form '${form}') takes no recommendation: only forms 'select' and 'approval' have one. Answer it in its form.`
+    );
+  const option = wait.recommendation?.option;
+  if (option === undefined)
+    throw new RecommendationRefusedError(
+      'none_recorded',
+      `${subject} has no recommendation to accept. Choose one of its options.`
+    );
+  return option;
+}
+
+export interface AttentionAnswerOperationResult {
+  workflowName: string;
+  workingPath: string | null;
+  userMessage: string | null;
+  codebaseId: string | null;
+  /** Internal DB UUID: resolve via getConversationById() to get platform_conversation_id. */
+  conversationId: string | null;
+  /** The answer as recorded, which is what the next node reads. */
+  answer: AttentionAnswer;
+}
+
+/** An attention wait open to an answer: it has a pause identity an answer can name. */
+type OpenAttentionWait = WorkflowAttentionWaitContext & { pauseId: string };
+
+/**
+ * The open attention wait `run` is paused at, refusing every state where an answer to one
+ * cannot land. A run `runAttention` cannot read (one an older version paused at a removed
+ * gate or a wait without a pause identity among them) is refused with its reason.
+ * Read-only, so the CLI's detached pre-flight runs it too.
+ */
+export function assertAnswerable(run: WorkflowRun): OpenAttentionWait {
+  const attention = runAttention(run);
+  if (attention?.kind === 'blocked_on_children')
+    throw new ChildRunRedirectError(run.id, attention.childRunIds, attention.nodeId);
+  if (attention?.kind === 'unreadable')
+    throw new Error(`Run ${run.id} takes no answer: ${attention.detail}.`);
+  const wait = pausedAttentionWait(run);
+  if (wait?.pauseId === undefined)
+    throw new Error(`Run ${run.id} is not paused at an attention wait (status '${run.status}').`);
+  if (wait.answer !== undefined)
+    throw new Error(
+      `Run ${run.id}'s attention wait was already answered and is awaiting continuation.`
+    );
+  return { ...wait, pauseId: wait.pauseId };
+}
+
+/**
+ * The answer `request` gives `wait`, validated against its form by
+ * `attentionAnswerProblem`. An undeclared option is refused on every surface, and so is
+ * the reserved `other` option without text. An answer accepting the recommendation is the
+ * answer choosing the recommended option, so it passes the same validation. Every refusal
+ * is an `AttentionAnswerInvalidError`.
+ */
+export function attentionAnswerFor(
+  run: WorkflowRun,
+  wait: WorkflowAttentionWaitContext,
+  request: AttentionAnswerRequest
+): AttentionAnswer {
+  const form = attentionForm(wait);
+  const text = request.text ?? '';
+  const choose = 'recommended' in request ? [recommendedOption(run, wait)] : request.choose;
+  const problem = attentionAnswerProblem(wait, { choose, text });
+  if (problem !== undefined)
+    throw new AttentionAnswerInvalidError(
+      `Run ${run.id}'s attention wait (form '${form}') ${problem}`
+    );
+  if (form === 'message') return { text };
+  if (form === 'multi_select') return { decisions: [...choose], text };
+  const [decision] = choose;
+  return { decision, text };
+}
+
+/**
+ * Record an answer to the attention wait `run` is paused at. The run stays paused and
+ * its answer is a due continuation, so a continuation host continues it whichever
+ * surface answered. `action` is the verb the caller used, for authorization.
+ */
+export async function answerRun(
+  ctx: OperationContext,
+  run: WorkflowRun,
+  request: AttentionAnswerRequest,
+  actor: RunActor,
+  origin: AnswerOrigin,
+  action: RunAction
+): Promise<AttentionAnswerOperationResult> {
+  await ctx.assertMayAct(run, actor, action);
+  assertAnswerAdmissible(run, origin);
+  const wait = assertAnswerable(run);
+  const answer = attentionAnswerFor(run, wait, request);
+  const recorded = answererOf(actor);
+  if (recorded !== undefined && !attentionAnswererSchema.safeParse(recorded.by).success)
+    throw new Error('The declared answerer name must be 1 to 64 characters on one line.');
+  const fromRun = await callingRun(ctx.store, actor);
+  const written = await ctx.store.answerAttentionWait(run.id, {
+    pauseId: wait.pauseId,
+    answer,
+    answeredVia: origin.via,
+    ...(recorded === undefined ? {} : { answeredBy: recorded.by }),
+    ...(recorded?.byProof ? { answeredByProof: recorded.byProof } : {}),
+    ...(fromRun === null ? {} : { fromRun }),
+    answeredAt: new Date().toISOString(),
+  });
+  if (!written.answered) {
+    if (written.heldBy !== undefined) throw new ClaimHeldError(run.id, written.heldBy);
+    throw await lostPauseError(ctx, run.id, {
+      nodeId: workflowWaitStepName(wait),
+      pauseId: wait.pauseId,
+    });
+  }
+  return {
+    workflowName: run.workflow_name,
+    workingPath: run.working_path,
+    userMessage: run.user_message,
+    codebaseId: run.codebase_id,
+    conversationId: run.conversation_id,
+    answer,
+  };
+}
+
+export async function answerWorkflow(
+  ctx: OperationContext,
+  runId: string,
+  request: AttentionAnswerRequest,
+  actor: RunActor,
+  origin: AnswerOrigin
+): Promise<AttentionAnswerOperationResult> {
+  const run = await ctx.getRunOrThrow(runId, 'operations.workflow_answer_lookup_failed');
+  return answerRun(ctx, run, request, actor, origin, 'answer');
+}

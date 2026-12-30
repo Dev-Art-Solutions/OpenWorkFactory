@@ -1,0 +1,139 @@
+import type { ReactElement } from 'react';
+import { useNavigate } from 'react-router';
+import { continuePath, rerunPath } from '../lib/rerun';
+import { workflowEnding } from '../lib/run-status';
+import { offeredEndings, useRunActions } from '../lib/use-run-actions';
+import type { Run } from '../primitives/run';
+import {
+  AbandonButton,
+  ActionFeedback,
+  CancelButton,
+  PauseButton,
+  ResumeButton,
+} from './RunActionButtons';
+import { extractStructuredReturnEntries } from './RunReturnDetails';
+
+interface RunActionBarProps {
+  run: Run;
+}
+
+/**
+ * Sticky bottom action bar. Contents are state-sensitive:
+ *   running   → Pause, until a pause is requested · Cancel; neither once it is stopping
+ *   paused    → Cancel, whatever it waits for, until it is asked to stop; Resume too for a
+ *               provider-limit wait (it continues by itself, Resume tries sooner);
+ *               AttentionAnswerPanel answers attention waits
+ *   either    → Abandon once a cancel was refused and the server named abandon as the next
+ *               step, or when it reports the owner unreachable: that is how the operator
+ *               releases a run whose process is gone. A paused run at a question or a
+ *               provider limit offers it from the start (`offeredEndings`)
+ *   failed    → Resume · Abandon · Re-run; no Resume for a run whose record the server
+ *               says refuses one (`resumeRefusal`: no checkout, retired files, or a
+ *               workflow source that could not be used)
+ *   completed → Re-run when the run has a project
+ *   cancelled → Re-run
+ * A paused run with no action left keeps the bar while it has a message: a cancel's answer
+ * must outlive the refetch that shows the run stopping.
+ */
+export function RunActionBar({ run }: RunActionBarProps): ReactElement | null {
+  const { busy, error, notice, cancelOffersAbandon, resumeRefused, call } = useRunActions(run);
+
+  const endings = offeredEndings(run, cancelOffersAbandon);
+  const silent = notice === null && error === null;
+  if (run.status === 'paused' && !endings.cancel && !endings.abandon && silent) return null;
+  // An attention wait is answered in its own panel; only one paused before answers
+  // existed still continues with a bare resume.
+  const canResume = offersResume(run) && resumeRefused?.closed !== true;
+
+  return (
+    <div className="sticky bottom-0 border-t border-border bg-surface px-7.5 py-3.5">
+      <div className="flex flex-wrap items-center gap-2.75">
+        {run.status === 'running' &&
+        run.stopping !== true &&
+        run.operatorPause?.state !== 'requested' ? (
+          <PauseButton busy={busy} onClick={() => void call('pause')} />
+        ) : null}
+
+        {endings.cancel ? <CancelButton busy={busy} onClick={() => void call('cancel')} /> : null}
+        {canResume ? <ResumeButton busy={busy} onClick={() => void call('resume')} /> : null}
+        {endings.abandon ? (
+          <AbandonButton busy={busy} onClick={() => void call('abandon')} />
+        ) : null}
+
+        <RerunAction run={run} />
+
+        <ActionFeedback notice={notice} error={error} resumeRefused={resumeRefused} />
+      </div>
+    </div>
+  );
+}
+
+function offersResume(run: Run): boolean {
+  return (
+    (run.status === 'failed' && run.resumeRefusal === null) || run.attention?.kind === 'usage_limit'
+  );
+}
+
+function isContinueEligible(run: Run): run is Run & { projectId: string } {
+  return (
+    run.projectId !== null &&
+    run.workflow !== '' &&
+    (run.status === 'completed' || run.status === 'failed')
+  );
+}
+
+function ContinueActionButton({ run }: { run: Run }): ReactElement | null {
+  const navigate = useNavigate();
+  if (!isContinueEligible(run)) return null;
+  const emphasize =
+    run.status === 'failed' ||
+    run.outcome === 'failed' ||
+    extractStructuredReturnEntries(run.terminalRecord).length > 0;
+  return (
+    <button
+      type="button"
+      onClick={() => navigate(continuePath(run))}
+      className={
+        emphasize
+          ? 'brand-bar rounded-lg px-5 py-2.5 text-console-13 font-bold text-white shadow-[0_6px_18px_-8px_color-mix(in_oklch,var(--brand-magenta),transparent_20%)] transition-all hover:-translate-y-px hover:brightness-110'
+          : 'rounded-lg border bg-surface-elevated px-4.5 py-2.5 text-console-13 font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary'
+      }
+      style={emphasize ? undefined : { borderColor: 'var(--border-bright)' }}
+    >
+      Continue with note
+    </button>
+  );
+}
+
+function RerunAction({ run }: RunActionBarProps): ReactElement | null {
+  const navigate = useNavigate();
+  const canRerun =
+    run.projectId !== null &&
+    run.workflow !== '' &&
+    run.status !== 'running' &&
+    run.status !== 'paused';
+
+  const onRerun = (): void => {
+    if (!canRerun || run.projectId === null) return;
+    navigate(rerunPath({ ...run, projectId: run.projectId }));
+  };
+
+  return canRerun ? (
+    <>
+      <ContinueActionButton run={run} />
+      <button
+        type="button"
+        onClick={onRerun}
+        className="rounded-lg border bg-surface-elevated px-4.5 py-2.5 text-console-13 font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+        style={{ borderColor: 'var(--border-bright)' }}
+      >
+        Re-run
+      </button>
+    </>
+  ) : run.status === 'completed' || run.status === 'cancelled' ? (
+    <span className="text-console-12 text-text-tertiary">
+      This run {workflowEnding(run) === null ? `is ${run.status}` : 'was ended by the workflow'}.
+      Choose a project to start a new run.
+    </span>
+  ) : null;
+}

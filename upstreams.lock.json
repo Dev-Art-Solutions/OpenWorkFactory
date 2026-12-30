@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "upstreams": [
+    {
+      "id": "archon",
+      "repositoryUrl": "https://github.com/coleam00/Archon",
+      "commitSha": "4a6c25c5013b026ed3432b665f238794cc4c3a39",
+      "treeSha": "e6f101234fbfe080952d9d81f6e2a01b44604cc5",
+      "license": "MIT",
+      "integrationMode": "pinned-source-subtree",
+      "localPath": "vendor/archon"
+    },
+    {
+      "id": "archon-software-factory",
+      "repositoryUrl": "https://github.com/dynamous-community/archon-software-factory",
+      "commitSha": "3c99c85db3eb7070fbcd77774b9680bb0f449273",
+      "treeSha": "5e560c65fdef07a978d2f0f4d9fe86e926f1ff85",
+      "license": "MIT",
+      "integrationMode": "pinned-source-subtree",
+      "localPath": "vendor/archon-software-factory"
+    },
+    {
+      "id": "harness2",
+      "repositoryUrl": "https://github.com/google-research/harness2",
+      "commitSha": "6868817518876de8fd170c6a8354daca273b6191",
+      "treeSha": "7b3fa0c8bff24010828b10a124ad66f3f9bb95ac",
+      "license": "Apache-2.0",
+      "integrationMode": "pinned-source-subtree",
+      "localPath": "vendor/harness2"
+    }
+  ]
+}

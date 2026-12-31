@@ -2,10 +2,10 @@
 
 **Prerequisite:** `P01-05b` has PASS evidence on this branch (no merge needed).  
 **Next:** `P02-01a`  
-**Milestone:** `M01-03` — Transitions, artifact storage and persistence gate  
-**Branch:** `owf/m01-03`  
+**Milestone:** `M01` — Domain contracts and durable persistence  
+**Branch:** `owf/p01`  
 **Milestone ends at:** `P01-GATE`  
-**PR boundary:** YES — after this card passes, open/mark the milestone PR ready for review. Next milestone: `M02-01`.
+**PR boundary:** YES — after this phase gate passes, open/mark the phase PR ready for review. Next milestone: `M02`.
 
 ## Verification
 
@@ -22,4 +22,4 @@ Consult only the relevant subsection of [04-domain](../reference/04-domain.md) i
 - Execute the phase acceptance cases above; identify any pending checks and record actual results. Do not mark the gate PASS when a required case is FAIL, BLOCKED or NOT RUN.
 - Targeted tests and relevant package checks pass; no unrelated edits or unapproved production access. Record commands, exit codes, test counts and known limitations in `docs/implementation/evidence/P01-GATE.md`.
 - On PASS, commit this card's code and evidence; advance `docs/implementation/NEXT.md` to the next ID/path and milestone. If this card fails, retain its ID and evidence. Never skip a required card or gate.
-- Run relevant milestone-level checks and open or update the single milestone PR against main. Stop dependent work until the owner merges it.
+- Run relevant phase-level checks and open or update the single phase PR against main. Stop dependent work until the owner merges it.

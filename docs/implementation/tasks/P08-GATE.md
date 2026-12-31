@@ -2,10 +2,10 @@
 
 **Prerequisite:** `P08-05` has PASS evidence on this branch (no merge needed).  
 **Next:** `P09-01`  
-**Milestone:** `M08-02` — PR feedback, merge and recovery  
-**Branch:** `owf/m08-02`  
+**Milestone:** `M08` — GitHub PR, feedback and merge  
+**Branch:** `owf/p08`  
 **Milestone ends at:** `P08-GATE`  
-**PR boundary:** YES — after this card passes, open/mark the milestone PR ready for review. Next milestone: `M09-01`.
+**PR boundary:** YES — after this phase gate passes, open/mark the phase PR ready for review. Next milestone: `M09`.
 
 ## Verification
 
@@ -22,4 +22,4 @@ Consult only the relevant subsection of [06-roles](../reference/06-roles.md), [0
 - Execute the phase acceptance cases above; identify any pending checks and record actual results. Do not mark the gate PASS when a required case is FAIL, BLOCKED or NOT RUN.
 - Targeted tests and relevant package checks pass; no unrelated edits or unapproved production access. Record commands, exit codes, test counts and known limitations in `docs/implementation/evidence/P08-GATE.md`.
 - On PASS, commit this card's code and evidence; advance `docs/implementation/NEXT.md` to the next ID/path and milestone. If this card fails, retain its ID and evidence. Never skip a required card or gate.
-- Run relevant milestone-level checks and open or update the single milestone PR against main. Stop dependent work until the owner merges it.
+- Run relevant phase-level checks and open or update the single phase PR against main. Stop dependent work until the owner merges it.

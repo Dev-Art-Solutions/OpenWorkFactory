@@ -17,4 +17,4 @@ Bootstrap only. The imported components are upstream source snapshots, not yet i
 
 ## Start implementing
 
-OpenCode and other coding agents: read [AGENTS.md](AGENTS.md), then [NEXT.md](docs/implementation/NEXT.md) and its single task card. Complete several cards sequentially on the milestone branch, commit each card, and submit one PR at the milestone boundary; await review before the next milestone. Do not scan the full vendor tree or read the complete architecture at startup. The imported source snapshots are not yet integrated or certified.
+OpenCode and other coding agents: read [AGENTS.md](AGENTS.md), then [NEXT.md](docs/implementation/NEXT.md) and its single task card. Complete cards sequentially on a phase branch, commit each card, and submit one PR per phase after its gate passes. Claude Code, OpenCode and other agents can hand off the same branch via NEXT.md; await review before the next phase. Do not scan the full vendor tree or read the complete architecture at startup. The imported source snapshots are not yet integrated or certified.

@@ -2,7 +2,7 @@
 
 **This is an index for maintainers, not an OpenCode startup prompt.** The active task is [NEXT.md](docs/implementation/NEXT.md). Coding agents follow [AGENTS.md](AGENTS.md) and read one task card at a time.
 
-There are 106 implementation cards and 13 phase gates (119 total). Execution is grouped into 29 [PR milestones](docs/implementation/MILESTONES.md). Within a milestone, finish each card, commit its evidence, and immediately continue on the same branch after PASS. Open one PR at the milestone boundary; the next milestone begins after owner merge. A milestone may span sessions. The factory itself will support concurrent projects/roles once implemented. No card is complete yet. The three source snapshots are already present; do not reimport them.
+There are 106 implementation cards and 13 phase gates (119 total). Execution is grouped into 13 [PR milestones](docs/implementation/MILESTONES.md). Within a milestone, finish each card, commit its evidence, and immediately continue on the same branch after PASS. Open one PR per phase after its required gate; the next milestone begins after owner merge. A phase may span sessions and coding agents; keep the same branch and PR. The factory itself will support concurrent projects/roles once implemented. No card is complete yet. The three source snapshots are already present; do not reimport them.
 
 The [complete architecture](docs/implementation/reference/ORIGINAL_ARCHITECTURE.md) is preserved for maintainers, with smaller targeted references in `docs/implementation/reference/`. Architectural requirements remain; only the execution workflow has changed. Original IDs split into suffixed cards retain their original scope; gate cards preserve phase acceptance.
 

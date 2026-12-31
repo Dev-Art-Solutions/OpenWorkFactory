@@ -136,6 +136,20 @@
         "typescript": "^5.0.0",
       },
     },
+    "packages/factory-store": {
+      "name": "@archon/factory-store",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
     "packages/forge": {
       "name": "@archon/forge",
       "version": "0.21.2",
@@ -387,6 +401,8 @@
     "@archon/docs-web": ["@archon/docs-web@workspace:packages/docs-web"],
 
     "@archon/factory-contracts": ["@archon/factory-contracts@workspace:packages/factory-contracts"],
+
+    "@archon/factory-store": ["@archon/factory-store@workspace:packages/factory-store"],
 
     "@archon/forge": ["@archon/forge@workspace:packages/forge"],
 

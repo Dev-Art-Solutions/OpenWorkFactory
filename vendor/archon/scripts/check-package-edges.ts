@@ -42,6 +42,7 @@ export const PACKAGE_LAYERING: Layering = {
   paths: { runtime: [] },
   'provider-contract': { runtime: [] },
   'factory-contracts': { runtime: [] },
+  'factory-store': { runtime: ['factory-contracts'], test: ['core', 'paths'] },
   'script-api': { runtime: [], test: ['paths'] },
   'chat-contract': { runtime: ['provider-contract'] },
   'plugin-manifest': { runtime: ['chat-contract', 'paths', 'provider-contract'] },

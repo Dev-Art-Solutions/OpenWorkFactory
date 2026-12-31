@@ -1,10 +1,10 @@
 # Next task
 
-Task: P03-GATE
-Card: [Phase 03 gate](tasks/P03-GATE.md)
-Milestone: M03 — Durable intake, scheduler and decisions
-Branch: owf/p03
-PR boundary: P03-GATE
-Status: READY (P03-05 PASS; M02 merged)
+Task: P04-01
+Card: [Validated provider profiles](tasks/P04-01.md)
+Milestone: M04 — Inference and execution providers
+Branch: owf/p04
+PR boundary: P04-GATE
+Status: READY after M03 PR merges (P03-GATE PASS)
 
 Read this card only. After PASS, advance to its declared next card and milestone. Continue within this milestone on the same branch without waiting for merge. At the PR boundary, publish one milestone PR and wait for owner merge. If interrupted or blocked, checkpoint the same branch; never skip the first unfinished card. Evidence: evidence/<ID>.md.

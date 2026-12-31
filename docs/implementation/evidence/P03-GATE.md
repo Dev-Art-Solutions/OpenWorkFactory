@@ -1,0 +1,65 @@
+# P03-GATE — execution evidence
+
+- Status: PASS. The PostgreSQL profile is still pending (carried from P01-GATE). Inference is a mock pool until M04.
+- Branch / tested commit SHA: `owf/p03`, on top of P03-05 `b44c8910`, with `main` merged in after PR #4 (`a223b807`).
+- Changed behavior (gate only):
+  - `factory-control/src/gate-simulation.test.ts` runs the phase acceptance as a simulation over a real SQLite factory store. It uses 5 projects and 40 tasks. A `MockInferencePool` has 2 slots. Scripted workers can work, ask the PO, wait on CI, crash, be cancelled, or answer late. The store is reopened at tick 5 to simulate a restart.
+  - `factory-control/src/gate-load.test.ts` times the scheduler at 1k tasks. It also checks a three-way race to start the same task.
+- Command(s), exit status and relevant output (from `vendor/archon`):
+  - Package tests (with Archon's preload):
+    - factory-control 59/0, including the gate simulation (1) and the load tests (2)
+    - factory-contracts 74/0
+    - factory-store 87/0
+    - factory-adapters 96/0
+    - factory-cli 10/0
+  - The gate simulation passed 3 runs in a row.
+  - Simulation output: 57 starts (16 of them resumed), 43 model calls, peak inference 2, peak active runs 6, 5 answers. The ops project was answered at tick 10. At the restart at tick 5, 13 waits were parked. The last task finished at tick 14.
+  - `bun run type-check` (repo-wide) → passed. Biome is clean on the factory packages. `check:package-edges` passed.
+  - `check-sdk-type-drift`, `check-test-cleanup-drift`, `check-mock-modules` and `check-git-exec` all exit 0.
+  - Repo shell tests:
+    - `owf-factory` 23/0
+    - `owf-m02-gate` 42/0
+    - `verify-upstreams` 7/0
+    - `check-spec-kit` 5/0
+    - `factory-pack` 3/0
+    - `owf-profile` 15/0 (0 skipped)
+    - `smoke-durable-workflow` 15/0
+  - Checks that fail for reasons of this environment, unchanged from P02-GATE: `check-console-tokens` and `check-pack-portability` (CRLF), `check-schema-upgrades` (needs PostgreSQL), `check-ratchet` and `check-changed` (need `origin/dev`). CI runs the full baseline on the PR.
+- Acceptance case results:
+  - 5 projects, 40 tasks, 2 mocked inference slots: PASS. Inference never exceeded 2 concurrent calls.
+  - Ready tasks progress while others wait on the PO or CI: PASS.
+    - Waiting runs release their slots.
+    - Other projects' ready tasks were started while those waits were open. The simulation measures this right after each dispatch.
+  - No starvation: PASS.
+    - Every task reached a terminal state.
+    - The unit test for aging and weights, `queue.test`, shows that a low-priority task starts by round 6.
+  - The same task cannot start twice: PASS.
+    - In the simulation, no task had two live runs at once.
+    - In the load test, three concurrent starts of one task gave exactly 1 success and 1 run row.
+  - Dependencies block correctly: PASS. No task started before all of its dependencies were DONE.
+  - Crash mid-step, resume once: PASS.
+    - The crashed worker's lease expires and reconcile retries the task once.
+    - The new run completes.
+    - This is a new attempt, not a checkpoint resume; see Limitations.
+  - An expired worker cannot update: PASS. The late write of the crashed worker is refused with `stale_fencing_token`.
+  - Cancel prevents further tools: PASS. After `cancelTask`, the worker's next tool or model call is refused with `lease_lost`, and no further model call is made.
+  - User answers trigger only the correct task: PASS.
+    - One answer to the deduplicated ops question wakes exactly the 8 ops runs that asked it.
+    - No other wait is woken.
+  - A blocked project does not block others: PASS. While ops waited on its question, the other 4 projects kept finishing tasks.
+  - 1k-task load timings, in ms on this workstation, recorded only, with no target set:
+    - `intake_1000_tasks` 342
+    - `intake_repoll_duplicates` 21.9
+    - `refinement_queue_1000_discovered` 3.2
+    - `ready_queue_1000_ready` 2.9
+    - `dispatch_round_20_slots` 87.2
+    - `reconcile_pass_20_active` 0.9
+    - `ready_queue_980_ready` 2.5
+- Limitations:
+  - PostgreSQL profile: pending. All runs use SQLite.
+  - Inference is mocked. Real providers arrive in M04.
+  - Archon workflow pause and resume are not wired. A crashed worker gets a new attempt, not a resume from its checkpoint.
+  - The scheduler is invoked per command (`owf scheduler dispatch|reconcile`). It is not yet a long-running service loop.
+  - The gate simulation's workers set a task DONE directly. Real gates and delivery come in later phases.
+  - Each card's evidence lists its own limits.
+- Next ID (only if PASS): P04-01

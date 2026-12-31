@@ -167,8 +167,137 @@ export const RUN_LEASE_STEP: SchemaStep = {
   ],
 };
 
+/** Decisions, context snapshots, evidence (artifacts, gate results) and the event outbox. */
+export const DECISION_EVIDENCE_STEP: SchemaStep = {
+  id: '0003_decisions_evidence',
+  statements: [
+    // Frozen inputs a run was given; list fields are JSON arrays.
+    `CREATE TABLE IF NOT EXISTS owf_context_snapshots (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      source_version TEXT NOT NULL,
+      repo_sha TEXT CHECK (repo_sha IS NULL OR length(repo_sha) = 40),
+      policy_version TEXT NOT NULL,
+      knowledge_versions TEXT NOT NULL DEFAULT '[]',
+      artifact_refs TEXT NOT NULL DEFAULT '[]',
+      hashes TEXT NOT NULL DEFAULT '[]',
+      provenance TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      UNIQUE (workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_decisions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      context_snapshot_id TEXT,
+      type TEXT NOT NULL CHECK (type IN ('clarification','approval','choice','risk_acceptance','scope_change')),
+      question TEXT NOT NULL,
+      options TEXT NOT NULL DEFAULT '[]',
+      recommendation TEXT NOT NULL DEFAULT '',
+      consequence TEXT NOT NULL DEFAULT '',
+      blocking_scope TEXT NOT NULL CHECK (blocking_scope IN ('task','run','step','none')),
+      status TEXT NOT NULL CHECK (status IN ('open','answered','withdrawn','expired','stale')),
+      decision_version INTEGER NOT NULL DEFAULT 1 CHECK (decision_version >= 1),
+      resolved_by TEXT,
+      resolved_at TEXT,
+      answer TEXT,
+      evidence_refs TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      CHECK (status <> 'answered' OR (resolved_by IS NOT NULL AND resolved_at IS NOT NULL AND answer IS NOT NULL)),
+      CHECK (status <> 'open' OR (resolved_at IS NULL AND answer IS NULL)),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, context_snapshot_id)
+        REFERENCES owf_context_snapshots(workspace_id, project_id, id)
+    )`,
+    // The decision inbox: open questions per project, oldest first.
+    `CREATE INDEX IF NOT EXISTS owf_decisions_open
+      ON owf_decisions (workspace_id, project_id, created_at) WHERE status = 'open'`,
+    `CREATE TABLE IF NOT EXISTS owf_artifacts (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      mime TEXT NOT NULL,
+      storage_ref TEXT NOT NULL,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      size INTEGER NOT NULL CHECK (size >= 0),
+      sensitivity TEXT NOT NULL CHECK (sensitivity IN ('public','internal','confidential','restricted')),
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      retention_policy TEXT NOT NULL,
+      UNIQUE (workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_artifacts_by_run ON owf_artifacts (run_id, type)`,
+    `CREATE TABLE IF NOT EXISTS owf_gate_results (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      gate_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('passed','failed','error','skipped','pending')),
+      trusted_executor TEXT NOT NULL,
+      command_ref TEXT NOT NULL,
+      evidence_refs TEXT NOT NULL DEFAULT '[]',
+      target_commit TEXT CHECK (target_commit IS NULL OR length(target_commit) = 40),
+      environment_ref TEXT,
+      policy_version TEXT NOT NULL,
+      timestamp TEXT NOT NULL,
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id)
+    )`,
+    // Latest result of each gate for a run.
+    `CREATE INDEX IF NOT EXISTS owf_gate_results_latest ON owf_gate_results (run_id, gate_id, timestamp)`,
+    `CREATE TABLE IF NOT EXISTS owf_events (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      aggregate_id TEXT NOT NULL,
+      aggregate_version INTEGER NOT NULL CHECK (aggregate_version >= 1),
+      correlation_id TEXT NOT NULL,
+      causation_id TEXT,
+      kind TEXT NOT NULL,
+      timestamp TEXT NOT NULL,
+      payload TEXT,
+      payload_ref TEXT,
+      idempotency_key TEXT NOT NULL,
+      UNIQUE (workspace_id, id),
+      UNIQUE (workspace_id, idempotency_key)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_events_by_aggregate ON owf_events (aggregate_id, aggregate_version)`,
+    `CREATE TABLE IF NOT EXISTS owf_outbox (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      destination TEXT NOT NULL,
+      dispatch_state TEXT NOT NULL CHECK (dispatch_state IN ('pending','dispatched','failed','dead')),
+      attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+      next_attempt_at TEXT,
+      last_error TEXT,
+      idempotency_key TEXT NOT NULL,
+      UNIQUE (destination, idempotency_key),
+      FOREIGN KEY (workspace_id, event_id) REFERENCES owf_events(workspace_id, id)
+    )`,
+    // The dispatcher's queue: rows still to send, by due time.
+    `CREATE INDEX IF NOT EXISTS owf_outbox_due
+      ON owf_outbox (next_attempt_at) WHERE dispatch_state IN ('pending','failed')`,
+  ],
+};
+
 /** Every step, in order. Append only. */
-export const SCHEMA_STEPS: readonly SchemaStep[] = [PROJECT_TASK_STEP, RUN_LEASE_STEP];
+export const SCHEMA_STEPS: readonly SchemaStep[] = [
+  PROJECT_TASK_STEP,
+  RUN_LEASE_STEP,
+  DECISION_EVIDENCE_STEP,
+];
 
 export const OWF_TABLES = [
   'owf_schema_steps',
@@ -181,4 +310,10 @@ export const OWF_TABLES = [
   'owf_step_runs',
   'owf_leases',
   'owf_task_claims',
+  'owf_context_snapshots',
+  'owf_decisions',
+  'owf_artifacts',
+  'owf_gate_results',
+  'owf_events',
+  'owf_outbox',
 ] as const;

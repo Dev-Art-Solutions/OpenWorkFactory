@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { newId } from '@archon/factory-contracts';
-import { PROJECT_TASK_STEP, RUN_LEASE_STEP, SCHEMA_STEPS, migrateFactoryStore } from './index';
+import { PROJECT_TASK_STEP, SCHEMA_STEPS, migrateFactoryStore } from './index';
 import { scratchDb, seedProject } from './test-utils';
 
 let cleanups: (() => void)[] = [];
@@ -33,7 +33,7 @@ describe('run and lease schema', () => {
     const db = s.open();
     const report = await migrateFactoryStore(db);
     expect(report).toEqual({
-      applied: [RUN_LEASE_STEP.id],
+      applied: SCHEMA_STEPS.slice(1).map(x => x.id),
       alreadyApplied: [PROJECT_TASK_STEP.id],
     });
     const kept = await db.query<{ id: string; status: string }>(

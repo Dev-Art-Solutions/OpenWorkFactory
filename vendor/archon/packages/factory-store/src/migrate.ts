@@ -20,9 +20,19 @@ export interface MigrationReport {
  * no-op on a current database and repairs one whose table was lost. The record is
  * diagnostic (which build first applied what), never a gate, as in Archon.
  */
+export interface MigrateOptions {
+  /**
+   * Called once, before the first step not yet recorded runs, with the ids of the
+   * pending steps. Use it to back up the database (see `backupSqlite`); if it
+   * throws, nothing is migrated. Not called when every step is recorded.
+   */
+  beforeApply?: (pending: string[]) => Promise<void>;
+}
+
 export async function migrateFactoryStore(
   db: FactoryDb,
-  steps: readonly SchemaStep[] = SCHEMA_STEPS
+  steps: readonly SchemaStep[] = SCHEMA_STEPS,
+  options: MigrateOptions = {}
 ): Promise<MigrationReport> {
   const ids = steps.map(step => step.id);
   if (new Set(ids).size !== ids.length) throw new Error('duplicate schema step id');
@@ -30,6 +40,8 @@ export async function migrateFactoryStore(
   const recorded = new Set(
     (await db.query<{ id: string }>('SELECT id FROM owf_schema_steps')).rows.map(row => row.id)
   );
+  const pending = ids.filter(id => !recorded.has(id));
+  if (pending.length > 0 && options.beforeApply) await options.beforeApply(pending);
   const report: MigrationReport = { applied: [], alreadyApplied: [] };
   for (const step of steps) {
     await db.withTransaction(async query => {
@@ -44,4 +56,13 @@ export async function migrateFactoryStore(
     (recorded.has(step.id) ? report.alreadyApplied : report.applied).push(step.id);
   }
   return report;
+}
+
+/**
+ * Copy a SQLite database to `targetPath` with `VACUUM INTO`: a consistent
+ * snapshot taken while the database stays open. The target must not exist.
+ * Restore by stopping the app and putting the copy back in place of the file.
+ */
+export async function backupSqlite(db: FactoryDb, targetPath: string): Promise<void> {
+  await db.query('VACUUM INTO $1', [targetPath]);
 }

@@ -420,6 +420,31 @@ export const INTAKE_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Run admission slots: a run holds one slot of its project (`project:<id>`, up to
+ * the project's `maxActiveTasks`) and one of each conflict key (`repo:<ref>` …).
+ * The primary key makes two holders of one slot impossible on either dialect. A
+ * slot counts only while the task lease it names is live with the same fencing
+ * token, so a run that lost its lease cannot keep, or release, a slot.
+ */
+export const RUN_SLOT_STEP: SchemaStep = {
+  id: '0008_run_slots',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_run_slots (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      slot_key TEXT NOT NULL,
+      slot INTEGER NOT NULL CHECK (slot >= 0),
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      lease_key TEXT NOT NULL,
+      fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+      acquired_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, slot_key, slot)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_run_slots_by_run ON owf_run_slots (workspace_id, run_id)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -429,6 +454,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   KNOWLEDGE_APPROVAL_STEP,
   DELIVERY_STEP,
   INTAKE_STEP,
+  RUN_SLOT_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -456,4 +482,5 @@ export const OWF_TABLES = [
   'owf_intake_cursors',
   'owf_inbox',
   'owf_task_workflows',
+  'owf_run_slots',
 ] as const;

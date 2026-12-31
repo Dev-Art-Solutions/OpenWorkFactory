@@ -1,16 +1,11 @@
-# Upstream Archon checks known to fail in this repository, by archon-baseline.sh step name.
-# CI (scripts/archon-baseline.sh --known) still prints and reports each of them; only a
-# failure not listed here fails the job, and a listed step that passes is reported.
-# Provisional: taken from the Windows baseline (P00-03b); trimmed to the Linux CI result in P00-05a.
+# Upstream Archon checks known to fail in this repository on Linux CI, by
+# scripts/archon-baseline.sh step name. CI still prints and reports each of them;
+# only a failure not listed here fails the job, and a listed step that passes is reported.
+# Source: CI run 52899033154 (2026-12-31). Failing tests per step are in evidence/P00-05a.md.
 test:cli
 test:core
-test:@archon/adapters
 test:@archon/git
-test:@archon/isolation
-test:@archon/providers
 test:@archon/workflows
 test:scripts
 validate:generated-files
 validate:ratchet
-validate:windows-tests
-validate:scheduled-tests

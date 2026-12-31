@@ -579,6 +579,24 @@ export const ROLE_REGISTRY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * The assembled context a snapshot froze: canonical JSON and its sha256, written
+ * once with the snapshot (P06-02a).
+ */
+export const CONTEXT_BUNDLE_STEP: SchemaStep = {
+  id: '0014_context_bundles',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_context_bundles (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      snapshot_id TEXT NOT NULL,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      bundle TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, snapshot_id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -594,6 +612,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   DECISION_INBOX_STEP,
   PROJECT_CONTROL_STEP,
   ROLE_REGISTRY_STEP,
+  CONTEXT_BUNDLE_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -628,4 +647,5 @@ export const OWF_TABLES = [
   'owf_project_controls',
   'owf_role_definitions',
   'owf_role_instances',
+  'owf_context_bundles',
 ] as const;

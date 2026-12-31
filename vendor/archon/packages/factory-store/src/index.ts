@@ -6,3 +6,4 @@ export * from './claims';
 export * from './events';
 export * from './transitions';
 export * from './artifact-store';
+export * from './artifacts';

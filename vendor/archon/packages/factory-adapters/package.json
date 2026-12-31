@@ -19,7 +19,8 @@
   },
   "devDependencies": {
     "@archon/core": "workspace:*",
-    "@archon/paths": "workspace:*"
+    "@archon/paths": "workspace:*",
+    "@playwright/test": "1.63.0"
   },
   "peerDependencies": {
     "typescript": "^5.0.0"

@@ -39,6 +39,11 @@ export interface BuildRunInput {
   policy: unknown;
   /** sha256 of the approved policy (`buildPolicyHash`). */
   approvedPolicyHash: string;
+  /**
+   * Variables the trusted executor sets for this run (an isolated home and temp folder, a
+   * port, where browsers live). They override the policy's, so a policy cannot undo them.
+   */
+  executorEnv?: Record<string, string>;
 }
 
 export interface BuildStepResult {
@@ -188,7 +193,7 @@ export function buildRunner(
         const value = parentEnv[name];
         if (value !== undefined) env[name] = value;
       }
-      Object.assign(env, policy.env);
+      Object.assign(env, policy.env, input.executorEnv);
 
       const steps: BuildStepResult[] = [];
       let stopped = false;

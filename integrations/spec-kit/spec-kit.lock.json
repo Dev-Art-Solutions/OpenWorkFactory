@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "spec-kit",
+  "repositoryUrl": "https://github.com/github/spec-kit",
+  "package": "specify-cli",
+  "executable": "specify",
+  "version": "1.5.1",
+  "tag": "v1.5.1",
+  "commitSha": "98cc4491171b7037b54a6fcfc83e829b958ad5e2",
+  "license": "MIT",
+  "requiresPython": ">=3.11",
+  "integrationMode": "pinned-external-cli",
+  "installCommand": "uv tool install specify-cli --from git+https://github.com/github/spec-kit.git@98cc4491171b7037b54a6fcfc83e829b958ad5e2",
+  "versionCommand": "specify --version",
+  "expectedVersionOutput": "specify 1.5.1",
+  "verifiedAt": "2026-12-31",
+  "verificationCommand": "git ls-remote --tags https://github.com/github/spec-kit.git refs/tags/v1.5.1"
+}

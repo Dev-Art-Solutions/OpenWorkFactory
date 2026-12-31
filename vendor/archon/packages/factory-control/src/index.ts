@@ -27,3 +27,4 @@ export * from './workflow-definition';
 export * from './research-evidence';
 export * from './research-report';
 export * from './content-workflow';
+export * from './data-workflow';

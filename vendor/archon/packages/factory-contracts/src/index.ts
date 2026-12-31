@@ -21,3 +21,4 @@ export * from './deployment';
 export * from './workflow';
 export * from './research';
 export * from './content';
+export * from './data';

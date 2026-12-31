@@ -29,3 +29,4 @@ export * from './research-report';
 export * from './content-workflow';
 export * from './data-workflow';
 export * from './packs';
+export * from './harness-candidates';

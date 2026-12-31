@@ -471,3 +471,77 @@ export const qaInventorySchema = z
     });
   });
 export type QaInventory = z.infer<typeof qaInventorySchema>;
+
+const tokenNameSchema = z.string().regex(/^[a-z][a-z0-9-]{0,40}$/, 'lowercase token name');
+const tokenMap = <T extends z.ZodType>(value: T) =>
+  z.record(tokenNameSchema, value).refine(m => Object.keys(m).length <= 200, 'at most 200 tokens');
+
+/** A machine-checkable design rule: a contrast floor, a touch-target floor, or breakpoints. */
+export const designCheckSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('min-contrast'),
+    ratio: z.number().min(1).max(21),
+    foreground: tokenNameSchema,
+    background: tokenNameSchema,
+  }),
+  z.strictObject({ kind: z.literal('min-target'), px: z.number().int().min(1).max(200) }),
+  z.strictObject({
+    kind: z.literal('breakpoints'),
+    widths: z.array(z.number().int().min(200).max(4000)).min(1).max(10),
+  }),
+]);
+export type DesignCheck = z.infer<typeof designCheckSchema>;
+
+/**
+ * A project's design system and UX guidance (roles §6.1 Designer), derived from an approved
+ * brief (the spec, pinned by hash). It is stored as project knowledge and counts only once a
+ * human approves it.
+ */
+export const designGuidanceSchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    kind: z.literal('design-guidance'),
+    projectId: idSchema,
+    version: z.number().int().min(1),
+    brief: z.strictObject({ specId: idSchema, specHash: sha256Schema }),
+    tokens: z.strictObject({
+      color: tokenMap(z.string().regex(/^#[0-9a-f]{6}$/, 'a #rrggbb colour')),
+      space: tokenMap(z.number().min(0).max(512)),
+      radius: tokenMap(z.number().min(0).max(256)),
+      font: tokenMap(
+        z.strictObject({
+          family: z.string().min(1).max(200),
+          sizePx: z.number().min(6).max(200),
+          weight: z.number().int().min(100).max(900),
+          lineHeight: z.number().min(0.8).max(3),
+        })
+      ),
+    }),
+    rules: z
+      .array(
+        z.strictObject({
+          id: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
+          area: z.enum(['components', 'accessibility', 'navigation', 'responsive', 'flows']),
+          text: z.string().min(1).max(2000),
+          check: designCheckSchema.optional(),
+        })
+      )
+      .min(1)
+      .max(200),
+    examples: z.array(z.string().min(1).max(2000)).max(50),
+  })
+  .superRefine((g, ctx) => {
+    if (new Set(g.rules.map(r => r.id)).size !== g.rules.length)
+      ctx.addIssue({ code: 'custom', message: 'rule ids repeat', path: ['rules'] });
+    g.rules.forEach((rule, i) => {
+      if (rule.check?.kind !== 'min-contrast') return;
+      for (const side of ['foreground', 'background'] as const)
+        if (!(rule.check[side] in g.tokens.color))
+          ctx.addIssue({
+            code: 'custom',
+            message: `rule ${rule.id} names an unknown colour ${rule.check[side]}`,
+            path: ['rules', i, 'check', side],
+          });
+    });
+  });
+export type DesignGuidance = z.infer<typeof designGuidanceSchema>;

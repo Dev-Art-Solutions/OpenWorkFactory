@@ -103,15 +103,24 @@ const refuse = (message: string, details: Record<string, unknown>) =>
 const stale = (message: string, details: Record<string, unknown>) =>
   new FactoryError('conflict', message, false, details);
 
+/**
+ * Throws `policy_denied` unless `verifier` may check work by `authorRoleId`: another role that
+ * declares its independence from the author (a reviewer, QA or designer is not the developer).
+ */
+export function assertIndependentRole(verifier: ResolvedRole, authorRoleId: string): void {
+  const role = verifier.role;
+  if (role.id === authorRoleId)
+    throw refuse(`role ${role.id} wrote this change and cannot review it`, { roleId: role.id });
+  if (!role.independencePolicy.distinctFrom.includes(authorRoleId))
+    throw refuse(`role ${role.id} does not declare independence from ${authorRoleId}`, {
+      roleId: role.id,
+      author: authorRoleId,
+    });
+}
+
 function checkIndependence(reviewer: ResolvedRole, author: ReviewAuthor, agent: ReviewAgent) {
   const role = reviewer.role;
-  if (role.id === author.roleId)
-    throw refuse(`role ${role.id} wrote this change and cannot review it`, { roleId: role.id });
-  if (!role.independencePolicy.distinctFrom.includes(author.roleId))
-    throw refuse(`role ${role.id} does not declare independence from ${author.roleId}`, {
-      roleId: role.id,
-      author: author.roleId,
-    });
+  assertIndependentRole(reviewer, author.roleId);
   if (!role.readOnly)
     throw refuse(`role ${role.id} is not read-only for code`, { roleId: role.id });
   if (agent.runId === author.runId)

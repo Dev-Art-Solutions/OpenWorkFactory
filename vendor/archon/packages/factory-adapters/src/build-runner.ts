@@ -84,6 +84,16 @@ const INHERITED_ENV = [
   'USERPROFILE',
   'LANG',
 ];
+/** Only the `INHERITED_ENV` names of `parent`: what a trusted step may see of the runner. */
+export function inheritedEnv(parent: Record<string, string | undefined>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of INHERITED_ENV) {
+    const value = parent[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+
 const LOG_LIMIT = 5 * 1024 * 1024;
 
 const GATE_ROW_STATUS: Record<GateVerdict, string> = {
@@ -188,11 +198,7 @@ export function buildRunner(
       if ((await git(input.worktree, ['status', '--porcelain'])) !== '')
         throw new FactoryError('gate_failed', `worktree has changes not in ${input.commit}`);
 
-      const env: Record<string, string> = {};
-      for (const name of INHERITED_ENV) {
-        const value = parentEnv[name];
-        if (value !== undefined) env[name] = value;
-      }
+      const env = inheritedEnv(parentEnv);
       Object.assign(env, policy.env, input.executorEnv);
 
       const steps: BuildStepResult[] = [];

@@ -22,3 +22,4 @@ export * from './review-snapshot';
 export * from './build-runner';
 export * from './qa-web';
 export * from './qa-regression';
+export * from './visual-review';

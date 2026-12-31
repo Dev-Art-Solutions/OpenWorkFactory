@@ -256,3 +256,26 @@ describe('InferHub standalone node', () => {
     expect(error.details).toMatchObject({ status: 503, retryAfterMs: 2_000 });
   });
 });
+
+/** Live check against a real solo node; pending unless the operator provides one. */
+const liveNodeUrl = process.env.OWF_INFERHUB_NODE_LIVE_URL;
+const liveNodeModel = process.env.OWF_INFERHUB_NODE_LIVE_MODEL;
+describe.skipIf(!liveNodeUrl || !liveNodeModel)('live InferHub solo node (pending)', () => {
+  test('reports solo status, finds the model and answers one streamed request', async () => {
+    const adapter = inferHubNode(
+      await nodeProfile(liveNodeUrl as string, {
+        limits: { maxConcurrentRequests: 1 },
+        models: [{ id: liveNodeModel as string, capabilities: ['streaming'] }],
+      })
+    );
+    const report = await adapter.checkCapabilities();
+    expect(report.status.mode).toBe('solo');
+    expect(report.profile.available).toContain(liveNodeModel as string);
+    const result = await adapter.chat({
+      model: liveNodeModel as string,
+      ...local,
+      maxTokens: 20,
+    });
+    expect(result.text.length).toBeGreaterThan(0);
+  }, 120_000);
+});

@@ -1,0 +1,58 @@
+# P04-GATE — execution evidence
+
+- Status: PASS. OpenScale live verification is pending because no authorized key exists. The PostgreSQL profile is still pending, carried from P01-GATE.
+- Branch / tested commit SHA: `owf/p04`, on top of P04-06 `a4a8eab9`.
+- Changed behavior (gate only):
+  - `factory-inference/src/gate.test.ts` runs the phase acceptance end to end. It uses real HTTP fake OpenAI-compatible servers on loopback, together with the real slots, providers, OpenScale adapter and routing policy.
+  - `inferhub-node.test.ts` gains a live solo-node test, gated by `OWF_INFERHUB_NODE_LIVE_URL` and `OWF_INFERHUB_NODE_LIVE_MODEL`. The coordinator and Ollama already had live tests.
+- Command(s), exit status and relevant output:
+  - From `vendor/archon/packages/factory-inference`: `bun test --preload ../../scripts/test-preload.ts src/` → 150 pass, 4 skip (live gates), 0 fail. Three consecutive runs, about 5.8 s each. The gate suite alone passed 3 of 3 runs.
+  - From `vendor/archon`:
+    - Biome is clean on factory-inference. `check:package-edges` passed. `bun run type-check` (repo-wide) passed after the two new test files were typed properly.
+    - `check-sdk-type-drift`, `check-test-cleanup-drift`, `check-mock-modules` and `check-git-exec` → exit 0.
+  - Repo shell tests:
+    - `owf-factory` 23/0
+    - `owf-m02-gate` 42/0
+    - `verify-upstreams` 7/0
+    - `check-spec-kit` 5/0
+    - `factory-pack` 3/0
+    - `owf-profile` 15/0 (0 skipped)
+    - `smoke-durable-workflow` 15/0
+  - Environment-only failures, unchanged from P03-GATE: `check-console-tokens` and `check-pack-portability` (CRLF), `check-schema-upgrades` (needs PostgreSQL), `check-ratchet` and `check-changed` (need `origin/dev`). CI runs the full baseline on the PR.
+- Acceptance case results (`gate.test.ts` unless noted):
+  - Never more than 2 in flight: PASS. 12 streamed requests ran on a profile with `maxConcurrentRequests: 2`. The fake upstream's peak in-flight count was 2, and the pool's peak was 2.
+  - 10 queued with 2 active: PASS. Pool stats showed exactly `active: 2, queued: 10` while the upstream had 2 in flight.
+  - Cancellation releases the slot: PASS.
+    - Aborting a running stream cancelled it upstream (`aborted: 1`).
+    - The next queued request reached the upstream at once, and the pool showed `active: 2, queued: 9`.
+    - The end state was 11 complete, 1 `cancelled`, and the pool at 0/0.
+  - Backoff prevents spin: PASS. A permanent 429 gave exactly 4 requests (`maxAttempts`). The backoff was configured at 40, 80 and 160 ms; the measured gaps passed the assertions of at least 35, 75 and 155 ms. The call ended `retryable`. `openai-provider.test.ts` covers the `Retry-After` cases.
+  - Local-only never sends to external, even on error: PASS.
+    - A `local_only` request routed through `runRouted` hit a local profile that answered 500. It was retried once (2 local requests) and ended `source_unavailable`.
+    - The external upstream received 0 requests, even with a $100 fallback budget and 5 allowed escalations.
+    - Asking the external provider directly with `local_only` gives `policy_denied`, again with 0 requests.
+  - Tool tests use a separate pool: PASS. With both inference slots held by live streams, a `tool:cpu` permit was granted in under 50 ms, while the inference pool stayed at 2 active. `capacity.test.ts` covers the rest.
+  - 429 plan handling: PASS.
+    - OpenScale with a plan key answered 429 `plan_slots_busy` with `Retry-After: 3`. The run returned `slotsBusy`, `retryAfterMs: 3000` to the caller after 1 request.
+    - The priced alternative received 0 requests, even with budget. `openscale.test.ts` covers the rest.
+  - Invalid model capability refuses dispatch: PASS.
+    - A `vision` requirement gives `missing_capability` before the attempt function is called (0 attempts).
+    - A model the profile does not list is refused by the provider and by the slot pool.
+    - The upstream received 0 requests.
+  - No credential exposed in logs: PASS.
+    - The cases were 401, 429, 500, a refused connection and a cancelled stream. The resulting error codes were `forbidden`, `retryable`, `source_unavailable`, `source_unavailable`, and `retryable` with `cancelled`.
+    - The key does not appear in any error's `String()`, stack, `toRecord()` JSON or `Bun.inspect`. It does not appear in the resolved profile's JSON, string or inspect output, or in anything written to `console.*` during the test.
+  - Live smoke tests, each against a real process on this workstation, all started from source by this gate and stopped by PID afterwards:
+    - Ollama 0.40.22: PASS. A second `ollama serve` on `127.0.0.1:11500` with the machine's model store (`D:\Ollama\Models`). The run used `OWF_OLLAMA_LIVE=1 OWF_OLLAMA_LIVE_URL=… OWF_OLLAMA_LIVE_MODEL=qwen2.5:0.5b`. It checked version, tags and the native error shape, and `qwen2.5:0.5b` answered a chat.
+    - InferHub coordinator v3.150.0+046f47ab (built from the pinned commit): PASS. The coordinator ran on `:5080`, with a meshed node on the same Ollama. `checkProfile` found no missing models, and `qwen2.5:0.5b` answered a streamed request through the coordinator.
+    - InferHub standalone node v3.150.0+046f47ab: PASS. The solo node used the local API on `:5081`. `checkCapabilities` gave `mode: solo` with the model available, and it answered a streamed request.
+    - External plan (OpenScale): PENDING. No authorized key is available. The adapter is verified against the published contract fixture and fake servers only (P04-05b).
+    - OpenCode server: PENDING. It is not part of this gate's live list. The adapter is verified against the 2.7.0 OpenAPI fixture and a fake process (P04-02a/02b).
+- Findings from the live runs:
+  - A cold model load on this machine (model store on D:) took longer than the default `connectTimeoutMs` of 10 s. Ollama's `/v1` sends no headers until the model is loaded, so the first call failed with `source_unavailable` (connect timeout, retryable). After the load it passed in 270 ms. Profiles for local models that load from slow disks should raise `connectTimeoutMs`. Defaults were not changed in this gate.
+  - The Ollama already running on `:11434` was started without `OLLAMA_MODELS` and serves an empty store, so it lists no models. It was left untouched. The gate used its own instance on a separate port.
+- Limitations:
+  - OpenScale live verification: pending (see above).
+  - PostgreSQL profile: pending, as in earlier gates.
+  - Measured routing outcomes are not stored yet (P04-06 limitation).
+- Next ID (only if PASS): P05-01

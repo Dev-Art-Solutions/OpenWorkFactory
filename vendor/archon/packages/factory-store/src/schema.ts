@@ -747,6 +747,59 @@ export const PR_DELIVERY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Pull request feedback (P08-03): every review and comment the factory read on a task's pull
+ * request, once each, with how it was classified and what was done about it; and the human
+ * approvals of an exact head, until a new head or a later change request invalidates them.
+ */
+export const PR_FEEDBACK_STEP: SchemaStep = {
+  id: '0020_pr_feedback',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_pr_feedback (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('review', 'review_comment', 'comment')),
+      author_host TEXT,
+      author_id TEXT,
+      author_login TEXT,
+      commit_sha TEXT,
+      classification TEXT NOT NULL CHECK (classification IN ('approval', 'stale_approval',
+        'unauthorized_approval', 'change_request', 'question', 'comment', 'ignored')),
+      status TEXT NOT NULL CHECK (status IN ('recorded', 'applied', 'answered', 'needs_human',
+        'stale', 'noted')),
+      body TEXT NOT NULL,
+      url TEXT NOT NULL,
+      policy_version TEXT NOT NULL,
+      answer_url TEXT,
+      recorded_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id, item_id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_pr_approvals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      number INTEGER NOT NULL CHECK (number >= 1),
+      head_sha TEXT NOT NULL CHECK (length(head_sha) = 40),
+      review_id TEXT NOT NULL,
+      approver_host TEXT NOT NULL,
+      approver_id TEXT NOT NULL,
+      approver_login TEXT,
+      policy_version TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation >= 0),
+      approved_at TEXT NOT NULL,
+      invalidated_at TEXT,
+      invalidated_reason TEXT,
+      UNIQUE (workspace_id, task_id, review_id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -768,6 +821,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   APPROVED_ANSWER_STEP,
   FORGE_EVENT_STEP,
   PR_DELIVERY_STEP,
+  PR_FEEDBACK_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -810,4 +864,6 @@ export const OWF_TABLES = [
   'owf_forge_deliveries',
   'owf_forge_pull_requests',
   'owf_pr_deliveries',
+  'owf_pr_feedback',
+  'owf_pr_approvals',
 ] as const;

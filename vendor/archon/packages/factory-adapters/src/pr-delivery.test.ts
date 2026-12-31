@@ -3,13 +3,12 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
-import { FactoryError, newId } from '@archon/factory-contracts';
+import { newId } from '@archon/factory-contracts';
 import {
   createWorkspace,
   migrateFactoryStore,
   notificationRepository,
 } from '@archon/factory-store';
-import type { ForgePrRecord, ForgeRequest } from '@archon/forge';
 import { removeTempTree } from '@archon/paths/test-utils';
 import {
   type FinalEvidenceRequirer,
@@ -18,6 +17,17 @@ import {
   forgeAccess,
   prDelivery,
 } from './index';
+import {
+  BASE_SHA,
+  ENV,
+  H1,
+  H2,
+  POLICY,
+  REPO,
+  developer,
+  fakeEvidence,
+  fakeForge,
+} from './test/fake-forge';
 
 const roots: string[] = [];
 const dbs: SqliteAdapter[] = [];
@@ -25,190 +35,6 @@ afterEach(async () => {
   for (const db of dbs.splice(0)) await db.close();
   for (const root of roots.splice(0)) await removeTempTree(root);
 });
-
-const H1 = '1'.repeat(40);
-const H2 = '2'.repeat(40);
-const BASE_SHA = 'b'.repeat(40);
-const REPO = { host: 'github.com', path: 'acme/web' };
-const ENV = {
-  OWF_GH_READ: 'read-token',
-  OWF_GH_PUSH: 'push-token',
-  OWF_GH_COMMENT: 'comment-token',
-  OWF_GH_MERGE: 'merge-token',
-};
-const POLICY = {
-  id: 'acme-forge',
-  version: 1,
-  repositories: [
-    {
-      ...REPO,
-      credentials: {
-        read: 'env:OWF_GH_READ',
-        push: 'env:OWF_GH_PUSH',
-        comment: 'env:OWF_GH_COMMENT',
-        merge: 'env:OWF_GH_MERGE',
-      },
-      roles: { developer: ['read', 'push'], pr_reviewer: ['read', 'comment'] },
-    },
-  ],
-};
-const developer = { roleId: 'developer', runId: 'run-dev' };
-
-type Mode =
-  | 'lose-after'
-  | 'unknown'
-  | 'lose-before'
-  | 'malformed'
-  | 'other-op'
-  | 'throw'
-  | 'refuse'
-  | 'wrong-op-id';
-
-/** A forge in memory: pull requests, branch heads, and one-shot misbehaviour per operation. */
-function fakeForge() {
-  const prs: (ForgePrRecord & { title: string; body: string })[] = [];
-  const branches = new Map<string, string>();
-  const calls: { op: string; credential: string }[] = [];
-  const modes = new Map<string, Mode>();
-  const record = (pr: (typeof prs)[number]): ForgePrRecord => {
-    const { title: _t, body: _b, ...rest } = pr;
-    return { ...rest, head_revision: branches.get(pr.head) ?? null };
-  };
-  const applied = (operationId: string, op: string, pr: (typeof prs)[number]) => ({
-    operationId,
-    ok: true,
-    result: {
-      op,
-      value: {
-        target: { repo: REPO, number: pr.number },
-        outcome: 'applied',
-        changed: true,
-        pr: record(pr),
-        ...(op === 'pr.edit-body' ? { bodyDigest: 'd'.repeat(64) } : {}),
-      },
-    },
-  });
-  return {
-    prs,
-    branches,
-    calls,
-    modes,
-    async dispatch(request: ForgeRequest, grant: { credential: string }): Promise<unknown> {
-      calls.push({ op: request.op, credential: grant.credential });
-      const mode = modes.get(request.op);
-      modes.delete(request.op);
-      const id = request.operationId;
-      if (mode === 'throw') throw new Error('connection reset');
-      if (mode === 'lose-before')
-        return { operationId: id, ok: false, error: { kind: 'timeout', message: 'timed out' } };
-      if (mode === 'refuse')
-        return {
-          operationId: id,
-          ok: false,
-          error: { kind: 'conflict', message: 'a pull request already exists' },
-          mutation: { outcome: 'refused', op: request.op, target: REPO },
-        };
-      let answer: unknown;
-      if (request.op === 'pr.view') {
-        const sel = request.selector;
-        const pr =
-          sel.kind === 'number'
-            ? prs.find(p => p.number === sel.ref.number)
-            : prs.find(p => p.head === sel.head && p.base === sel.base && p.state === 'open');
-        answer = {
-          operationId: id,
-          ok: true,
-          result: {
-            op: 'pr.view',
-            value: pr ? { pr: record(pr), title: pr.title, body: pr.body } : null,
-          },
-        };
-      } else if (request.op === 'pr.create') {
-        const pr = {
-          schemaVersion: 1 as const,
-          repo: REPO,
-          number: prs.length + 1,
-          url: `https://github.com/acme/web/pull/${prs.length + 1}`,
-          head: request.head,
-          base: request.base,
-          is_draft: request.draft,
-          state: 'open' as const,
-          head_repo: REPO,
-          head_revision: request.headRevision,
-          base_revision: BASE_SHA,
-          maintainer_can_modify: true,
-          title: request.title,
-          body: request.body,
-        };
-        prs.push(pr);
-        answer = applied(id, 'pr.create', pr);
-      } else if (
-        request.op === 'pr.edit-body' ||
-        request.op === 'pr.ready' ||
-        request.op === 'pr.draft'
-      ) {
-        const pr = prs.find(p => p.number === request.ref.number);
-        if (!pr) throw new Error('no such pull request');
-        if (request.op === 'pr.edit-body') pr.body = request.body;
-        else pr.is_draft = request.op === 'pr.draft';
-        answer = applied(id, request.op, pr);
-      } else throw new Error(`unexpected ${request.op}`);
-      if (mode === 'lose-after')
-        return {
-          operationId: id,
-          ok: false,
-          error: { kind: 'process_failed', message: 'the plugin died' },
-          mutation: { outcome: 'outcome_unknown', op: request.op, target: REPO },
-        };
-      if (mode === 'unknown')
-        return {
-          operationId: id,
-          ok: false,
-          error: { kind: 'forge_error', message: 'the forge answered 502' },
-          mutation: { outcome: 'outcome_unknown', op: request.op, target: REPO },
-        };
-      if (mode === 'malformed') return { operationId: id, ok: true, result: { op: request.op } };
-      if (mode === 'other-op')
-        return { operationId: id, ok: true, result: { op: 'pr.view', value: null } };
-      if (mode === 'wrong-op-id') return { ...(answer as object), operationId: 'someone-else' };
-      return answer;
-    },
-  };
-}
-
-/** The final evidence gate, as `require` answers it: passing evidence about one head. */
-function fakeEvidence() {
-  const state = {
-    head: H1 as string | null,
-    hash: 'a'.repeat(64),
-    restricted: [] as string[],
-    asks: 0,
-  };
-  const requirer: FinalEvidenceRequirer = {
-    async require(input) {
-      state.asks++;
-      if (state.head === null)
-        throw new FactoryError('gate_failed', 'there is no passing final evidence for this run');
-      if (state.head !== input.headSha)
-        throw new FactoryError('gate_failed', `the final evidence is about ${state.head}`);
-      return {
-        manifest: {
-          headSha: state.head,
-          policy: 'engineering-final@1',
-          gates: [
-            { gateId: 'G2:build', status: 'PASS', executor: 'owf-build@1' },
-            { gateId: 'G4:qa', status: 'PASS', executor: 'owf-qa@1' },
-          ],
-          knownGaps: ['no network isolation for QA runs'],
-          privacy: { highestSensitivity: 'internal', restrictedArtifacts: state.restricted },
-        },
-        manifestArtifactId: 'artifact-final-1',
-        manifestHash: state.hash,
-      };
-    },
-  };
-  return { state, requirer };
-}
 
 async function setup() {
   const root = mkdtempSync(join(tmpdir(), 'owf-pr-delivery-'));

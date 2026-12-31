@@ -1,14 +1,9 @@
 import { createHash } from 'node:crypto';
 import { FactoryError, type NotificationPort, type TaskStatus } from '@archon/factory-contracts';
 import { type FactoryDb, transitionTask } from '@archon/factory-store';
-import {
-  type ForgePrRecord,
-  type ForgeRequest,
-  type ForgeResponse,
-  forgeResponseSchema,
-  temporaryErrorKinds,
-} from '@archon/forge';
+import type { ForgePrRecord, ForgeRequest } from '@archon/forge';
 import type { ForgeActor, ForgeGrant, forgeAccess } from './forge-access';
+import { type ForgeClient, forgeCall, lostForgeAnswer } from './forge-call';
 
 /**
  * Pull request delivery: the change a task produced, put in front of its user as one pull
@@ -52,11 +47,6 @@ export interface FinalEvidenceRequirer {
     manifestArtifactId: string;
     manifestHash: string;
   }>;
-}
-
-/** How the factory talks to a forge: one request, with the credential it was granted. */
-export interface ForgeClient {
-  dispatch(request: ForgeRequest, grant: ForgeGrant): Promise<unknown>;
 }
 
 export interface PrDeliveryInput {
@@ -144,41 +134,9 @@ export function prDelivery(
 ) {
   const now = () => (options.clock ?? (() => new Date()))().toISOString();
 
-  /** One forge call, its answer checked; null when the outcome is unknown. */
-  async function call(
-    request: ForgeRequest,
-    grant: ForgeGrant
-  ): Promise<Extract<ForgeResponse, { ok: true }>['result'] | null> {
-    let raw: unknown;
-    try {
-      raw = await options.forge.dispatch(request, grant);
-    } catch {
-      return null;
-    }
-    const parsed = forgeResponseSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.operationId !== request.operationId) return null;
-    const response = parsed.data;
-    // Each caller takes only the answer of its own operation; any other is a lost answer.
-    if (response.ok) return response.result;
-    const { error, mutation } = response;
-    if (
-      mutation?.outcome === 'outcome_unknown' ||
-      error.kind === 'timeout' ||
-      error.kind === 'process_failed' ||
-      error.kind === 'invalid_response' ||
-      (temporaryErrorKinds as readonly string[]).includes(error.kind)
-    )
-      return null;
-    throw new FactoryError(
-      error.kind === 'conflict' ? 'conflict' : 'source_unavailable',
-      `the forge refused ${request.op}: ${error.message}`,
-      false,
-      { op: request.op, kind: error.kind }
-    );
-  }
-
-  const lost = (op: string) =>
-    new FactoryError('retryable', `the forge did not say whether ${op} was applied`, true, { op });
+  const call = (request: ForgeRequest, grant: ForgeGrant) =>
+    forgeCall(options.forge, request, grant);
+  const lost = lostForgeAnswer;
 
   return {
     async open(input: PrDeliveryInput): Promise<PrDeliveryResult> {

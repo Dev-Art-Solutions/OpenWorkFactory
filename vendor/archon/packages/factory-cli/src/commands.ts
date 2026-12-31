@@ -1,7 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { LocalTaskSource, importLocalTasks } from '@archon/factory-adapters';
+import {
+  LocalKnowledgeProvider,
+  LocalTaskSource,
+  importLocalTasks,
+} from '@archon/factory-adapters';
 import {
   type DecisionRequest,
   FactoryError,
@@ -43,7 +47,15 @@ export interface CliEnv {
   clock?: () => Date;
 }
 
-export const FACTORY_COMMANDS = ['init', 'project', 'task', 'epic', 'import', 'decision'] as const;
+export const FACTORY_COMMANDS = [
+  'init',
+  'project',
+  'task',
+  'epic',
+  'import',
+  'decision',
+  'knowledge',
+] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
 
@@ -64,6 +76,10 @@ const USAGE = `Usage: owf <command> [options] [--json]
                        [--recommendation <r>] [--consequence <c>]
   owf decision list [--task <externalId>] [--status open|answered]
   owf decision answer <decisionId> --answer <a> --version <n> [--by <who>]
+  owf knowledge search <query> --project <name> [--category <c>]... [--limit 10] [--all] [--dir <folder>]
+  owf knowledge get <id> --project <name> [--version <v>] [--dir <folder>]
+  owf knowledge versions <id> --project <name> [--dir <folder>]
+                       (knowledge folder defaults to <OWF home>/knowledge; --all includes unapproved)
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
   owf epic children <epicExternalId>`;
@@ -157,6 +173,10 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         answer: { type: 'string' },
         by: { type: 'string' },
         mime: { type: 'string' },
+        category: { type: 'string', multiple: true },
+        limit: { type: 'string' },
+        all: { type: 'boolean' },
+        dir: { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -473,6 +493,65 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
           ...report.skipped.map(s => `  skipped ${s.externalId}: ${s.reason}`),
         ],
         report
+      );
+      return 0;
+    }
+
+    if (command === 'knowledge') {
+      if (sub !== 'search' && sub !== 'get' && sub !== 'versions')
+        throw new UsageError('knowledge search|get|versions');
+      if (!arg)
+        throw new UsageError(`knowledge ${sub} needs ${sub === 'search' ? 'a query' : 'an id'}`);
+      const limit = values.limit === undefined ? 10 : Number.parseInt(values.limit as string, 10);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+        throw new UsageError('--limit must be 1..100');
+      const project = await projectByName(required(values, 'project'));
+      const knowledge = new LocalKnowledgeProvider(
+        resolve((values.dir as string | undefined) ?? join(env.home, 'knowledge')),
+        { workspaceId, projects: await projects.list(), clock: env.clock }
+      );
+      const scope = { workspaceId, projectId: project.id };
+      const warn = () => {
+        for (const p of knowledge.problems()) env.err(`owf: skipped ${p}`);
+      };
+      if (sub === 'search') {
+        const hits = await knowledge.search(scope, arg, {
+          ...(values.category ? { categories: values.category as string[] } : {}),
+          approvedOnly: !values.all,
+          limit,
+        });
+        warn();
+        print(
+          hits.map(
+            h =>
+              `${h.score.toFixed(4)}\t${h.document.id}@${h.document.version}\t${h.document.status}\t${h.document.category}\t${h.document.title}\t${h.document.sourceRef}`
+          ),
+          hits
+        );
+        return 0;
+      }
+      if (sub === 'get') {
+        const doc = await knowledge.get(scope, arg, values.version as string | undefined);
+        warn();
+        print(
+          [
+            `${doc.id}@${doc.version}\t${doc.status}\t${doc.category}\t${doc.title}\t${doc.sourceRef}`,
+            '',
+            doc.body,
+          ],
+          doc
+        );
+        return 0;
+      }
+      const versions = await knowledge.versions(scope, arg);
+      warn();
+      if (versions.length === 0)
+        throw new FactoryError('not_found', `no knowledge ${arg} in this scope`);
+      print(
+        versions.map(
+          d => `${d.id}@${d.version}\t${d.status}\t${d.contentHash.slice(0, 12)}\t${d.sourceRef}`
+        ),
+        versions
       );
       return 0;
     }

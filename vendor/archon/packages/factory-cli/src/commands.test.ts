@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -279,6 +279,86 @@ describe('owf factory commands on a temporary SQLite home', () => {
     ]);
     const noRun = await owf(dir, 'task', 'attach', 'PAY-2', spec);
     expect([noRun.code, noRun.err[0]?.startsWith('owf: invalid_transition')]).toEqual([1, true]);
+  });
+
+  test('knowledge search, get and versions over the OWF home folder', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    await owf(dir, 'project', 'create', '--name', 'shop');
+    mkdirSync(join(dir, 'knowledge'), { recursive: true });
+    const doc = (id: string, scope: string, version: number, status: string, body: string) =>
+      `---\nid: ${id}\nscope: ${scope}\ncategory: architecture\nversion: ${version}\nstatus: ${status}\n---\n${body}\n`;
+    writeFileSync(
+      join(dir, 'knowledge', 'pay1.md'),
+      doc('K-PAY', 'project:web', 1, 'approved', '# Payments\nCards only.')
+    );
+    writeFileSync(
+      join(dir, 'knowledge', 'pay2.md'),
+      doc('K-PAY', 'project:web', 2, 'approved', '# Payments\nCards and payment retries.')
+    );
+    writeFileSync(
+      join(dir, 'knowledge', 'pay3.md'),
+      doc('K-PAY', 'project:web', 3, 'proposed', '# Payments\nQueue payment retries.')
+    );
+    writeFileSync(
+      join(dir, 'knowledge', 'shop.md'),
+      doc('K-SHOP', 'project:shop', 1, 'approved', '# Shop\nInvoice payment retries.')
+    );
+    writeFileSync(join(dir, 'knowledge', 'bad.md'), 'no front matter\n');
+
+    const search = await owf(
+      dir,
+      'knowledge',
+      'search',
+      'payment retries',
+      '--project',
+      'web',
+      '--json'
+    );
+    expect(
+      search
+        .json()
+        .map(
+          (h: { document: { id: string; version: string } }) =>
+            `${h.document.id}@${h.document.version}`
+        )
+    ).toEqual(['K-PAY@2']);
+    expect(search.err).toEqual(['owf: skipped bad.md: no front matter (--- … ---)']);
+    const all = await owf(
+      dir,
+      'knowledge',
+      'search',
+      'payment retries',
+      '--project',
+      'web',
+      '--all'
+    );
+    expect(all.out.map(l => l.split('\t')[1])).toEqual(['K-PAY@3']);
+    expect((await owf(dir, 'knowledge', 'get', 'K-PAY', '--project', 'web')).out[0]).toContain(
+      'K-PAY@2\tapproved'
+    );
+    expect(
+      (await owf(dir, 'knowledge', 'get', 'K-PAY', '--project', 'web', '--version', '1')).out.join(
+        '\n'
+      )
+    ).toContain('Cards only.');
+    expect(
+      (await owf(dir, 'knowledge', 'versions', 'K-PAY', '--project', 'web')).out.map(
+        l => l.split('\t')[0]
+      )
+    ).toEqual(['K-PAY@3', 'K-PAY@2', 'K-PAY@1']);
+    const hidden = await owf(dir, 'knowledge', 'get', 'K-SHOP', '--project', 'web');
+    expect([hidden.code, hidden.err.at(-1)]).toEqual([
+      1,
+      'owf: not_found: no knowledge K-SHOP in this scope',
+    ]);
+    expect((await owf(dir, 'knowledge', 'search', 'invoice', '--project', 'shop')).out.length).toBe(
+      1
+    );
+    expect(
+      (await owf(dir, 'knowledge', 'search', 'x', '--project', 'web', '--limit', '0')).code
+    ).toBe(2);
   });
 
   test('usage errors exit 2 with the usage text', async () => {

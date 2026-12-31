@@ -13,20 +13,25 @@ import {
   importLocalTasks,
   importSpecKitFeature,
   initSpecKitFeature,
+  parsePackDocument,
   readSpecKitLock,
   setSpecKitChecks,
   syncSpecKitStatus,
 } from '@archon/factory-adapters';
 import {
+  PACK_TEMPLATES,
   type WorkflowMap,
   cancelTask,
   decisionInbox,
   dispatch,
   dispatchRefinement,
+  installRoleDefaults,
+  packRegistry,
   projectControls,
   reconcile,
   recordWorkflowMappings,
   retryTask,
+  roleRegistry,
   setTaskPriority,
 } from '@archon/factory-control';
 import {
@@ -89,6 +94,7 @@ export const FACTORY_COMMANDS = [
   'speckit',
   'scheduler',
   'inbox',
+  'workpack',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -148,7 +154,14 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf scheduler refine [--max-refining <n>]
   owf scheduler reconcile [--max-attempts 3]
   owf inbox list [--project <name>]
-  owf inbox answer <groupId> --answer <a> --revision <n>    (answered as the local OS user)`;
+  owf inbox answer <groupId> --answer <a> --revision <n>    (answered as the local OS user)
+  owf workpack templates                                  starter packs (research-report, content, data, custom)
+  owf workpack template <name> [--out <file.json>]        a starter pack to edit and import
+  owf workpack import <file.json|.yaml> [--capability <c>]...   validate, then publish roles, workflows, MCP grants
+                       (installs the default roles first; capabilities default: delivery, notification)
+  owf workpack export <packId> [--version <n>] [--out <file.json>]
+  owf workpack list
+  owf workpack tools --role <roleId> [--version <n>]      MCP tools the imported packs grant that role version`;
 
 class UsageError extends Error {}
 
@@ -291,6 +304,9 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         slots: { type: 'string' },
         'max-refining': { type: 'string' },
         'max-attempts': { type: 'string' },
+        capability: { type: 'string', multiple: true },
+        out: { type: 'string' },
+        role: { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -913,6 +929,94 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         report
       );
       return 0;
+    }
+
+    if (command === 'workpack') {
+      const capabilities = new Set([
+        'delivery',
+        'notification',
+        ...((values.capability as string[] | undefined) ?? []),
+      ]);
+      const packs = packRegistry(env.db, workspaceId, { capabilities, clock: env.clock });
+      const write = (data: unknown, label: string) => {
+        const text = `${JSON.stringify(data, null, 2)}\n`;
+        const out = values.out as string | undefined;
+        if (out) {
+          if (existsSync(resolve(out)))
+            throw new FactoryError(
+              'conflict',
+              `${resolve(out)} already exists; it is not overwritten`
+            );
+          writeFileSync(resolve(out), text, { flag: 'wx' });
+          print(`wrote ${label} to ${resolve(out)}`, { file: resolve(out) });
+        } else env.out(text.trimEnd());
+      };
+      if (sub === 'templates') {
+        const list = Object.entries(PACK_TEMPLATES).map(([name, p]) => ({
+          name,
+          id: p.id,
+          description: p.description,
+        }));
+        print(
+          list.map(t => `${t.name}\t${t.description}`),
+          list
+        );
+        return 0;
+      }
+      if (sub === 'template') {
+        const template = arg ? PACK_TEMPLATES[arg] : undefined;
+        if (!template)
+          throw new UsageError(
+            `workpack template <name>: one of ${Object.keys(PACK_TEMPLATES).join(', ')}`
+          );
+        write(template, `template ${arg}`);
+        return 0;
+      }
+      if (sub === 'import') {
+        if (!arg) throw new UsageError('workpack import <file.json|file.yaml>');
+        const file = resolve(arg);
+        const document = parsePackDocument(file, readFileSync(file, 'utf8'));
+        await installRoleDefaults(roleRegistry(env.db, workspaceId, { clock: env.clock }));
+        const result = await packs.import(document, sessionPrincipal());
+        const pack = await packs.export(
+          (document as { id: string }).id,
+          (document as { version: number }).version
+        );
+        print(
+          `${result.created ? 'imported' : 'already imported'} pack ${pack.id} v${pack.version} (${pack.roles.length} roles, ${pack.workflows.length} workflows, ${pack.mcpTools.length} MCP tools)`,
+          { ...result, id: pack.id, version: pack.version }
+        );
+        return 0;
+      }
+      if (sub === 'export') {
+        if (!arg) throw new UsageError('workpack export <packId>');
+        const version = values.version === undefined ? undefined : positiveInt(values, 'version');
+        write(await packs.export(arg, version), `pack ${arg}`);
+        return 0;
+      }
+      if (sub === 'list') {
+        const list = await packs.list();
+        print(
+          list.map(
+            p =>
+              `${p.id}\tv${p.version}\t${p.contentHash.slice(0, 12)}\t${p.importedBy}\t${p.importedAt}`
+          ),
+          list
+        );
+        return 0;
+      }
+      if (sub === 'tools') {
+        const tools = await packs.mcpTools(
+          required(values, 'role'),
+          positiveInt(values, 'version', 1)
+        );
+        print(
+          tools.map(t => `${t.id}\t${t.effect}\t${t.description}`),
+          tools
+        );
+        return 0;
+      }
+      throw new UsageError('workpack templates|template|import|export|list|tools');
     }
 
     if (command === 'notifications') {

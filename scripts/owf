@@ -12,7 +12,7 @@
 #   ARCHON_TELEMETRY_DISABLED=1 unless already set
 #
 # Usage: scripts/owf profile      print the resolved profile and exit
-#        scripts/owf init|project|task|epic|import|decision|knowledge|delivery|notifications|speckit|scheduler|inbox ...   OpenWorkFactory commands
+#        scripts/owf init|project|task|epic|import|decision|knowledge|delivery|notifications|speckit|scheduler|inbox|workpack ...   OpenWorkFactory commands
 #                                    (vendor/archon/packages/factory-cli), same home
 #        scripts/owf <archon args>   e.g. scripts/owf serve, scripts/owf workflow list
 set -euo pipefail
@@ -52,7 +52,7 @@ mkdir -p "$ARCHON_HOME"
 # Archon's CLI parses every flag against one global table before routing, so the
 # factory commands are routed here, first. Keep in step with FACTORY_COMMANDS.
 case "${1:-}" in
-  init|project|task|epic|import|decision|knowledge|delivery|notifications|speckit|scheduler|inbox)
+  init|project|task|epic|import|decision|knowledge|delivery|notifications|speckit|scheduler|inbox|workpack)
     exec bun "$repo_root/vendor/archon/packages/factory-cli/src/main.ts" "$@" ;;
 esac
 exec bun "$cli" "$@"

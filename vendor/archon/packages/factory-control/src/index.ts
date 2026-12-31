@@ -28,3 +28,4 @@ export * from './research-evidence';
 export * from './research-report';
 export * from './content-workflow';
 export * from './data-workflow';
+export * from './packs';

@@ -39,6 +39,8 @@ Local tasks, questions, knowledge, approval-bound delivery and Spec Kit files wo
 
 The engineering-team gates (review, repair loop, QA, design, documentation) are described in [Engineering gates](docs/guide/engineering-gates.md).
 
+Roles, workflows and scoped MCP tools are imported and exported as versioned packs, starting from templates: see [Custom packs](docs/guide/custom-packs.md).
+
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 
 ## Source layout

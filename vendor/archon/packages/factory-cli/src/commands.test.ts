@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -800,5 +800,67 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect((await owf(dir, 'inbox', 'list')).out).toEqual(['inbox empty']);
     const bad = await owf(dir, 'inbox', 'answer', 'nope', '--answer', 'x', '--revision', '1');
     expect([bad.code, bad.err[0]]).toEqual([1, 'owf: not_found: decision group nope not found']);
+  });
+
+  test('pack templates, import (JSON and YAML), export, list, scoped tools; forbidden tool and invalid graph', async () => {
+    const dir = await home();
+    await owf(dir, 'init', '--name', 'acme');
+    expect((await owf(dir, 'workpack', 'templates')).out.map(l => l.split('\t')[0])).toEqual([
+      'research-report',
+      'content',
+      'data',
+      'custom',
+    ]);
+    const custom = join(dir, 'custom.json');
+    expect((await owf(dir, 'workpack', 'template', 'custom', '--out', custom)).code).toBe(0);
+    // The file is not overwritten by a second write.
+    expect((await owf(dir, 'workpack', 'template', 'custom', '--out', custom)).code).toBe(1);
+    expect((await owf(dir, 'workpack', 'template', 'nope')).code).toBe(2);
+
+    const imported = await owf(dir, 'workpack', 'import', custom);
+    expect(imported.out).toEqual([
+      'imported pack custom-summaries v1 (1 roles, 1 workflows, 1 MCP tools)',
+    ]);
+    expect((await owf(dir, 'workpack', 'import', custom)).out[0]).toStartWith('already imported');
+    expect((await owf(dir, 'workpack', 'tools', '--role', 'summarizer')).out).toEqual([
+      'mcp.docs.search\tread\tSearch the documentation server.',
+    ]);
+    expect((await owf(dir, 'workpack', 'tools', '--role', 'writer')).out).toEqual([]);
+    const exported = (await owf(dir, 'workpack', 'export', 'custom-summaries')).json();
+    expect(exported).toEqual(JSON.parse(readFileSync(custom, 'utf8')));
+
+    // The research pack needs web: refused by default, imported when the capability is given.
+    const research = join(dir, 'research.json');
+    await owf(dir, 'workpack', 'template', 'research-report', '--out', research);
+    const noWeb = await owf(dir, 'workpack', 'import', research);
+    expect([noWeb.code, noWeb.err[0]]).toEqual([
+      1,
+      'owf: validation_failed: pack research-report v1 has 1 problem(s): workflow_invalid',
+    ]);
+    expect((await owf(dir, 'workpack', 'import', research, '--capability', 'web')).code).toBe(0);
+
+    // YAML: a custom pack whose step uses a tool its role may not (forbidden tool) is refused.
+    const yaml = join(dir, 'bad.yaml');
+    const pack = JSON.parse(readFileSync(custom, 'utf8'));
+    pack.id = 'bad';
+    pack.workflows[0].steps[0].tools.push('shell.exec');
+    writeFileSync(yaml, `# a YAML pack (JSON is YAML)\n${JSON.stringify(pack, null, 2)}\n`);
+    const forbidden = await owf(dir, 'workpack', 'import', yaml, '--json');
+    expect(forbidden.code).toBe(1);
+    expect(forbidden.err[0]).toContain('workflow_invalid');
+    // An invalid graph: a step routes to a step that does not exist.
+    pack.id = 'bad2';
+    pack.workflows[0].steps[0].tools = ['knowledge.search'];
+    pack.workflows[0].steps[0].outcomes.done = 'nowhere';
+    writeFileSync(yaml, `# a YAML pack (JSON is YAML)\n${JSON.stringify(pack, null, 2)}\n`);
+    expect((await owf(dir, 'workpack', 'import', yaml)).err[0]).toContain('workflow_invalid');
+    writeFileSync(join(dir, 'pack.txt'), '{}');
+    expect((await owf(dir, 'workpack', 'import', join(dir, 'pack.txt'))).err[0]).toContain(
+      'a pack is a .json, .yaml or .yml file'
+    );
+
+    expect(
+      (await owf(dir, 'workpack', 'list')).out.map(l => l.split('\t').slice(0, 2).join(' '))
+    ).toEqual(['custom-summaries v1', 'research-report v1']);
   });
 });

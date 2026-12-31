@@ -984,6 +984,38 @@ export const PUBLICATION_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Factory packs (P10-05): each imported pack version as it was imported (its canonical
+ * content and hash, by whom, when), and the generic workflow versions packs publish, which
+ * like roles are immutable once published.
+ */
+export const PACK_STEP: SchemaStep = {
+  id: '0025_packs',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_packs (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      pack_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+      definition TEXT NOT NULL,
+      imported_by TEXT NOT NULL,
+      imported_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, pack_id, version)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_workflow_definitions (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      workflow_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+      definition TEXT NOT NULL,
+      pack_id TEXT NOT NULL,
+      pack_version INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, workflow_id, version)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -1010,6 +1042,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   DEPLOYMENT_STEP,
   POST_DEPLOY_STEP,
   PUBLICATION_STEP,
+  PACK_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -1063,4 +1096,6 @@ export const OWF_TABLES = [
   'owf_environment_pauses',
   'owf_publish_approvals',
   'owf_publications',
+  'owf_packs',
+  'owf_workflow_definitions',
 ] as const;

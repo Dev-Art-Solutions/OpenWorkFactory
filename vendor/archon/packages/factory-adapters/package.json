@@ -13,6 +13,7 @@
   "dependencies": {
     "@archon/factory-contracts": "workspace:*",
     "@archon/factory-store": "workspace:*",
+    "@archon/git": "workspace:*",
     "yaml": "^2.9.0",
     "zod": "^4.4.3"
   },

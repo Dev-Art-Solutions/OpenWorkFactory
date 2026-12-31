@@ -467,6 +467,86 @@ describe('owf factory commands on a temporary SQLite home', () => {
     ]);
   });
 
+  test('delivery: manifest, approve, deliver to a folder; stale and unapproved digests refused', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    await owf(
+      dir,
+      'task',
+      'create',
+      '--project',
+      'web',
+      '--title',
+      'Docs',
+      '--ready',
+      '--idem',
+      'docs'
+    );
+    const id = (await owf(dir, 'task', 'list', '--project', 'web', '--json')).json()[0]
+      .externalId as string;
+    await owf(dir, 'task', 'claim', id, '--owner', 'me');
+    const spec = join(dir, 'spec.md');
+    writeFileSync(spec, '# spec\n');
+    await owf(dir, 'task', 'attach', id, spec);
+    const { digest } = (await owf(dir, 'delivery', 'manifest', id, '--json')).json();
+    const out = join(dir, 'out');
+    const early = await owf(
+      dir,
+      'delivery',
+      'deliver',
+      id,
+      '--digest',
+      digest,
+      '--target',
+      `folder:${out}`
+    );
+    expect([early.code, early.err.at(-1)?.startsWith('owf: policy_denied')]).toEqual([1, true]);
+    expect(
+      (await owf(dir, 'delivery', 'approve', id, '--digest', digest, '--by', 'owner')).code
+    ).toBe(0);
+    const done = await owf(
+      dir,
+      'delivery',
+      'deliver',
+      id,
+      '--digest',
+      digest,
+      '--target',
+      `folder:${out}`,
+      '--json'
+    );
+    expect(done.json()).toMatchObject({ digest });
+    expect((await owf(dir, 'delivery', 'list', id)).out).toHaveLength(1);
+    expect((await owf(dir, 'notifications')).out[0]).toContain(`owner\tDelivered ${id}: Docs`);
+
+    writeFileSync(spec, '# spec v2\n');
+    await owf(dir, 'task', 'attach', id, spec);
+    const stale = await owf(
+      dir,
+      'delivery',
+      'deliver',
+      id,
+      '--digest',
+      digest,
+      '--target',
+      `folder:${out}`
+    );
+    expect([stale.code, stale.err.at(-1)?.startsWith('owf: stale_approval')]).toEqual([1, true]);
+    const bad = await owf(
+      dir,
+      'delivery',
+      'deliver',
+      id,
+      '--digest',
+      'xyz',
+      '--target',
+      `folder:${out}`
+    );
+    expect([bad.code, bad.err.at(-1)?.startsWith('owf: validation_failed')]).toEqual([1, true]);
+    expect((await owf(dir, 'delivery', 'deliver', id, '--digest', digest)).code).toBe(2);
+  });
+
   test('usage errors exit 2 with the usage text', async () => {
     const dir = await home();
     await owf(dir, 'init');

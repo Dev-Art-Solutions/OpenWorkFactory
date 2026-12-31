@@ -3,7 +3,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
+  LocalDeliveryAdapter,
   LocalKnowledgeProvider,
+  LocalNotificationAdapter,
   LocalTaskSource,
   importLocalTasks,
 } from '@archon/factory-adapters';
@@ -28,9 +30,11 @@ import {
   claimService,
   createWorkspace,
   decisionRepository,
+  deliveryRepository,
   getWorkspace,
   knowledgeApprovalRepository,
   latestRunId,
+  notificationRepository,
   projectRepository,
   taskRepository,
 } from '@archon/factory-store';
@@ -58,6 +62,8 @@ export const FACTORY_COMMANDS = [
   'import',
   'decision',
   'knowledge',
+  'delivery',
+  'notifications',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -88,6 +94,11 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf knowledge reject <id> --version <v> --by <who> --reason <r> --project <name>
   owf knowledge policies --project <name>     mandatory policies, in full (refuses if one cannot load)
                        (knowledge folder defaults to <OWF home>/knowledge; --all includes unapproved)
+  owf delivery manifest <externalId>                  what would be delivered, and its digest
+  owf delivery approve <externalId> --digest <d> --by <who>
+  owf delivery deliver <externalId> --digest <d> --target folder:<dir>|patch:<file>|branch:<repo>#<name>
+  owf delivery list <externalId>
+  owf notifications
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
   owf epic children <epicExternalId>`;
@@ -185,6 +196,8 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         file: { type: 'string' },
         author: { type: 'string' },
         reason: { type: 'string' },
+        digest: { type: 'string' },
+        target: { type: 'string' },
         category: { type: 'string', multiple: true },
         limit: { type: 'string' },
         all: { type: 'boolean' },
@@ -634,6 +647,61 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
           d => `${d.id}@${d.version}\t${d.status}\t${d.contentHash.slice(0, 12)}\t${d.sourceRef}`
         ),
         versions
+      );
+      return 0;
+    }
+
+    if (command === 'notifications') {
+      const list = await notificationRepository(env.db, workspaceId).list();
+      print(
+        list.map(n => `${n.createdAt}\t${n.recipient}\t${n.subject}`),
+        list
+      );
+      return 0;
+    }
+
+    if (command === 'delivery') {
+      if (!['manifest', 'approve', 'deliver', 'list'].includes(sub ?? ''))
+        throw new UsageError('delivery manifest|approve|deliver|list');
+      const digest = sub === 'approve' || sub === 'deliver' ? required(values, 'digest') : '';
+      const by = sub === 'approve' ? required(values, 'by') : '';
+      const target = sub === 'deliver' ? required(values, 'target') : '';
+      const found = await taskByExternal(arg);
+      const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+        maxBytes: 100 * 1024 * 1024,
+      });
+      const deliveries = deliveryRepository(env.db, workspaceId, { clock: env.clock });
+      const adapter = new LocalDeliveryAdapter(env.db, workspaceId, {
+        store,
+        notifier: new LocalNotificationAdapter(env.db, workspaceId, { clock: env.clock }),
+        clock: env.clock,
+      });
+      if (sub === 'manifest') {
+        const { manifest, digest: d } = await adapter.manifest(found.task.id);
+        print(
+          [`digest ${d}`, ...manifest.artifacts.map(a => `  ${a.name}\t${a.size}\t${a.sha256}`)],
+          { digest: d, manifest }
+        );
+        return 0;
+      }
+      if (sub === 'approve') {
+        const approval = await deliveries.approve(found.task.id, digest, by);
+        print(`approved ${digest} for ${arg} by ${approval.decidedBy}`, approval);
+        return 0;
+      }
+      if (sub === 'deliver') {
+        const { manifest } = await adapter.manifest(found.task.id);
+        const receipt = await adapter.deliver(
+          { taskId: found.task.id, target, artifacts: manifest.artifacts, digest },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        print(`delivered ${arg} to ${receipt.location}`, receipt);
+        return 0;
+      }
+      const list = await deliveries.listByTask(found.task.id);
+      print(
+        list.map(d => `${d.createdAt}\t${d.digest.slice(0, 12)}\t${d.location}`),
+        list
       );
       return 0;
     }

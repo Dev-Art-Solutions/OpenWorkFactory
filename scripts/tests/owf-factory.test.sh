@@ -44,6 +44,16 @@ out="$(run import "$tmp/backlog.md" --project notes)"; check "markdown import" h
 out="$(run import "$tmp/backlog.md" --project notes)"; check "re-import does not duplicate" has "$out" "0 created, 0 updated, 1 unchanged"
 out="$(run decision request "$id" --question 'Which PSP?' --option stripe=Stripe)"; check "decision asked on the claimed task" has "$out" "open"
 out="$(run decision list --status open)"; check "decision listed in a new process" has "$out" "Which PSP?"
+printf '# notes\n' > "$tmp/notes.md"
+run task attach "$id" "$tmp/notes.md" >/dev/null
+digest="$(run delivery manifest "$id" | sed -n 's/^digest //p')"
+# A path inside a target string is not converted for Windows programs: pass a native one.
+outdir="$tmp/out"; command -v cygpath >/dev/null 2>&1 && outdir="$(cygpath -m "$outdir")"
+run delivery deliver "$id" --digest "$digest" --target "folder:$outdir" >/dev/null; code=$?
+check "unapproved delivery refused (exit 1)" test "$code" -eq 1
+run delivery approve "$id" --digest "$digest" --by owner >/dev/null
+out="$(run delivery deliver "$id" --digest "$digest" --target "folder:$outdir")"; check "approved delivery to a folder" has "$out" "delivered $id to folder:"
+check "delivered file on disk" test -f "$tmp/out/$id-${digest:0:12}/notes.md"
 out="$(bash "$owf" profile)"; check "archon words still reach the profile" has "$out" "OWF_PROFILE=local"
 
 echo "$pass passed, $fail failed"

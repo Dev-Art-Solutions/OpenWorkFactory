@@ -334,6 +334,50 @@ export const KNOWLEDGE_APPROVAL_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Local delivery: human approvals bound to the digest of the exact content to
+ * deliver, the deliveries made, and notifications persisted for the owner.
+ */
+export const DELIVERY_STEP: SchemaStep = {
+  id: '0006_deliveries',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_delivery_approvals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      digest TEXT NOT NULL CHECK (length(digest) = 64),
+      decided_by TEXT NOT NULL,
+      decided_at TEXT NOT NULL,
+      UNIQUE (workspace_id, task_id, digest)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_deliveries (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      target TEXT NOT NULL,
+      digest TEXT NOT NULL CHECK (length(digest) = 64),
+      approval_id TEXT NOT NULL REFERENCES owf_delivery_approvals(id),
+      location TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '{}',
+      idempotency_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (workspace_id, idempotency_key)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_notifications (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      channel TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body TEXT NOT NULL,
+      links TEXT NOT NULL DEFAULT '[]',
+      idempotency_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (workspace_id, idempotency_key)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -341,6 +385,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   DECISION_EVIDENCE_STEP,
   IDEMPOTENCY_STEP,
   KNOWLEDGE_APPROVAL_STEP,
+  DELIVERY_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -362,4 +407,7 @@ export const OWF_TABLES = [
   'owf_outbox',
   'owf_idempotency',
   'owf_knowledge_approvals',
+  'owf_delivery_approvals',
+  'owf_deliveries',
+  'owf_notifications',
 ] as const;

@@ -544,6 +544,145 @@ export const PROJECT_CONTROL_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Versioned role, skill and policy definitions, immutable per (kind, id, version),
+ * and the role instances running them (P06-01).
+ */
+export const ROLE_REGISTRY_STEP: SchemaStep = {
+  id: '0013_role_registry',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_role_definitions (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      kind TEXT NOT NULL CHECK (kind IN ('role', 'skill', 'policy')),
+      definition_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+      definition TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, kind, definition_id, version)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_role_instances (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      role_version INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('idle', 'busy', 'draining', 'offline')),
+      heartbeat_at TEXT NOT NULL,
+      current_run TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_role_instances_active
+      ON owf_role_instances (workspace_id, role_id, state)`,
+  ],
+};
+
+/**
+ * The assembled context a snapshot froze: canonical JSON and its sha256, written
+ * once with the snapshot (P06-02a).
+ */
+export const CONTEXT_BUNDLE_STEP: SchemaStep = {
+  id: '0014_context_bundles',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_context_bundles (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      snapshot_id TEXT NOT NULL,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      bundle TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, snapshot_id)
+    )`,
+  ],
+};
+
+/**
+ * PO refinement results (P06-03): each round's typed outcome, its hash, the run
+ * and the context snapshot it was made from. Written once, never updated.
+ */
+export const REFINEMENT_STEP: SchemaStep = {
+  id: '0015_refinements',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_refinements (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('ready', 'questions', 'blocked')),
+      result TEXT NOT NULL,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      context_snapshot_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_refinements_by_task ON owf_refinements (workspace_id, task_id, created_at)`,
+  ],
+};
+
+/**
+ * Epic decompositions (P06-04): the proposal an epic is split by, its hash and
+ * the scope decision it waits on; and each child by its logical key, with the
+ * source reference and task it became. A child row is written once.
+ */
+export const DECOMPOSITION_STEP: SchemaStep = {
+  id: '0016_decompositions',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_decompositions (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      epic_task_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      proposal TEXT NOT NULL,
+      proposal_sha256 TEXT NOT NULL CHECK (length(proposal_sha256) = 64),
+      status TEXT NOT NULL CHECK (status IN ('awaiting_scope', 'creating', 'created')),
+      scope_decision_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, epic_task_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_epic_children (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      epic_task_id TEXT NOT NULL,
+      child_key TEXT NOT NULL,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      task_id TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, epic_task_id, child_key)
+    )`,
+  ],
+};
+
+/**
+ * Approved answers (P06-05): a human's answer to a project question, kept as a
+ * fact or an assumption, versioned per question key, with its expiry and the
+ * decision it came from. A version is written once; a newer one supersedes it.
+ */
+export const APPROVED_ANSWER_STEP: SchemaStep = {
+  id: '0017_approved_answers',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_approved_answers (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      dedup_key TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      question TEXT NOT NULL,
+      answer TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('fact', 'assumption')),
+      decision_id TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_at TEXT NOT NULL,
+      expires_at TEXT,
+      superseded_by TEXT,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      knowledge_ref TEXT,
+      CHECK (kind <> 'assumption' OR expires_at IS NOT NULL),
+      UNIQUE (workspace_id, project_id, dedup_key, version)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -558,6 +697,11 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   RUN_WAIT_STEP,
   DECISION_INBOX_STEP,
   PROJECT_CONTROL_STEP,
+  ROLE_REGISTRY_STEP,
+  CONTEXT_BUNDLE_STEP,
+  REFINEMENT_STEP,
+  DECOMPOSITION_STEP,
+  APPROVED_ANSWER_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -590,4 +734,11 @@ export const OWF_TABLES = [
   'owf_decision_groups',
   'owf_decision_members',
   'owf_project_controls',
+  'owf_role_definitions',
+  'owf_role_instances',
+  'owf_context_bundles',
+  'owf_refinements',
+  'owf_decompositions',
+  'owf_epic_children',
+  'owf_approved_answers',
 ] as const;

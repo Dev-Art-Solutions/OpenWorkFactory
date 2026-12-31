@@ -44,7 +44,7 @@ export const PACKAGE_LAYERING: Layering = {
   'factory-contracts': { runtime: [] },
   'factory-store': { runtime: ['factory-contracts'], test: ['core', 'paths'] },
   'factory-adapters': {
-    runtime: ['factory-contracts', 'factory-store', 'git'],
+    runtime: ['factory-contracts', 'factory-store', 'forge', 'git'],
     test: ['core', 'paths'],
   },
   'factory-control': {

@@ -17,6 +17,7 @@ import {
   transactionDb,
   transitionTask,
 } from '@archon/factory-store';
+import { approvedAnswers } from './answers';
 import { decisionDedupKey, decisionInbox } from './inbox';
 import type { ResolvedRole } from './roles';
 
@@ -32,7 +33,9 @@ import type { ResolvedRole } from './roles';
  *   answered. Then the task is READY.
  * - `questions`: duplicates within the result are asked once. A question the
  *   project already answered (same type, options and wording, as the inbox
- *   groups them) is not asked again: its approved answer is reused. The rest go
+ *   groups them) is not asked again: its approved answer is reused. When the
+ *   answer was kept as an approved answer (P06-05), that record decides: an
+ *   expired one is asked again. The rest go
  *   to the decision inbox, grouped with the same open question of other tasks,
  *   and the task waits (WAITING_CLARIFICATION). If every question was answered
  *   before, nothing is asked and the round continues with those answers.
@@ -53,6 +56,10 @@ export interface ReusedAnswer {
   decisionId: string;
   answer: string;
   resolvedBy: string;
+  /** Set when the answer was kept as an approved answer (P06-05). */
+  answerId?: string;
+  kind?: 'fact' | 'assumption';
+  version?: number;
 }
 
 export interface AskedQuestion {
@@ -340,23 +347,41 @@ export function poRefinement(
         const asked: AskedQuestion[] = [];
         const seen = new Set<string>();
         const inbox = decisionInbox(tx, ws, { clock, eventDestinations: destinations });
+        const keptAnswers = approvedAnswers(tx, ws, { clock });
         for (const q of result.questions) {
           const decision = { type: q.type, question: q.question, options: q.options };
           const key = decisionDedupKey(decision);
           if (seen.has(key)) continue;
           seen.add(key);
-          const answered = (
-            await query<{ id: string; answer: string; resolved_by: string }>(
-              `SELECT d.id, d.answer, d.resolved_by
+          // A kept answer decides: current, it is reused; expired, the question is asked again.
+          const kept = await keptAnswers.latest(run.project_id, key);
+          if (kept?.state === 'current') {
+            reused.push({
+              question: q.question,
+              criterion: q.criterion,
+              decisionId: kept.decisionId,
+              answer: kept.answer,
+              resolvedBy: kept.approvedBy,
+              answerId: kept.id,
+              kind: kept.kind,
+              version: kept.version,
+            });
+            continue;
+          }
+          const answered = kept
+            ? undefined
+            : (
+                await query<{ id: string; answer: string; resolved_by: string }>(
+                  `SELECT d.id, d.answer, d.resolved_by
                FROM owf_decision_groups g
                JOIN owf_decision_members m ON m.group_id = g.id AND m.workspace_id = g.workspace_id
                JOIN owf_decisions d ON d.id = m.decision_id AND d.workspace_id = g.workspace_id
                WHERE g.workspace_id = $1 AND g.project_id = $2 AND g.dedup_key = $3
                  AND g.status = 'answered' AND d.status = 'answered'
                ORDER BY d.resolved_at DESC, d.id LIMIT 1`,
-              [ws, run.project_id, key]
-            )
-          ).rows[0];
+                  [ws, run.project_id, key]
+                )
+              ).rows[0];
           if (answered) {
             reused.push({
               question: q.question,

@@ -653,6 +653,36 @@ export const DECOMPOSITION_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Approved answers (P06-05): a human's answer to a project question, kept as a
+ * fact or an assumption, versioned per question key, with its expiry and the
+ * decision it came from. A version is written once; a newer one supersedes it.
+ */
+export const APPROVED_ANSWER_STEP: SchemaStep = {
+  id: '0017_approved_answers',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_approved_answers (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      dedup_key TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      question TEXT NOT NULL,
+      answer TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('fact', 'assumption')),
+      decision_id TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_at TEXT NOT NULL,
+      expires_at TEXT,
+      superseded_by TEXT,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      knowledge_ref TEXT,
+      CHECK (kind <> 'assumption' OR expires_at IS NOT NULL),
+      UNIQUE (workspace_id, project_id, dedup_key, version)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -671,6 +701,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   CONTEXT_BUNDLE_STEP,
   REFINEMENT_STEP,
   DECOMPOSITION_STEP,
+  APPROVED_ANSWER_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -709,4 +740,5 @@ export const OWF_TABLES = [
   'owf_refinements',
   'owf_decompositions',
   'owf_epic_children',
+  'owf_approved_answers',
 ] as const;

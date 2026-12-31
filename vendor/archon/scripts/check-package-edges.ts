@@ -41,6 +41,7 @@ export type Layering = Readonly<
 export const PACKAGE_LAYERING: Layering = {
   paths: { runtime: [] },
   'provider-contract': { runtime: [] },
+  'factory-contracts': { runtime: [] },
   'script-api': { runtime: [], test: ['paths'] },
   'chat-contract': { runtime: ['provider-contract'] },
   'plugin-manifest': { runtime: ['chat-contract', 'paths', 'provider-contract'] },

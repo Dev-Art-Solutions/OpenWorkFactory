@@ -10,6 +10,7 @@ A map of the code as it is, where it is going, and the boundaries that hold whil
 |---|---|---|---|
 | `paths` | Archon home and workspace paths, env loading, logger, test utilities | none | |
 | `provider-contract` | `IAgentProvider`, provider chunks and failure classes, registration rules, the provider plugin wire | none | |
+| `factory-contracts` | OpenWorkFactory domain contracts: ids, tenant scope, workspaces, projects, tasks, runs and evidence records (added by OpenWorkFactory) | none | |
 | `script-api` | The `archon:script` module a workflow script imports and its checked declaration; the author-facing SDK entry | none | `paths` |
 | `chat-contract` | `ChatPlugin`, the chat plugin wire, `splitMessage` for platform message limits | `provider-contract` | |
 | `plugin-manifest` | Plugin manifest schema for the `provider`, `chat`, `forge` and `workflow-pack` kinds, install receipts | `chat-contract`, `paths`, `provider-contract` | |

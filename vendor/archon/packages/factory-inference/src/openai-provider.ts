@@ -69,6 +69,8 @@ export interface OpenAiProviderOptions
   retry?: ProviderRetryPolicy;
   budget?: BudgetHook;
   prices?: Record<string, ModelPrice>;
+  /** Vetoes a retry the policy would make, e.g. a busy error the caller's own queue should wait out. */
+  shouldRetry?: (error: FactoryError) => boolean;
   /** Observes each retry decision (for metrics and run events). */
   onRetry?: (event: RetryEvent) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -167,7 +169,8 @@ export function openAiCompatibleProvider(
       } catch (error) {
         if (!(error instanceof FactoryError)) throw error;
         const cancelled = error.details?.cancelled === true;
-        if (state.started || cancelled || !error.retryable || attempt >= maxAttempts) {
+        const vetoed = options.shouldRetry ? !options.shouldRetry(error) : false;
+        if (state.started || cancelled || !error.retryable || vetoed || attempt >= maxAttempts) {
           throw new FactoryError(error.code, error.message, error.retryable, {
             ...error.details,
             attempts: attempt,

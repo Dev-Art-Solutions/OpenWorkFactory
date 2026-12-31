@@ -6,6 +6,7 @@ export * from './inferhub';
 export * from './ollama';
 export * from './openai-client';
 export * from './openai-provider';
+export * from './openscale';
 export * from './opencode';
 export * from './opencode-process';
 export * from './profile';

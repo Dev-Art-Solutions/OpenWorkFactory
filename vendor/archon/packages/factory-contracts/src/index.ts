@@ -12,6 +12,7 @@ export * from './agent';
 export * from './role';
 export * from './retrieval';
 export * from './refinement';
+export * from './engineering';
 export * from './references';
 export * from './transitions';
 export * from './ports';

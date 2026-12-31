@@ -1,0 +1,321 @@
+import { z } from 'zod';
+import { idSchema, refSchema, schemaVersionSchema, timestampSchema } from './ids';
+import { riskSchema } from './task';
+
+/**
+ * The typed records the engineering workflow passes between its stages (roles §6.2,
+ * gates §8). Each is bound to an exact revision: a record about another head is stale.
+ */
+
+const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, 'must be a sha256 hex digest');
+const gitShaSchema = z.string().regex(/^[0-9a-f]{40}$/, 'must be a 40-character git SHA');
+/** A path inside the repository: relative, no `..`, no drive or root. */
+const repoPathSchema = z
+  .string()
+  .min(1)
+  .max(1000)
+  .refine(
+    v => !v.startsWith('/') && !/^[A-Za-z]:/.test(v) && !v.split(/[\\/]/).includes('..'),
+    'must be a relative path inside the repository'
+  );
+
+export const ENGINEERING_RECORD_KINDS = [
+  'spec',
+  'change',
+  'finding',
+  'defect',
+  'verdict',
+  'evidence',
+] as const;
+export type EngineeringRecordKind = (typeof ENGINEERING_RECORD_KINDS)[number];
+
+/** The approved specification a change is built against, pinned by hash. */
+export const engineeringSpecSchema = z.strictObject({
+  schemaVersion: schemaVersionSchema,
+  kind: z.literal('spec'),
+  id: idSchema,
+  taskId: idSchema,
+  version: z.number().int().min(1),
+  goal: z.string().min(1).max(4000),
+  acceptance: z.array(z.string().min(1).max(2000)).min(1).max(50),
+  inScope: z.array(z.string().min(1).max(500)).max(100),
+  outOfScope: z.array(z.string().min(1).max(500)).max(100),
+  risk: riskSchema,
+  testImpact: z.string().min(1).max(4000),
+  /** Human-answered decisions the spec relies on. */
+  decisionRefs: z.array(idSchema).max(100),
+  /** sha256 of the canonical spec content; a change built against another hash is stale. */
+  contentHash: sha256Schema,
+  approvedBy: z.string().min(1),
+  approvedAt: timestampSchema,
+});
+export type EngineeringSpec = z.infer<typeof engineeringSpecSchema>;
+
+/** One proposed change: a branch at an exact base and head, built against one spec version. */
+export const changeSchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    kind: z.literal('change'),
+    id: idSchema,
+    taskId: idSchema,
+    runId: idSchema,
+    repo: z.string().min(1).max(500),
+    branch: z.string().min(1).max(255),
+    baseSha: gitShaSchema,
+    headSha: gitShaSchema,
+    specId: idSchema,
+    specHash: sha256Schema,
+    /** Where the change is proposed (a PR or a local review bundle); absent before it is. */
+    proposalRef: refSchema.optional(),
+    files: z
+      .array(
+        z.strictObject({
+          path: repoPathSchema,
+          status: z.enum(['added', 'modified', 'deleted', 'renamed']),
+        })
+      )
+      .max(5000),
+    createdAt: timestampSchema,
+  })
+  .refine(c => c.baseSha !== c.headSha, {
+    message: 'a change must move its branch past its base',
+    path: ['headSha'],
+  })
+  .refine(c => new Set(c.files.map(f => f.path)).size === c.files.length, {
+    message: 'each file is listed once',
+    path: ['files'],
+  });
+export type Change = z.infer<typeof changeSchema>;
+
+export const findingSeveritySchema = z.enum(['blocker', 'major', 'minor', 'info']);
+export type FindingSeverity = z.infer<typeof findingSeveritySchema>;
+
+/** A reviewer's finding, grounded in the exact diff it read (roles §6.1, PR Reviewer). */
+export const findingSchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    kind: z.literal('finding'),
+    id: idSchema,
+    changeId: idSchema,
+    /** The head the reviewer read; a finding about another head is stale. */
+    headSha: gitShaSchema,
+    severity: findingSeveritySchema,
+    file: repoPathSchema.optional(),
+    line: z.number().int().min(1).optional(),
+    /** What in the diff shows it: quoted code, a command and its output. */
+    evidence: z.string().min(1).max(8000),
+    /** The spec line, convention or rule it breaks. */
+    requirement: z.string().min(1).max(2000),
+    rationale: z.string().min(1).max(4000),
+    suggestion: z.string().max(4000),
+    /** How a fix is shown to hold. */
+    verification: z.string().min(1).max(2000),
+    /** The reviewer is not sure; an uncertain finding never blocks. */
+    uncertain: z.boolean(),
+    /** Stable across rounds for the same problem, so a repeat is recognised. */
+    fingerprint: sha256Schema,
+  })
+  .refine(f => f.line === undefined || f.file !== undefined, {
+    message: 'a line needs its file',
+    path: ['line'],
+  })
+  .refine(f => !(f.uncertain && f.severity === 'blocker'), {
+    message: 'an uncertain finding cannot block',
+    path: ['severity'],
+  });
+export type Finding = z.infer<typeof findingSchema>;
+
+/** A QA or design defect, reproducible on an exact head (roles §6.1, QA). */
+export const defectSchema = z.strictObject({
+  schemaVersion: schemaVersionSchema,
+  kind: z.literal('defect'),
+  id: idSchema,
+  changeId: idSchema,
+  headSha: gitShaSchema,
+  source: z.enum(['qa', 'design']),
+  severity: findingSeveritySchema,
+  title: z.string().min(1).max(500),
+  steps: z.array(z.string().min(1).max(2000)).min(1).max(50),
+  expected: z.string().min(1).max(4000),
+  actual: z.string().min(1).max(4000),
+  environment: z.string().min(1).max(1000),
+  evidenceRefs: z.array(refSchema).min(1).max(50),
+  fingerprint: sha256Schema,
+});
+export type Defect = z.infer<typeof defectSchema>;
+
+/**
+ * A stage's decision on a change: approve it, return it to the developer with what was
+ * found, send it back to planning, or ask a human. Approval with an open blocker is refused.
+ */
+export const verdictSchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    kind: z.literal('verdict'),
+    id: idSchema,
+    changeId: idSchema,
+    headSha: gitShaSchema,
+    decision: z.enum(['approve', 'return', 'replan', 'ask']),
+    /** The role that decided; never the developer of the change. */
+    role: z.string().min(1),
+    findingIds: z.array(idSchema).max(500),
+    defectIds: z.array(idSchema).max(500),
+    /** Blocking findings and defects still open when the verdict was given. */
+    openBlockers: z.number().int().min(0),
+    summary: z.string().min(1).max(4000),
+    decidedAt: timestampSchema,
+  })
+  .refine(v => !(v.decision === 'approve' && v.openBlockers > 0), {
+    message: 'a change with open blockers cannot be approved',
+    path: ['decision'],
+  })
+  .refine(v => v.role !== 'developer', {
+    message: 'the developer does not judge its own change',
+    path: ['role'],
+  })
+  .refine(v => v.decision !== 'return' || v.findingIds.length + v.defectIds.length > 0, {
+    message: 'a return names what was found',
+    path: ['findingIds'],
+  });
+export type Verdict = z.infer<typeof verdictSchema>;
+
+/** Default engineering gates (gates §8). */
+export const ENGINEERING_GATES = [
+  'G0',
+  'G1',
+  'G2',
+  'G3',
+  'G4',
+  'G5',
+  'G6',
+  'G7',
+  'G8',
+  'G9',
+  'G10',
+  'G11',
+] as const;
+export const engineeringGateSchema = z.enum(ENGINEERING_GATES);
+export type EngineeringGate = z.infer<typeof engineeringGateSchema>;
+
+/** Gate result (gates §8). Only PASS, or an authorized skip, satisfies a required gate. */
+export const gateVerdictSchema = z.enum([
+  'PASS',
+  'FAIL',
+  'BLOCKED',
+  'SKIPPED_BY_POLICY',
+  'NOT_RUN',
+]);
+export type GateVerdict = z.infer<typeof gateVerdictSchema>;
+
+/** One gate's evidence from a trusted executor, bound to an exact commit and policy. */
+export const engineeringEvidenceSchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    kind: z.literal('evidence'),
+    id: idSchema,
+    taskId: idSchema,
+    gate: engineeringGateSchema,
+    status: gateVerdictSchema,
+    commit: gitShaSchema,
+    /** Who ran it: a trusted executor, never the agent being checked. */
+    executor: z.string().min(1),
+    executorVersion: z.string().min(1),
+    policyVersion: z.string().min(1),
+    command: z.string().min(1).max(4000),
+    /** The real exit code; absent only when nothing ran (NOT_RUN, SKIPPED_BY_POLICY). */
+    exitCode: z.number().int().optional(),
+    startedAt: timestampSchema,
+    finishedAt: timestampSchema,
+    outputHash: sha256Schema,
+    artifactRef: refSchema.optional(),
+    /** For SKIPPED_BY_POLICY: the policy that allows the skip. */
+    skipPolicy: refSchema.optional(),
+  })
+  .refine(e => e.finishedAt >= e.startedAt, {
+    message: 'finishedAt is before startedAt',
+    path: ['finishedAt'],
+  })
+  .refine(
+    e =>
+      (e.status === 'NOT_RUN' || e.status === 'SKIPPED_BY_POLICY') === (e.exitCode === undefined),
+    {
+      message: 'a gate that ran records its exit code; one that did not records none',
+      path: ['exitCode'],
+    }
+  )
+  .refine(e => e.status !== 'PASS' || e.exitCode === 0, {
+    message: 'PASS needs exit code 0',
+    path: ['status'],
+  })
+  .refine(e => (e.status === 'SKIPPED_BY_POLICY') === (e.skipPolicy !== undefined), {
+    message: 'a skip names its policy, and only a skip does',
+    path: ['skipPolicy'],
+  });
+export type EngineeringEvidence = z.infer<typeof engineeringEvidenceSchema>;
+
+export const engineeringRecordSchema = z.union([
+  engineeringSpecSchema,
+  changeSchema,
+  findingSchema,
+  defectSchema,
+  verdictSchema,
+  engineeringEvidenceSchema,
+]);
+export type EngineeringRecord = z.infer<typeof engineeringRecordSchema>;
+
+/**
+ * A workflow pack's stage graph as OWF reads it (`scripts/smoke/pack-flow.ts`): Archon's
+ * `pack graph` with each binding's start `limit` and each event binding's `wake`.
+ */
+const packFlowFromSchema = z.union([
+  z.strictObject({ stage: z.string().min(1), outcome: z.string().min(1) }),
+  z.strictObject({
+    stage: z.string().min(1),
+    settled: z.enum(['answered', 'withdrawn', 'any']),
+    option: z.union([z.string().min(1), z.array(z.string().min(1))]).optional(),
+  }),
+]);
+export const packFlowSchema = z.strictObject({
+  pack: z.string().min(1),
+  stages: z.array(
+    z.strictObject({
+      workflow: z.string().min(1),
+      inFlow: z.boolean(),
+      observes: z.boolean(),
+      asks: z.boolean(),
+      waits: z.boolean(),
+      roles: z.array(z.string().min(1)),
+      outcomes: z.array(z.string().min(1)),
+      ends: z.array(z.string().min(1)),
+    })
+  ),
+  entries: z.array(
+    z.strictObject({
+      binding: z.string().min(1),
+      kind: z.enum(['timer', 'event', 'fire']),
+      stage: z.string().min(1),
+    })
+  ),
+  settings: z.array(z.strictObject({ name: z.string().min(1), default: z.string().nullable() })),
+  wakes: z.array(
+    z.strictObject({
+      binding: z.string().min(1),
+      stage: z.string().min(1),
+      wait: z.string().min(1),
+    })
+  ),
+  arrows: z.array(
+    z.strictObject({
+      binding: z.string().min(1),
+      from: packFlowFromSchema,
+      to: z.string().min(1),
+      /** It starts on other items linked to the run's item, not on that item. */
+      linked: z.boolean(),
+      limit: z
+        .strictObject({ starts: z.number().int().min(1), resetOn: z.string().min(1).nullable() })
+        .nullable(),
+    })
+  ),
+});
+export type PackFlow = z.infer<typeof packFlowSchema>;
+export type PackFlowArrow = PackFlow['arrows'][number];

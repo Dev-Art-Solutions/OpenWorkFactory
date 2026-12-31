@@ -15,6 +15,10 @@ import { TERMINAL_TASK_STATUSES, type TaskStatus } from './task';
  *   claimed again.
  * - CLAIMED → RETRY_WAIT exists only for lease loss (EXECUTING → RETRY_WAIT is
  *   in §4.2 already).
+ * - MERGE_PENDING → CHANGES_REQUIRED and → BLOCKED: a merge whose base moved or
+ *   conflicts goes back to rework, and one that cannot proceed waits on a human
+ *   (roles §6.2 step 9: "if base changed, reconcile/revalidate; conflict -> rework").
+ *   The engineering pack's land stage does both (P07-01).
  */
 export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   DISCOVERED: ['NEEDS_REFINEMENT'],
@@ -31,7 +35,7 @@ export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]
   READY_FOR_USER: ['WAITING_USER_REVIEW'],
   WAITING_USER_REVIEW: ['CHANGES_REQUIRED', 'APPROVED'],
   APPROVED: ['MERGE_PENDING', 'DELIVERY_PENDING'],
-  MERGE_PENDING: ['MERGED'],
+  MERGE_PENDING: ['MERGED', 'CHANGES_REQUIRED', 'BLOCKED'],
   MERGED: ['DEPLOY_PENDING', 'DONE'],
   DELIVERY_PENDING: ['DELIVERED'],
   DELIVERED: ['DONE'],

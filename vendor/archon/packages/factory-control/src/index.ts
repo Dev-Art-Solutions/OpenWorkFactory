@@ -15,3 +15,5 @@ export * from './retrieval';
 export * from './po-refinement';
 export * from './decomposition';
 export * from './answers';
+export * from './engineering-graph';
+export * from './engineering-profile';

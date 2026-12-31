@@ -32,5 +32,26 @@ cp -r "$pack" "$tmp/too-new"
 sed -i 's|">=0.21.0"|">=9.0.0"|' "$tmp/too-new/archon-plugin.json"
 expect "incompatible archon range fails" nonzero "FAIL archon" "$tmp/too-new"
 
+# The engineering graph fixture is the real pack's graph: it matches the vendored pack,
+# and a pack whose loop lost its start limit no longer matches it.
+flow_check() {
+  local name="$1" want="$2" pattern="$3"; shift 3
+  local out code ok=1
+  out="$(bash "$repo_root/scripts/pack-flow.sh" --check "$@" 2>&1)"; code=$?
+  if [ "$want" = 0 ] && [ "$code" -ne 0 ]; then ok=0; fi
+  if [ "$want" = nonzero ] && [ "$code" -eq 0 ]; then ok=0; fi
+  grep -q -F -- "$pattern" <<< "$out" || ok=0
+  if [ "$ok" -eq 1 ]; then echo "PASS $name (exit $code)"; pass=$((pass + 1));
+  else echo "FAIL $name (exit $code)"; sed 's/^/    | /' <<< "$out"; failed=$((failed + 1)); fi
+}
+flow_check "engineering flow fixture matches the vendored pack" 0 "fixture matches the pack"
+cp -r "$pack" "$tmp/unlimited"
+drop_check_limit() { sed -i '/^  stage-build-after-check:$/,/^  [a-z-]*:$/{/limit: { starts: 2, reset_on: plan }/d}' "$1"; }
+drop_check_limit "$tmp/unlimited/.pack/pack.yaml"
+if grep -A6 '^  stage-build-after-check:$' "$tmp/unlimited/.pack/pack.yaml" | grep -q 'limit:'; then
+  echo "FAIL could not remove the limit from the copy"; failed=$((failed + 1))
+fi
+flow_check "a pack whose check loop lost its limit no longer matches" nonzero "does not match the pack" "$tmp/unlimited"
+
 echo "factory-pack tests: $pass passed, $failed failed"
 [ "$failed" -eq 0 ]

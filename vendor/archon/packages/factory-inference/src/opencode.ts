@@ -55,18 +55,25 @@ export const DEFAULT_OPENCODE_PERMISSIONS: readonly OpenCodePermissionRule[] = [
   { action: 'shell', resource: 'git push *', effect: 'deny' },
 ];
 
+/** Where an OWF inference gateway listens and the token it expects. */
+export interface OpenCodeGatewayRoute {
+  url: string;
+  token: string;
+}
+
 /** The opencode.json OWF writes for a run. Holds references only, never a secret value. */
 export function openCodeConfig(
   profile: ResolvedProfile,
-  permissions: readonly OpenCodePermissionRule[] = DEFAULT_OPENCODE_PERMISSIONS
+  permissions: readonly OpenCodePermissionRule[] = DEFAULT_OPENCODE_PERMISSIONS,
+  gateway?: OpenCodeGatewayRoute
 ): Record<string, unknown> {
   const p = profile.profile;
   const settings: Record<string, unknown> = {
-    baseURL: p.endpoint,
+    baseURL: gateway ? gateway.url : p.endpoint,
     timeout: p.limits.requestTimeoutMs,
     chunkTimeout: p.limits.idleTimeoutMs,
   };
-  if (p.auth) settings.apiKey = `{env:${OPENCODE_KEY_ENV}}`;
+  if (p.auth || gateway) settings.apiKey = `{env:${OPENCODE_KEY_ENV}}`;
   return {
     $schema: 'https://opencode.ai/config.json',
     update: 'disable',
@@ -115,6 +122,11 @@ export async function prepareOpenCodeWorkspace(options: {
   runId: string;
   profile: ResolvedProfile;
   permissions?: readonly OpenCodePermissionRule[];
+  /**
+   * Route model requests through an OWF inference gateway: the config points at
+   * the gateway and the child gets the gateway token, never the provider key.
+   */
+  gateway?: OpenCodeGatewayRoute;
 }): Promise<OpenCodeWorkspace> {
   const { root, runId, profile } = options;
   if (!isAbsolute(root))
@@ -135,9 +147,13 @@ export async function prepareOpenCodeWorkspace(options: {
   await mkdir(join(home, '.local', 'share'), { recursive: true });
   await writeFile(
     configPath,
-    `${JSON.stringify(openCodeConfig(profile, options.permissions), null, 2)}\n`
+    `${JSON.stringify(openCodeConfig(profile, options.permissions, options.gateway), null, 2)}\n`
   );
-  const key = profile.profile.auth ? profile.authHeaders()[profile.profile.auth.header] : undefined;
+  const key = options.gateway
+    ? options.gateway.token
+    : profile.profile.auth
+      ? profile.authHeaders()[profile.profile.auth.header]
+      : undefined;
   return {
     runDir,
     directory,

@@ -486,6 +486,43 @@ export const RUN_WAIT_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Decision inbox: the same question asked by several tasks of one project is one
+ * group with one answer. A group never spans projects (the unique key includes
+ * the project), its revision is bumped by every change, and each member is the
+ * per-task `owf_decisions` row plus who asked it (who may therefore not answer).
+ */
+export const DECISION_INBOX_STEP: SchemaStep = {
+  id: '0011_decision_inbox',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_decision_groups (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      dedup_key TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK (revision >= 1),
+      status TEXT NOT NULL CHECK (status IN ('open', 'answered')),
+      answer TEXT,
+      answered_by TEXT,
+      answered_at TEXT,
+      created_at TEXT NOT NULL,
+      CHECK (status <> 'answered' OR (answer IS NOT NULL AND answered_by IS NOT NULL AND answered_at IS NOT NULL))
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS owf_decision_groups_open
+      ON owf_decision_groups (workspace_id, project_id, dedup_key) WHERE status = 'open'`,
+    `CREATE TABLE IF NOT EXISTS owf_decision_members (
+      decision_id TEXT PRIMARY KEY REFERENCES owf_decisions(id),
+      group_id TEXT NOT NULL REFERENCES owf_decision_groups(id),
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_decision_members_by_group ON owf_decision_members (group_id)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -498,6 +535,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   RUN_SLOT_STEP,
   SCHEDULER_INDEX_STEP,
   RUN_WAIT_STEP,
+  DECISION_INBOX_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -527,4 +565,6 @@ export const OWF_TABLES = [
   'owf_task_workflows',
   'owf_run_slots',
   'owf_run_waits',
+  'owf_decision_groups',
+  'owf_decision_members',
 ] as const;

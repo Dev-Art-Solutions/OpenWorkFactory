@@ -11,10 +11,10 @@ import {
   OPENCODE_PIN,
   openCodeConfig,
   openCodeServerExecutor,
-  parseSse,
   prepareOpenCodeWorkspace,
 } from './opencode';
 import { parseProfile, resolveProfile } from './profile';
+import { parseSse } from './sse';
 
 const SECRET = 'sk-opencode-test-0123456789abcdef';
 const roots: string[] = [];

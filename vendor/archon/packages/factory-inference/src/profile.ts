@@ -339,6 +339,16 @@ export class ResolvedProfile {
     return this.profile.id;
   }
 
+  /** The same profile and secrets at another path of the same origin, e.g. Ollama's native API next to `/v1`. */
+  withEndpoint(endpoint: string): ResolvedProfile {
+    if (new URL(endpoint).origin !== new URL(this.profile.endpoint).origin)
+      throw new FactoryError(
+        'validation_failed',
+        `profile ${this.profile.id}: ${endpoint} is another origin`
+      );
+    return new ResolvedProfile({ ...this.profile, endpoint }, this.#secrets);
+  }
+
   /** Headers for one request: the profile's plain headers plus the credential. */
   authHeaders(): Record<string, string> {
     const headers = { ...this.profile.headers };

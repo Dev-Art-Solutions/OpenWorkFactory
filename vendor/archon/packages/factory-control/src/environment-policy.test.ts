@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { checkDeploymentInput, isTransitionAllowed, newId } from '@archon/factory-contracts';
+import {
+  checkDeploymentInput,
+  deploymentNeedsApproval,
+  isTransitionAllowed,
+  newId,
+} from '@archon/factory-contracts';
 
 import { deploymentRoute, parseEnvironmentPolicy } from './environment-policy';
 import { failsWith } from './test-utils';
@@ -10,13 +15,18 @@ const deploying = {
   id: 'web-env',
   version: 3,
   mode: 'deploy',
+  approvers: ['owner'],
   environments: [staging, production],
 };
 const noDeploy = { id: 'lib-env', version: 1, mode: 'no_deploy' };
 
 describe('environment policy', () => {
   test('a policy says deploy with environments, or no-deploy with none; there is no default', () => {
-    expect(parseEnvironmentPolicy(noDeploy) as unknown).toEqual({ ...noDeploy, environments: [] });
+    expect(parseEnvironmentPolicy(noDeploy) as unknown).toEqual({
+      ...noDeploy,
+      environments: [],
+      approvers: [],
+    });
     expect(parseEnvironmentPolicy(deploying).environments[0] as unknown).toEqual({
       ...staging,
       rollback: true,
@@ -35,9 +45,55 @@ describe('environment policy', () => {
       { id: 'x', version: 1, mode: 'deploy', environments: [{ ...staging, name: 'Staging' }] },
       { id: 'x', version: 1, mode: 'deploy', environments: [{ ...staging, token: 'x' }] },
       { id: 'x', version: 0, mode: 'no_deploy' },
+      // Production always needs approval, and someone who may give it.
+      {
+        id: 'x',
+        version: 1,
+        mode: 'deploy',
+        approvers: ['o'],
+        environments: [{ ...production, approval: 'none' }],
+      },
+      { id: 'x', version: 1, mode: 'deploy', environments: [production] },
+      { id: 'x', version: 1, mode: 'deploy', environments: [{ ...staging, approval: 'required' }] },
+      // A credential is a secret reference, never a value.
+      {
+        id: 'x',
+        version: 1,
+        mode: 'deploy',
+        environments: [{ ...staging, credential: 'ghp_abcdefghijklmnopqrstuvwxyz' }],
+      },
     ];
     for (const policy of refused)
       expect(() => parseEnvironmentPolicy(policy)).toThrow('invalid environment policy');
+    const issues = (policy: unknown) => {
+      try {
+        parseEnvironmentPolicy(policy);
+        return '';
+      } catch (error) {
+        return (error as Error).message;
+      }
+    };
+    expect(issues(refused[8])).toContain('production always requires approval');
+    expect(issues(refused[9])).toContain('nobody may approve');
+    expect(issues(refused[10])).toContain('nobody may approve');
+    // A staging environment may need approval too; credentials are references.
+    const strict = parseEnvironmentPolicy({
+      id: 'x',
+      version: 1,
+      mode: 'deploy',
+      approvers: ['owner'],
+      environments: [
+        { ...staging, approval: 'required', credential: 'env:OWF_STAGING_TOKEN' },
+        { ...production, approval: 'required', credential: 'secret://vault/deploy/web' },
+      ],
+    });
+    expect(strict.environments.map(e => deploymentNeedsApproval(e))).toEqual([true, true]);
+    expect(
+      deploymentNeedsApproval(parseEnvironmentPolicy(deploying).environments[0] as never)
+    ).toBe(false);
+    expect(
+      deploymentNeedsApproval(parseEnvironmentPolicy(deploying).environments[1] as never)
+    ).toBe(true);
   });
 
   test('a no-deploy project: merged is done, and no environment can be asked for', async () => {

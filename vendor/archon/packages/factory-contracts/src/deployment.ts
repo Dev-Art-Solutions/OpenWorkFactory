@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { FactoryError } from './error';
 import { idSchema } from './ids';
-import type { DeploymentInput } from './infra-ports';
+import { type DeploymentInput, secretRefSchema } from './infra-ports';
 
 /**
  * Deployment: the environment policy a project declares, and the input every deployment
@@ -36,7 +36,23 @@ export const deploymentEnvironmentSchema = z.strictObject({
   provider: z.string().min(1).max(128),
   /** Whether a failed deployment may be rolled back automatically to the last good one. */
   rollback: z.boolean().default(true),
+  /**
+   * The provider's credential, as a trusted secret reference (`env:` or `secret://`), never
+   * the value. Resolved only when a deployment runs; an environment without one deploys
+   * through a provider that needs none (local staging).
+   */
+  credential: secretRefSchema.optional(),
+  /**
+   * Whether a human approver must approve the exact commit and digest first. Production
+   * always requires it: a production environment cannot say `none`.
+   */
+  approval: z.enum(['none', 'required']).optional(),
 });
+
+/** Whether a deployment to `environment` needs a human approval of its exact revision. */
+export function deploymentNeedsApproval(environment: DeploymentEnvironment): boolean {
+  return environment.kind === 'production' || environment.approval === 'required';
+}
 export type DeploymentEnvironment = z.infer<typeof deploymentEnvironmentSchema>;
 
 export const environmentPolicySchema = z
@@ -45,6 +61,8 @@ export const environmentPolicySchema = z
     version: z.number().int().positive(),
     mode: z.enum(['deploy', 'no_deploy']),
     environments: z.array(deploymentEnvironmentSchema).max(32).default([]),
+    /** Who may approve a deployment: factory user ids. */
+    approvers: z.array(z.string().min(1).max(256)).max(64).default([]),
   })
   .superRefine((policy, ctx) => {
     if (policy.mode === 'no_deploy' && policy.environments.length > 0)
@@ -58,6 +76,20 @@ export const environmentPolicySchema = z
         code: 'custom',
         path: ['environments'],
         message: 'a deploy policy names at least one environment',
+      });
+    policy.environments.forEach((e, i) => {
+      if (e.kind === 'production' && e.approval === 'none')
+        ctx.addIssue({
+          code: 'custom',
+          path: ['environments', i, 'approval'],
+          message: 'production always requires approval',
+        });
+    });
+    if (policy.environments.some(deploymentNeedsApproval) && policy.approvers.length === 0)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['approvers'],
+        message: 'an environment requires approval, but nobody may approve',
       });
     const names = policy.environments.map(e => e.name);
     if (new Set(names).size !== names.length)

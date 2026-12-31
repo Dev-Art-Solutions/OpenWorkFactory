@@ -832,6 +832,61 @@ export const MERGE_QUEUE_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Deployments (P09-03): one deployment per task and environment, bound to the task's exact
+ * merge commit and artifact digest, with the idempotency key the provider saw; the lock that
+ * lets one deployment at a time run per project environment; and human approvals of an exact
+ * (environment, commit, digest) under a policy version.
+ */
+export const DEPLOYMENT_STEP: SchemaStep = {
+  id: '0022_deployments',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_deployments (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      target_commit TEXT NOT NULL CHECK (length(target_commit) = 40),
+      artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 71),
+      idempotency_key TEXT NOT NULL,
+      policy_id TEXT NOT NULL,
+      policy_version INTEGER NOT NULL,
+      approval_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('starting', 'pending', 'running', 'succeeded', 'failed', 'rolled_back')),
+      operation_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id, environment),
+      UNIQUE (workspace_id, idempotency_key),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_deploy_locks (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      acquired_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, project_id, environment)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_deploy_approvals (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      target_commit TEXT NOT NULL CHECK (length(target_commit) = 40),
+      artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 71),
+      policy_id TEXT NOT NULL,
+      policy_version INTEGER NOT NULL,
+      approver TEXT NOT NULL,
+      approved_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -855,6 +910,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PR_DELIVERY_STEP,
   PR_FEEDBACK_STEP,
   MERGE_QUEUE_STEP,
+  DEPLOYMENT_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -900,4 +956,7 @@ export const OWF_TABLES = [
   'owf_pr_feedback',
   'owf_pr_approvals',
   'owf_merge_queue',
+  'owf_deployments',
+  'owf_deploy_locks',
+  'owf_deploy_approvals',
 ] as const;

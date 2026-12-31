@@ -1,0 +1,58 @@
+# P02-GATE — execution evidence
+
+- Status: PASS. The PostgreSQL profile is still pending (carried from P01-GATE). The real network-namespace run is pending CI and is recorded on the PR.
+- Branch / tested commit SHA: `owf/p02`, on top of P02-05b `fd7ba88f`, with `main` merged in after PR #3 (`d5ea8ba8`).
+- Changed behavior (gate only):
+  - `scripts/tests/owf-m02-gate.test.sh` runs the phase acceptance end to end through `scripts/owf`, with every step its own process. That gives 42 checks.
+  - CI runs it as root inside `unshare --net`, a fresh network namespace with only a down loopback. It first proves that DNS fails there.
+  - Setup docs: `docs/setup/local-standalone.md` covers install, workspace, tasks, questions, delivery, knowledge, Spec Kit, the offline check and what is not available yet. The README links to it and lists the new checks.
+- Command(s), exit status and relevant output:
+  - `bash scripts/tests/owf-m02-gate.test.sh` → 42 passed, 0 failed (≈18 s).
+  - `bash scripts/tests/owf-factory.test.sh` → 23/0.
+  - The other phase shell tests:
+    - `verify-upstreams` 7/0
+    - `check-spec-kit` 5/0
+    - `factory-pack` 3/0
+    - `owf-profile` 15/0 (0 skipped)
+    - `smoke-durable-workflow` 15/0
+  - Package tests (with Archon's preload): factory-contracts 74/0, factory-store 87/0, factory-adapters 96/0, factory-cli 9/0.
+  - `bun run type-check` (repo-wide) → passed. Biome is clean on the four factory packages. `check:package-edges` passed.
+  - Upstream checks with exit 0: `check-cli-import-boundary`, `check-cli-spec-sqlite`, `check-git-exec`, `check-mock-modules`, `check-openapi-receivers`, `check-operator-surface`, `check-sdk-type-drift`, `check-staged`, `check-test-cleanup-drift`, `check-web-api-types`, `check-workflow-persistence`.
+  - Upstream checks that fail for reasons of this environment, none touching OWF code:
+    - `check-console-tokens` and `check-pack-portability`: the known CRLF checkout failures (P00-03b).
+    - `check-schema-upgrades`: needs a named scratch PostgreSQL server ("No PostgreSQL server was named").
+    - `check-ratchet` and `check-changed`: need the upstream `origin/dev` merge base, which this repository does not have.
+  - CI runs the full upstream baseline on the PR; the result is recorded there.
+- Acceptance case results:
+  - Runs with the network disabled: PASS locally.
+    - Every proxy points at 127.0.0.1:9, and no GitHub, Atelier or model credentials are set.
+    - Package tests run under Archon's network guard.
+    - The run inside a network namespace (`unshare --net`) is a CI step on this PR; its result is recorded on the PR.
+    - "After installing a local model" does not apply yet: no M02 command uses a model. Inference arrives in a later milestone and will be verified offline there.
+  - Two projects: PASS. One Git repository with no remote (`app`, code) and one non-code project (`handbook`, content).
+  - Import local tasks: PASS. YAML gives 2 created and Markdown gives 1. Re-importing gives `0 created, 0 updated, 2 unchanged`.
+  - Ask a question and answer it via the CLI: PASS. The question is asked on the claimed task, listed by a new process, answered with `--version 1`, and the answer is read back (`=> no`). Answering through the UI comes with the UI milestone; the CLI is the M02 surface.
+  - Deliver artifacts: PASS.
+    - An unapproved delivery gives `policy_denied`.
+    - After approval, delivering the patch creates the local branch `owf/app-1`. The branch content is `hello world`; HEAD and the working tree are untouched; there is still no remote and nothing was pushed.
+    - The page is delivered to a folder.
+    - Content changed after approval gives `stale_approval`.
+    - Two notifications are stored.
+  - No Atelier or GitHub credentials: PASS. The tokens are unset and the Git repository has no remote.
+  - Restart preserves tasks and approvals: PASS.
+    - Every command is a new process.
+    - The delivery approval written by one process is used by a later one.
+    - Tasks, claimed state, decisions and delivery records are read back by new processes.
+  - Spec Kit fixtures round trip, with no destructive overwrite: PASS.
+    - `init` keeps an existing constitution byte for byte. A second `init` keeps all three files, including the hand-approved spec.
+    - Import gives 2 created, then 0 created and 2 unchanged.
+    - `check T001` changes exactly one box. A stale revision gives `version_conflict`.
+    - A missing `specify` CLI is reported with exit 3 and is not needed.
+  - Setup docs: PASS (`docs/setup/local-standalone.md`).
+- Limitations:
+  - PostgreSQL profile: pending (the CLI refuses `DATABASE_URL`).
+  - The Spec Kit CLI's own workflows are not exercised, because it is not installed here.
+  - There is no UI path for answering yet.
+  - Identities are free text.
+  - Each card's evidence lists its own limits.
+- Next ID (only if PASS): P03-01a

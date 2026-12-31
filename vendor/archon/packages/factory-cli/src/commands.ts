@@ -1,0 +1,926 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import {
+  LocalDeliveryAdapter,
+  LocalKnowledgeProvider,
+  LocalNotificationAdapter,
+  LocalTaskSource,
+  checkSpecKitCli,
+  discoverSpecKitFeature,
+  importLocalTasks,
+  importSpecKitFeature,
+  initSpecKitFeature,
+  readSpecKitLock,
+  setSpecKitChecks,
+  syncSpecKitStatus,
+} from '@archon/factory-adapters';
+import {
+  type DecisionRequest,
+  FactoryError,
+  type KnowledgeDocument,
+  type Project,
+  type Task,
+  decisionStatusSchema,
+  decisionTypeSchema,
+  newId,
+  prioritySchema,
+  riskSchema,
+  taskStatusSchema,
+  taskTypeSchema,
+} from '@archon/factory-contracts';
+import {
+  type FactoryDb,
+  LocalArtifactStore,
+  artifactRepository,
+  claimService,
+  createWorkspace,
+  decisionRepository,
+  deliveryRepository,
+  getWorkspace,
+  knowledgeApprovalRepository,
+  latestRunId,
+  notificationRepository,
+  projectRepository,
+  taskRepository,
+} from '@archon/factory-store';
+
+/**
+ * `owf` factory commands over one OWF home. `runFactoryCli(argv, env)` returns
+ * the exit code and writes its output through `env.out` (stdout) and `env.err`.
+ * Exit codes: 0 ok, 1 refused by the domain (typed error), 2 usage error.
+ */
+
+export interface CliEnv {
+  db: FactoryDb;
+  /** The OWF home (ARCHON_HOME); the current workspace is recorded in it. */
+  home: string;
+  out: (line: string) => void;
+  err: (line: string) => void;
+  clock?: () => Date;
+  /** The Spec Kit pin (default: the repository's integrations/spec-kit/spec-kit.lock.json). */
+  specKitLock?: string;
+}
+
+export const FACTORY_COMMANDS = [
+  'init',
+  'project',
+  'task',
+  'epic',
+  'import',
+  'decision',
+  'knowledge',
+  'delivery',
+  'notifications',
+  'speckit',
+] as const;
+
+const USAGE = `Usage: owf <command> [options] [--json]
+
+  owf init [--name <workspace>]                     create the local workspace (once per OWF home)
+  owf project create --name <n> [--kind code|content] [--source-ref <ref>]
+  owf project list
+  owf project get <name>
+  owf task create --project <name> --title <t> [--type feature] [--priority p2] [--risk low]
+                  [--criterion <text>]... [--depends-on <externalId>]... [--ready] [--idem <key>]
+  owf task list --project <name> [--status <S>]
+  owf task get <externalId>
+  owf task claim <externalId> --owner <worker> [--lease-ms 600000]
+  owf task update <externalId> --version <n> [--title <t>] [--priority <p>] [--risk <r>] [--status <S>]
+  owf task attach <externalId> <file> [--type <artifact type>] [--mime <type>]   (needs a run: claim first)
+  owf task artifacts <externalId>
+  owf import <file.yaml|file.md> --project <name>      stable ids; re-import updates, never duplicates
+  owf decision request <externalId> --question <q> [--type clarification] [--option id=label]...
+                       [--recommendation <r>] [--consequence <c>]
+  owf decision list [--task <externalId>] [--status open|answered]
+  owf decision answer <decisionId> --answer <a> --version <n> [--by <who>]
+  owf knowledge search <query> --project <name> [--category <c>]... [--limit 10] [--all] [--dir <folder>]
+  owf knowledge get <id> --project <name> [--version <v>] [--dir <folder>]
+  owf knowledge versions <id> --project <name> [--dir <folder>]
+  owf knowledge propose --project <name> --category <c> --title <t> (--body <text> | --file <path>)
+                       --author <who> [--source-ref <ref>]          (lands as proposed, never approved)
+  owf knowledge approve <id> --version <v> --by <who> --project <name> [--reason <r>]
+  owf knowledge reject <id> --version <v> --by <who> --reason <r> --project <name>
+  owf knowledge policies --project <name>     mandatory policies, in full (refuses if one cannot load)
+                       (knowledge folder defaults to <OWF home>/knowledge; --all includes unapproved)
+  owf delivery manifest <externalId>                  what would be delivered, and its digest
+  owf delivery approve <externalId> --digest <d> --by <who>
+  owf delivery deliver <externalId> --digest <d> --target folder:<dir>|patch:<file>|branch:<repo>#<name>
+  owf delivery list <externalId>
+  owf notifications
+  owf speckit discover --feature <specs/NNN-name> [--worktree <dir>]     read a feature's artifacts
+  owf speckit import --feature <specs/NNN-name> --project <name> [--worktree <dir>]
+                       (only an Approved spec; stable ids; checked tasks are not imported as done)
+  owf speckit status [--bin <specify>]                is the pinned CLI installed? (never installs)
+  owf speckit init --feature <specs/NNN-name> --title <t> --summary <s> [--requirement <r>]... [--worktree <dir>]
+                       (creates only missing files; the spec is a PO draft)
+  owf speckit check <T###> --feature <dir> --revision <sha> [--undo] [--worktree <dir>]
+  owf speckit sync --feature <dir> --project <name> --revision <sha> [--worktree <dir>]
+                       (marks [x] for tasks OWF finished; a changed tasks.md is a version_conflict)
+  owf epic create --project <name> --title <t> [...task create options]
+  owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
+  owf epic children <epicExternalId>`;
+
+class UsageError extends Error {}
+
+const WORKSPACE_FILE = 'owf-workspace.json';
+
+function readWorkspaceId(home: string): string {
+  const file = join(home, WORKSPACE_FILE);
+  if (!existsSync(file)) throw new UsageError('no workspace yet: run `owf init` first');
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as { workspaceId?: unknown };
+  if (typeof parsed.workspaceId !== 'string')
+    throw new UsageError(`${file} is not a workspace record`);
+  return parsed.workspaceId;
+}
+
+function enumValue<T>(
+  schema: { safeParse(v: unknown): { success: boolean; data?: T } },
+  value: string | undefined,
+  flag: string,
+  fallback: T
+): T {
+  if (value === undefined) return fallback;
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new UsageError(`--${flag}: invalid value ${JSON.stringify(value)}`);
+  return parsed.data as T;
+}
+
+function required(values: Record<string, unknown>, flag: string): string {
+  const v = values[flag];
+  if (typeof v !== 'string' || v.length === 0) throw new UsageError(`--${flag} is required`);
+  return v;
+}
+
+const MIME: Record<string, string> = {
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.json': 'application/json',
+  '.yaml': 'application/yaml',
+  '.yml': 'application/yaml',
+  '.html': 'text/html',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.pdf': 'application/pdf',
+};
+
+function mimeOf(file: string): string {
+  return MIME[extname(file).toLowerCase()] ?? 'application/octet-stream';
+}
+
+function taskLine(t: Task, version?: number): string {
+  return `${t.externalId}\t${t.status}\t${t.priority}\t${t.type}\t${t.title}${version !== undefined ? `\tv${version}` : ''}`;
+}
+
+export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number> {
+  const json = argv.includes('--json');
+  const print = (human: string[] | string, data: unknown) => {
+    if (json) env.out(JSON.stringify(data));
+    else for (const line of Array.isArray(human) ? human : [human]) env.out(line);
+  };
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        json: { type: 'boolean' },
+        name: { type: 'string' },
+        kind: { type: 'string' },
+        'source-ref': { type: 'string' },
+        project: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        type: { type: 'string' },
+        priority: { type: 'string' },
+        risk: { type: 'string' },
+        status: { type: 'string' },
+        criterion: { type: 'string', multiple: true },
+        'depends-on': { type: 'string', multiple: true },
+        ready: { type: 'boolean' },
+        idem: { type: 'string' },
+        owner: { type: 'string' },
+        'lease-ms': { type: 'string' },
+        version: { type: 'string' },
+        question: { type: 'string' },
+        option: { type: 'string', multiple: true },
+        recommendation: { type: 'string' },
+        consequence: { type: 'string' },
+        task: { type: 'string' },
+        answer: { type: 'string' },
+        by: { type: 'string' },
+        mime: { type: 'string' },
+        body: { type: 'string' },
+        file: { type: 'string' },
+        author: { type: 'string' },
+        reason: { type: 'string' },
+        digest: { type: 'string' },
+        target: { type: 'string' },
+        worktree: { type: 'string' },
+        feature: { type: 'string' },
+        bin: { type: 'string' },
+        summary: { type: 'string' },
+        requirement: { type: 'string', multiple: true },
+        revision: { type: 'string' },
+        undo: { type: 'boolean' },
+        category: { type: 'string', multiple: true },
+        limit: { type: 'string' },
+        all: { type: 'boolean' },
+        dir: { type: 'string' },
+      },
+    });
+    const [command, sub, arg] = positionals;
+    const now = () => (env.clock ?? (() => new Date()))();
+
+    if (command === 'init') {
+      const file = join(env.home, WORKSPACE_FILE);
+      if (existsSync(file)) {
+        const id = readWorkspaceId(env.home);
+        const ws = await getWorkspace(env.db, id);
+        print(`workspace ${ws?.name ?? '?'} (${id}) already initialized`, {
+          workspaceId: id,
+          name: ws?.name,
+          created: false,
+        });
+        return 0;
+      }
+      const ws = await createWorkspace(env.db, {
+        schemaVersion: 1,
+        id: newId(),
+        name: (values.name as string | undefined) ?? 'local',
+        integrationConfigRefs: [],
+        policies: {},
+        createdAt: now().toISOString(),
+      });
+      writeFileSync(file, `${JSON.stringify({ workspaceId: ws.id, name: ws.name }, null, 2)}\n`);
+      print(`workspace ${ws.name} (${ws.id}) created`, {
+        workspaceId: ws.id,
+        name: ws.name,
+        created: true,
+      });
+      return 0;
+    }
+
+    if (!FACTORY_COMMANDS.includes(command as (typeof FACTORY_COMMANDS)[number]))
+      throw new UsageError(`unknown command ${command ?? ''}`.trim());
+    const workspaceId = readWorkspaceId(env.home);
+    const projects = projectRepository(env.db, workspaceId);
+    const tasks = taskRepository(env.db, workspaceId);
+    const local = new LocalTaskSource(env.db, workspaceId, { clock: env.clock });
+    const projectByName = async (name: string): Promise<Project> => {
+      const found = (await projects.list()).find(p => p.name === name);
+      if (!found) throw new FactoryError('not_found', `no project named ${name}`);
+      return found;
+    };
+    const taskByExternal = async (externalId: string | undefined) => {
+      if (!externalId) throw new UsageError('a task external id is required');
+      const found = await tasks.getByExternalId('local', externalId);
+      if (!found) throw new FactoryError('not_found', `no local task ${externalId}`);
+      return found;
+    };
+
+    if (command === 'project') {
+      if (sub === 'create') {
+        const kind = (values.kind as string | undefined) ?? 'code';
+        if (kind !== 'code' && kind !== 'content')
+          throw new UsageError('--kind is code or content');
+        const name = required(values, 'name');
+        const project = await projects.create({
+          schemaVersion: 1,
+          id: newId(),
+          workspaceId,
+          name,
+          sourceRef: (values['source-ref'] as string | undefined) ?? `local:${name}`,
+          repositoryRefs: [],
+          knowledgeRefs: [],
+          workflowProfile: kind === 'code' ? 'engineering' : 'content',
+          priorityWeight: 0,
+          maxActiveTasks: 1,
+          enabled: true,
+          privacyPolicy: 'local_only',
+        });
+        print(`project ${project.name} (${project.workflowProfile}) created`, project);
+        return 0;
+      }
+      if (sub === 'list') {
+        const list = await projects.list();
+        print(
+          list.map(p => `${p.name}\t${p.workflowProfile}\t${p.sourceRef}`),
+          list
+        );
+        return 0;
+      }
+      if (sub === 'get') {
+        const p = await projectByName(arg ?? required(values, 'name'));
+        print([`${p.name}\t${p.workflowProfile}\t${p.sourceRef}\t${p.privacyPolicy}`], p);
+        return 0;
+      }
+      throw new UsageError('project create|list|get');
+    }
+
+    const createFromFlags = async (type: Task['type']) => {
+      const title = required(values, 'title');
+      const priority = enumValue(
+        prioritySchema,
+        values.priority as string | undefined,
+        'priority',
+        'p2'
+      );
+      const risk = enumValue(riskSchema, values.risk as string | undefined, 'risk', 'low');
+      const project = await projectByName(required(values, 'project'));
+      const dependencies: string[] = [];
+      for (const dep of (values['depends-on'] as string[] | undefined) ?? [])
+        dependencies.push((await taskByExternal(dep)).task.id);
+      const ref = await local.createTask(
+        project.id,
+        {
+          title,
+          description: (values.description as string | undefined) ?? '',
+          type,
+          priority,
+          risk,
+          acceptanceCriteria: (values.criterion as string[] | undefined) ?? [],
+          dependencies,
+          status: values.ready ? 'READY' : 'DISCOVERED',
+        },
+        (values.idem as string | undefined) ?? `cli-${newId()}`
+      );
+      const created = await taskByExternal(ref.externalId);
+      print(`created ${taskLine(created.task, created.version)}`, {
+        ...created.task,
+        version: created.version,
+      });
+      return 0;
+    };
+
+    if (command === 'task') {
+      if (sub === 'create')
+        return await createFromFlags(
+          enumValue(taskTypeSchema, values.type as string | undefined, 'type', 'feature')
+        );
+      if (sub === 'list') {
+        const project = await projectByName(required(values, 'project'));
+        const status =
+          values.status === undefined
+            ? undefined
+            : enumValue(taskStatusSchema, values.status as string, 'status', 'READY');
+        const list = await tasks.listByProject(project.id, status ? { status } : {});
+        print(
+          list.map(v => taskLine(v.task, v.version)),
+          list.map(v => ({ ...v.task, version: v.version }))
+        );
+        return 0;
+      }
+      if (sub === 'get') {
+        const found = await taskByExternal(arg);
+        print(
+          [
+            taskLine(found.task, found.version),
+            ...found.task.acceptanceCriteria.map(c => `  - ${c}`),
+          ],
+          { ...found.task, version: found.version }
+        );
+        return 0;
+      }
+      if (sub === 'claim') {
+        const found = await taskByExternal(arg);
+        const leaseMs = Number.parseInt((values['lease-ms'] as string | undefined) ?? '600000', 10);
+        const claim = await claimService(env.db, workspaceId, { clock: env.clock }).claim({
+          taskId: found.task.id,
+          owner: required(values, 'owner'),
+          expectedVersion: found.version,
+          leaseMs,
+          workflowVersion: 'local@1',
+          contextSnapshotId: newId(),
+        });
+        print(
+          `claimed ${arg} run ${claim.runId} fence ${claim.fencingToken} until ${claim.expiresAt}`,
+          claim
+        );
+        return 0;
+      }
+      if (sub === 'update') {
+        const found = await taskByExternal(arg);
+        const version = required(values, 'version');
+        const patch: Record<string, unknown> = {};
+        if (values.title !== undefined) patch.title = values.title;
+        if (values.description !== undefined) patch.description = values.description;
+        if (values.priority !== undefined)
+          patch.priority = enumValue(prioritySchema, values.priority as string, 'priority', 'p2');
+        if (values.risk !== undefined)
+          patch.risk = enumValue(riskSchema, values.risk as string, 'risk', 'low');
+        if (values.status !== undefined)
+          patch.status = enumValue(taskStatusSchema, values.status as string, 'status', 'READY');
+        if (Object.keys(patch).length === 0) throw new UsageError('nothing to update');
+        const updated = await local.updateTask(
+          { source: 'local', externalId: found.task.externalId },
+          patch,
+          version,
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        const after = await taskByExternal(updated.externalId);
+        print(`updated ${taskLine(after.task, after.version)}`, {
+          ...after.task,
+          version: after.version,
+        });
+        return 0;
+      }
+      if (sub === 'attach') {
+        const file = positionals[3];
+        if (!file) throw new UsageError('task attach <externalId> <file>');
+        const found = await taskByExternal(arg);
+        const runId = await latestRunId(env.db, workspaceId, found.task.id);
+        if (!runId)
+          throw new FactoryError('invalid_transition', `${arg} has no run yet; claim it first`);
+        const bytes = readFileSync(resolve(file));
+        const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+          maxBytes: 100 * 1024 * 1024,
+        });
+        const artifact = await artifactRepository(env.db, store, workspaceId, {
+          clock: env.clock,
+        }).save({
+          projectId: found.task.projectId,
+          taskId: found.task.id,
+          runId,
+          type: (values.type as string | undefined) ?? 'attachment',
+          name: basename(file),
+          mime: (values.mime as string | undefined) ?? mimeOf(file),
+          sensitivity: 'internal',
+          createdBy: 'cli',
+          retentionPolicy: 'forever',
+          bytes,
+        });
+        const ref = await local.attachArtifact(
+          { source: 'local', externalId: found.task.externalId },
+          {
+            artifactId: artifact.id,
+            name: artifact.name,
+            mime: artifact.mime,
+            sha256: artifact.sha256,
+            size: artifact.size,
+          },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        print(
+          `attached ${artifact.name} (${artifact.size} bytes, sha256 ${artifact.sha256}) as ${ref.externalId}`,
+          {
+            ...artifact,
+            ref,
+          }
+        );
+        return 0;
+      }
+      if (sub === 'artifacts') {
+        const found = await taskByExternal(arg);
+        const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+          maxBytes: 100 * 1024 * 1024,
+        });
+        const list = await artifactRepository(env.db, store, workspaceId).listByTask(found.task.id);
+        print(
+          list.map(a => `${a.id}\t${a.type}\t${a.name}\t${a.size}\t${a.sha256}`),
+          list
+        );
+        return 0;
+      }
+      throw new UsageError('task create|list|get|claim|update|attach|artifacts');
+    }
+
+    if (command === 'epic') {
+      if (sub === 'create') return await createFromFlags('epic');
+      if (sub === 'add') {
+        const epic = await taskByExternal(arg);
+        const ref = await local.createChildTask(
+          { source: 'local', externalId: epic.task.externalId },
+          {
+            title: required(values, 'title'),
+            description: (values.description as string | undefined) ?? '',
+            type: enumValue(taskTypeSchema, values.type as string | undefined, 'type', 'feature'),
+            priority: enumValue(
+              prioritySchema,
+              values.priority as string | undefined,
+              'priority',
+              'p2'
+            ),
+            risk: enumValue(riskSchema, values.risk as string | undefined, 'risk', 'low'),
+            acceptanceCriteria: (values.criterion as string[] | undefined) ?? [],
+          },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        const child = await taskByExternal(ref.externalId);
+        print(`added ${taskLine(child.task, child.version)}`, {
+          ...child.task,
+          version: child.version,
+        });
+        return 0;
+      }
+      if (sub === 'children') {
+        const epic = await taskByExternal(arg);
+        const children = await local.listChildren({
+          source: 'local',
+          externalId: epic.task.externalId,
+        });
+        print(
+          children.map(c => taskLine(c)),
+          children
+        );
+        return 0;
+      }
+      throw new UsageError('epic create|add|children');
+    }
+
+    if (command === 'import') {
+      const file = sub;
+      if (!file) throw new UsageError('import <file> --project <name>');
+      const projectName = required(values, 'project');
+      const text = readFileSync(resolve(file), 'utf8');
+      const project = await projectByName(projectName);
+      const report = await importLocalTasks(env.db, local, workspaceId, project.id, file, text, {
+        clock: env.clock,
+      });
+      print(
+        [
+          `imported ${file}: ${report.created.length} created, ${report.updated.length} updated, ${report.unchanged.length} unchanged, ${report.skipped.length} skipped`,
+          ...report.skipped.map(s => `  skipped ${s.externalId}: ${s.reason}`),
+        ],
+        report
+      );
+      return 0;
+    }
+
+    if (command === 'knowledge') {
+      const KNOWLEDGE_SUBS = [
+        'search',
+        'get',
+        'versions',
+        'propose',
+        'approve',
+        'reject',
+        'policies',
+      ];
+      if (!KNOWLEDGE_SUBS.includes(sub ?? ''))
+        throw new UsageError(`knowledge ${KNOWLEDGE_SUBS.join('|')}`);
+      if (!arg && sub !== 'propose' && sub !== 'policies')
+        throw new UsageError(`knowledge ${sub} needs ${sub === 'search' ? 'a query' : 'an id'}`);
+      const decidedBy = sub === 'approve' || sub === 'reject' ? required(values, 'by') : '';
+      const decidedVersion =
+        sub === 'approve' || sub === 'reject' ? required(values, 'version') : '';
+      const reason =
+        sub === 'reject' ? required(values, 'reason') : (values.reason as string | undefined);
+      const limit = values.limit === undefined ? 10 : Number.parseInt(values.limit as string, 10);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+        throw new UsageError('--limit must be 1..100');
+      const project = await projectByName(required(values, 'project'));
+      const knowledge = new LocalKnowledgeProvider(
+        resolve((values.dir as string | undefined) ?? join(env.home, 'knowledge')),
+        {
+          workspaceId,
+          projects: await projects.list(),
+          clock: env.clock,
+          approvals: knowledgeApprovalRepository(env.db, workspaceId, { clock: env.clock }),
+        }
+      );
+      const docLine = (d: KnowledgeDocument) =>
+        `${d.id}@${d.version}\t${d.status}\t${d.category}\t${d.title}\t${d.sourceRef}`;
+      const scope = { workspaceId, projectId: project.id };
+      const warn = () => {
+        for (const p of knowledge.problems()) env.err(`owf: skipped ${p}`);
+      };
+      if (sub === 'search') {
+        const hits = await knowledge.search(scope, arg, {
+          ...(values.category ? { categories: values.category as string[] } : {}),
+          approvedOnly: !values.all,
+          limit,
+        });
+        warn();
+        print(
+          hits.map(
+            h =>
+              `${h.score.toFixed(4)}\t${h.document.id}@${h.document.version}\t${h.document.status}\t${h.document.category}\t${h.document.title}\t${h.document.sourceRef}`
+          ),
+          hits
+        );
+        return 0;
+      }
+      if (sub === 'get') {
+        const doc = await knowledge.get(scope, arg, values.version as string | undefined);
+        warn();
+        print(
+          [
+            `${doc.id}@${doc.version}\t${doc.status}\t${doc.category}\t${doc.title}\t${doc.sourceRef}`,
+            '',
+            doc.body,
+          ],
+          doc
+        );
+        return 0;
+      }
+      if (sub === 'propose') {
+        const categories = (values.category as string[] | undefined) ?? [];
+        if (categories.length !== 1) throw new UsageError('knowledge propose needs one --category');
+        const body =
+          values.file !== undefined
+            ? readFileSync(resolve(values.file as string), 'utf8')
+            : required(values, 'body');
+        const candidate = {
+          category: categories[0] as string,
+          title: required(values, 'title'),
+          body,
+          sourceRef: (values['source-ref'] as string | undefined) ?? 'cli',
+          author: required(values, 'author'),
+        };
+        // Without --idem the same proposal maps to the same key, so a repeat never duplicates.
+        const idem =
+          (values.idem as string | undefined) ??
+          `cli-${createHash('sha256').update(JSON.stringify(candidate)).digest('hex').slice(0, 32)}`;
+        const ref = await knowledge.propose(scope, candidate, idem);
+        const doc = await knowledge.get(scope, ref.externalId, ref.version);
+        warn();
+        print(`proposed ${docLine(doc)}`, doc);
+        return 0;
+      }
+      if (sub === 'approve' || sub === 'reject') {
+        const id = arg as string;
+        const doc =
+          sub === 'approve'
+            ? await knowledge.approve(scope, id, decidedVersion, {
+                decidedBy,
+                ...(reason ? { reason } : {}),
+              })
+            : await knowledge.reject(scope, id, decidedVersion, {
+                decidedBy,
+                reason: reason ?? '',
+              });
+        warn();
+        print(`${sub === 'approve' ? 'approved' : 'rejected'} ${docLine(doc)}`, doc);
+        return 0;
+      }
+      if (sub === 'policies') {
+        const list = await knowledge.mandatoryPolicies(scope);
+        warn();
+        print(
+          list.flatMap(d => [`== ${d.id}@${d.version} ${d.title} (${d.sourceRef})`, d.body, '']),
+          list
+        );
+        return 0;
+      }
+      const versions = await knowledge.versions(scope, arg as string);
+      warn();
+      if (versions.length === 0)
+        throw new FactoryError('not_found', `no knowledge ${arg} in this scope`);
+      print(
+        versions.map(
+          d => `${d.id}@${d.version}\t${d.status}\t${d.contentHash.slice(0, 12)}\t${d.sourceRef}`
+        ),
+        versions
+      );
+      return 0;
+    }
+
+    if (command === 'speckit') {
+      if (sub === 'status') {
+        const lock = readSpecKitLock(
+          env.specKitLock ??
+            resolve(import.meta.dir, '../../../../../integrations/spec-kit/spec-kit.lock.json')
+        );
+        const st = await checkSpecKitCli(lock, {
+          ...(values.bin ? { bin: values.bin as string } : {}),
+        });
+        print(
+          st.status === 'ok'
+            ? [`ok spec-kit ${st.found}`]
+            : [
+                `${st.status === 'missing' ? 'MISSING' : 'WRONG'} spec-kit: pinned ${st.pinned}${st.found ? `, found ${st.found}` : ''}`,
+                `install: ${st.install}`,
+                'discover and import still work: they read the feature files directly',
+              ],
+          st
+        );
+        return st.status === 'ok' ? 0 : st.status === 'missing' ? 3 : 4;
+      }
+      if (!['discover', 'import', 'init', 'check', 'sync'].includes(sub ?? ''))
+        throw new UsageError('speckit discover|import|init|check|sync|status');
+      const featurePath = required(values, 'feature');
+      const worktree = resolve((values.worktree as string | undefined) ?? '.');
+      if (sub === 'init') {
+        const report = initSpecKitFeature(worktree, featurePath, {
+          title: required(values, 'title'),
+          summary: required(values, 'summary'),
+          requirements: (values.requirement as string[] | undefined) ?? [],
+          date: now().toISOString().slice(0, 10),
+        });
+        print(
+          [
+            ...report.created.map(f => `created ${f}`),
+            ...report.kept.map(f => `kept ${f} (already there, not touched)`),
+          ],
+          report
+        );
+        return 0;
+      }
+      if (sub === 'check') {
+        const revision = required(values, 'revision');
+        if (!arg || !/^T\d{3,}$/.test(arg)) throw new UsageError('speckit check <T###>');
+        const result = setSpecKitChecks(
+          discoverSpecKitFeature(worktree, featurePath),
+          { [arg]: !values.undo },
+          revision
+        );
+        print(
+          `${result.changed.length ? `${values.undo ? 'unchecked' : 'checked'} ${arg}` : `${arg} unchanged`}; revision ${result.revision}`,
+          result
+        );
+        return 0;
+      }
+      if (sub === 'sync') {
+        const revision = required(values, 'revision');
+        const project = await projectByName(required(values, 'project'));
+        const report = await syncSpecKitStatus(
+          env.db,
+          workspaceId,
+          project.id,
+          worktree,
+          featurePath,
+          revision
+        );
+        print(
+          [
+            `checked ${report.checked.length ? report.checked.join(', ') : 'nothing'}; revision ${report.revision}`,
+            ...report.checkedButNotDone.map(
+              t => `  ${t} is checked in tasks.md but not done in OWF (left as is)`
+            ),
+          ],
+          report
+        );
+        return 0;
+      }
+      const projectName = sub === 'import' ? required(values, 'project') : '';
+      const feature = discoverSpecKitFeature(worktree, featurePath);
+      if (sub === 'discover') {
+        print(
+          [
+            `${feature.feature}\t${feature.spec.title}\tstatus ${feature.spec.status}`,
+            `constitution: ${feature.constitution ? 'yes' : 'no'}  plan: ${feature.plan ? 'yes' : 'no'}  tasks: ${feature.tasks ? `${feature.tasks.items.length} (${feature.tasks.items.filter(t => t.done).length} checked)` : 'no'}`,
+            ...(feature.tasks ? [`revision ${feature.tasks.sha256}`] : []),
+            ...feature.checklists.map(c => `checklist ${c.path}: ${c.done}/${c.total}`),
+            ...(feature.tasks?.items ?? []).map(
+              t =>
+                `  [${t.done ? 'x' : ' '}] ${t.id}${t.parallel ? ' [P]' : ''}${t.story ? ` [${t.story}]` : ''} ${t.description}`
+            ),
+          ],
+          feature
+        );
+        return 0;
+      }
+      const project = await projectByName(projectName);
+      const report = await importSpecKitFeature(env.db, local, workspaceId, project.id, feature, {
+        clock: env.clock,
+      });
+      print(
+        [
+          `imported ${feature.feature}: ${report.created.length} created, ${report.updated.length} updated, ${report.unchanged.length} unchanged, ${report.skipped.length} skipped`,
+          ...report.skipped.map(sk => `  skipped ${sk.externalId}: ${sk.reason}`),
+        ],
+        report
+      );
+      return 0;
+    }
+
+    if (command === 'notifications') {
+      const list = await notificationRepository(env.db, workspaceId).list();
+      print(
+        list.map(n => `${n.createdAt}\t${n.recipient}\t${n.subject}`),
+        list
+      );
+      return 0;
+    }
+
+    if (command === 'delivery') {
+      if (!['manifest', 'approve', 'deliver', 'list'].includes(sub ?? ''))
+        throw new UsageError('delivery manifest|approve|deliver|list');
+      const digest = sub === 'approve' || sub === 'deliver' ? required(values, 'digest') : '';
+      const by = sub === 'approve' ? required(values, 'by') : '';
+      const target = sub === 'deliver' ? required(values, 'target') : '';
+      const found = await taskByExternal(arg);
+      const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+        maxBytes: 100 * 1024 * 1024,
+      });
+      const deliveries = deliveryRepository(env.db, workspaceId, { clock: env.clock });
+      const adapter = new LocalDeliveryAdapter(env.db, workspaceId, {
+        store,
+        notifier: new LocalNotificationAdapter(env.db, workspaceId, { clock: env.clock }),
+        clock: env.clock,
+      });
+      if (sub === 'manifest') {
+        const { manifest, digest: d } = await adapter.manifest(found.task.id);
+        print(
+          [`digest ${d}`, ...manifest.artifacts.map(a => `  ${a.name}\t${a.size}\t${a.sha256}`)],
+          { digest: d, manifest }
+        );
+        return 0;
+      }
+      if (sub === 'approve') {
+        const approval = await deliveries.approve(found.task.id, digest, by);
+        print(`approved ${digest} for ${arg} by ${approval.decidedBy}`, approval);
+        return 0;
+      }
+      if (sub === 'deliver') {
+        const { manifest } = await adapter.manifest(found.task.id);
+        const receipt = await adapter.deliver(
+          { taskId: found.task.id, target, artifacts: manifest.artifacts, digest },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        print(`delivered ${arg} to ${receipt.location}`, receipt);
+        return 0;
+      }
+      const list = await deliveries.listByTask(found.task.id);
+      print(
+        list.map(d => `${d.createdAt}\t${d.digest.slice(0, 12)}\t${d.location}`),
+        list
+      );
+      return 0;
+    }
+
+    if (command === 'decision') {
+      const decisions = decisionRepository(env.db, workspaceId, { clock: env.clock });
+      const line = (d: DecisionRequest) =>
+        `${d.id}\t${d.status}\tv${d.decisionVersion}\t${d.type}\t${d.question}${d.answer !== undefined ? `\t=> ${d.answer}` : ''}`;
+      if (sub === 'request') {
+        const question = required(values, 'question');
+        const type = enumValue(
+          decisionTypeSchema,
+          values.type as string | undefined,
+          'type',
+          'clarification'
+        );
+        const options = ((values.option as string[] | undefined) ?? []).map(o => {
+          const eq = o.indexOf('=');
+          if (eq <= 0 || eq === o.length - 1)
+            throw new UsageError(`--option ${o}: expected id=label`);
+          return { id: o.slice(0, eq), label: o.slice(eq + 1) };
+        });
+        const found = await taskByExternal(arg);
+        await local.requestDecision(
+          { source: 'local', externalId: found.task.externalId },
+          {
+            type,
+            question,
+            options,
+            recommendation: (values.recommendation as string | undefined) ?? '',
+            consequence: (values.consequence as string | undefined) ?? '',
+          },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        const asked = (await decisions.list({ taskId: found.task.id })).at(-1) as DecisionRequest;
+        print(`asked ${line(asked)}`, asked);
+        return 0;
+      }
+      if (sub === 'list') {
+        const status =
+          values.status === undefined
+            ? undefined
+            : enumValue(decisionStatusSchema, values.status as string, 'status', 'open');
+        const taskId = values.task
+          ? (await taskByExternal(values.task as string)).task.id
+          : undefined;
+        const list = await decisions.list({
+          ...(taskId ? { taskId } : {}),
+          ...(status ? { status } : {}),
+        });
+        print(list.map(line), list);
+        return 0;
+      }
+      if (sub === 'answer') {
+        if (!arg) throw new UsageError('decision answer <decisionId> --answer <a> --version <n>');
+        const answer = required(values, 'answer');
+        const version = Number.parseInt(required(values, 'version'), 10);
+        if (!Number.isInteger(version) || version < 1)
+          throw new UsageError('--version must be a positive integer');
+        const answered = await decisions.answer(arg, {
+          answer,
+          resolvedBy: (values.by as string | undefined) ?? 'local-user',
+          expectedVersion: version,
+        });
+        print(`answered ${line(answered)}`, answered);
+        return 0;
+      }
+      throw new UsageError('decision request|list|answer');
+    }
+    throw new UsageError(`unknown command ${command}`);
+  } catch (error) {
+    if (error instanceof FactoryError) {
+      if (json) env.err(JSON.stringify(error.toRecord()));
+      else env.err(`owf: ${error.code}: ${error.message}`);
+      return 1;
+    }
+    if (
+      error instanceof UsageError ||
+      (error as { code?: string }).code?.startsWith('ERR_PARSE_ARGS')
+    ) {
+      env.err(`owf: ${(error as Error).message}`);
+      env.err(USAGE);
+      return 2;
+    }
+    throw error;
+  }
+}

@@ -19,6 +19,7 @@ import {
   type TaskSourceCapabilities,
   type TaskStatus,
   type TaskType,
+  decisionInputSchema,
   taskPatchSchema,
   taskStatusSchema,
   privacyPolicySchema,
@@ -72,7 +73,9 @@ import type { AdapterDefinition } from './registry';
  * Not offered: claims (`atomicClaim` off; Atelier has no claim field and its
  * comments carry no compare-and-set, so a marker would not be atomic; OWF claims
  * locally, architecture §4.3) and children (`epics` off; no parent link).
- * Decisions and attachments arrive in P05-05.
+ * Decisions (P05-05a): a question is a task comment ending in a marker; answers
+ * are later `/owf` comments by configured answerers (see `listDecisions`).
+ * Attachments arrive in P05-05b.
  */
 
 export interface AtelierProjectBinding {
@@ -89,6 +92,8 @@ export interface AtelierProjectBinding {
   includeCompleted?: boolean;
   /** OWF status → Atelier status key of this project. A status not mapped cannot be written. */
   statusMap?: Partial<Record<TaskStatus, string>>;
+  /** Atelier users mentioned on every question of this project, so they are notified. */
+  decisionMentions?: string[];
 }
 
 export interface AtelierTaskSourceOptions {
@@ -98,6 +103,11 @@ export interface AtelierTaskSourceOptions {
   projects: readonly AtelierProjectBinding[];
   /** Tasks per intake page; defaults to 50. Atelier pages are read at 100. */
   pageSize?: number;
+  /**
+   * Atelier user id → OWF principal id of the people whose answers count. Atelier
+   * authenticates who wrote a comment; this list decides whose comment is an answer.
+   */
+  answerers?: Readonly<Record<string, string>>;
   /** Replays writes by idempotency key; defaults to one in memory. Pass a durable one in production. */
   ledger?: IdempotencyLedger;
 }
@@ -106,7 +116,7 @@ export interface AtelierTaskSourceOptions {
 const IMPLEMENTED: TaskSourceCapabilities = {
   atomicClaim: false,
   events: false,
-  decisions: false,
+  decisions: true,
   attachments: false,
   epics: false,
   writeBack: true,
@@ -166,6 +176,94 @@ export function atelierStableId(...parts: string[]): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+/** The question id of one decision request on one task: stable for (workspace, key, task). */
+export function atelierQuestionId(workspaceId: string, idem: string, taskId: string): string {
+  return createHash('sha256')
+    .update(`${workspaceId}\u0000decision\u0000${idem}\u0000${taskId}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+/** The DecisionRequest id `listDecisions` gives the question asked on `taskId` with `idem`. */
+export function atelierDecisionId(workspaceId: string, idem: string, taskId: string): string {
+  return decisionIdFromQid(workspaceId, atelierQuestionId(workspaceId, idem, taskId));
+}
+
+function decisionIdFromQid(workspaceId: string, qid: string): string {
+  return atelierStableId(ATELIER_SOURCE, 'decision', workspaceId, qid);
+}
+
+const DECISION_TYPES = [
+  'clarification',
+  'approval',
+  'choice',
+  'risk_acceptance',
+  'scope_change',
+] as const;
+
+/** Read back a question comment OWF wrote; anything else is not a question. */
+function parseQuestion(body: string):
+  | {
+      qid: string;
+      type: (typeof DECISION_TYPES)[number];
+      question: string;
+      options: { id: string; label: string }[];
+      recommendation: string;
+      consequence: string;
+    }
+  | undefined {
+  const marker = /\[owf-decision:([0-9a-f]{24})\]\s*$/.exec(body.trim());
+  const header = /^OWF needs a decision \(([a-z_]+)\)\./.exec(body.trim());
+  const type = DECISION_TYPES.find(t => t === header?.[1]);
+  if (!marker || !type) return undefined;
+  const lines = body.trim().split('\n').slice(1, -1);
+  const section = (name: string) => lines.findIndex(l => l.startsWith(`${name}:`));
+  const ends = ['Options:', 'Recommendation:', 'Consequence:', 'Answer with'];
+  const until = (from: number) => {
+    let end = lines.length;
+    for (let i = from + 1; i < lines.length; i++) {
+      if (ends.some(e => (lines[i] as string).startsWith(e))) {
+        end = i;
+        break;
+      }
+    }
+    return end;
+  };
+  const q = section('Question');
+  if (q < 0) return undefined;
+  const question = [
+    (lines[q] as string).slice('Question: '.length),
+    ...lines.slice(q + 1, until(q)),
+  ]
+    .join('\n')
+    .trim();
+  const o = section('Options');
+  const options =
+    o < 0
+      ? []
+      : lines
+          .slice(o + 1, until(o))
+          .map(l => /^- ([^:]+): (.+)$/.exec(l))
+          .filter((m): m is RegExpExecArray => m !== null)
+          .map(m => ({ id: m[1] as string, label: m[2] as string }));
+  const single = (name: string) => {
+    const at = section(name);
+    return at < 0
+      ? ''
+      : [(lines[at] as string).slice(name.length + 2), ...lines.slice(at + 1, until(at))]
+          .join('\n')
+          .trim();
+  };
+  return {
+    qid: marker[1] as string,
+    type,
+    question,
+    options,
+    recommendation: single('Recommendation'),
+    consequence: single('Consequence'),
+  };
+}
+
 function toIso(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) {
@@ -193,6 +291,9 @@ export class AtelierTaskSource implements TaskSourceAdapter {
   private readonly cache = new Map<string, AtelierTask>();
   private passCounter = 0;
   private readonly ledger: IdempotencyLedger;
+  private readonly answerers: Readonly<Record<string, string>>;
+  /** Answer comments the last `listDecisions` of each task did not accept, with the reason. */
+  readonly ignoredAnswers = new Map<string, { commentId: string; reason: string }[]>();
   /** Tasks the last pass of each project held back, with the reason. */
   readonly held = new Map<string, { externalId: string; reason: string }[]>();
 
@@ -202,6 +303,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
     this.workspaceId = options.workspaceId;
     this.pageSize = Math.max(1, Math.min(500, options.pageSize ?? 50));
     this.ledger = options.ledger ?? new InMemoryIdempotencyLedger();
+    this.answerers = options.answerers ?? {};
     this.bindings = new Map();
     this.byAtelierId = new Map();
     for (const binding of options.projects) {
@@ -447,12 +549,171 @@ export class AtelierTaskSource implements TaskSourceAdapter {
   createChildTask(_epic: SourceRef, _input: NewTaskInput, _idem: string): Promise<SourceRef> {
     return this.notYet('epics');
   }
-  requestDecision(_ref: SourceRef, _input: DecisionInput, _idem: string): Promise<SourceRef> {
-    return this.notYet('decisions');
+  /**
+   * Ask on the task as a comment (P05-05a). The comment is readable by people and
+   * ends with a marker naming the question; mentions notify the binding's people.
+   */
+  async requestDecision(ref: SourceRef, input: DecisionInput, idem: string): Promise<SourceRef> {
+    const parsed = decisionInputSchema.parse(input);
+    return this.ledger.run(`atelier:decision:${ref.externalId}`, idem, parsed, async () => {
+      const { task, binding } = await this.scopedTask(ref);
+      const qid = atelierQuestionId(this.workspaceId, idem, task._id);
+      const lines = [
+        `OWF needs a decision (${parsed.type}).`,
+        `Question: ${parsed.question}`,
+        ...(parsed.options.length > 0
+          ? ['Options:', ...parsed.options.map(o => `- ${o.id}: ${o.label}`)]
+          : []),
+        ...(parsed.recommendation ? [`Recommendation: ${parsed.recommendation}`] : []),
+        ...(parsed.consequence ? [`Consequence: ${parsed.consequence}`] : []),
+        `Answer with a comment that starts with "/owf " and ${
+          parsed.options.length > 0 ? 'an option id' : 'your answer'
+        }; to answer this question when several are open, start with "/owf #${qid.slice(0, 8)} ".`,
+        `[owf-decision:${qid}]`,
+      ];
+      const created = parse(
+        z.looseObject({ id: z.string() }),
+        await this.client.callTool('atelier_comments_create', {
+          targetType: 'task',
+          targetId: task._id,
+          projectId: task.projectId,
+          body: lines.join('\n'),
+          ...(binding.decisionMentions?.length ? { mentions: binding.decisionMentions } : {}),
+          idempotencyKey: `owf-${qid}`,
+        }),
+        'created comment'
+      );
+      return { source: ATELIER_SOURCE, externalId: created.id, version: qid };
+    });
   }
-  listDecisions(_ref: SourceRef, _cursor?: string): Promise<Page<DecisionRequest>> {
-    return this.notYet('decisions');
+
+  /**
+   * The task's questions with their answers. An answer is a later comment that
+   * starts with `/owf `, written by a configured answerer (never by OWF's own
+   * user); it answers the question it names with `#<id>`, otherwise the latest
+   * question still open before it. With options, it must name an option id or
+   * label. Comments that do not qualify are listed in `ignoredAnswers`.
+   */
+  async listDecisions(ref: SourceRef, _cursor?: string): Promise<Page<DecisionRequest>> {
+    const { task } = await this.scopedTask(ref);
+    const listed = parse(
+      z.object({
+        comments: z.array(
+          z.looseObject({
+            id: z.string(),
+            authorId: z.string(),
+            body: z.string(),
+            createdAt: z.string(),
+          })
+        ),
+      }),
+      await this.client.callTool('atelier_comments_list', {
+        targetType: 'task',
+        targetId: task._id,
+        projectId: task.projectId,
+        limit: 500,
+      }),
+      'comment list'
+    );
+    const agent = this.session.identity.userId;
+    const org = this.session.identity.organizationId;
+    const questions: { qid: string; commentId: string; decision: DecisionRequest }[] = [];
+    const ignored: { commentId: string; reason: string }[] = [];
+    for (const comment of listed.comments) {
+      if (comment.authorId === agent) {
+        const question = parseQuestion(comment.body);
+        if (!question) continue;
+        questions.push({
+          qid: question.qid,
+          commentId: comment.id,
+          decision: {
+            schemaVersion: 1,
+            id: decisionIdFromQid(this.workspaceId, question.qid),
+            taskId: atelierStableId(ATELIER_SOURCE, this.workspaceId, org, task._id),
+            // The source does not know OWF's run; the inbox keeps the real one.
+            runId: atelierStableId(ATELIER_SOURCE, 'run', this.workspaceId, question.qid),
+            type: question.type,
+            question: question.question,
+            options: question.options,
+            recommendation: question.recommendation,
+            consequence: question.consequence,
+            blockingScope: 'task',
+            status: 'open',
+            decisionVersion: 1,
+            evidenceRefs: [`atelier:comment:${comment.id}`],
+          },
+        });
+        continue;
+      }
+      const text = comment.body.trim();
+      if (!/^\/owf\s/i.test(text)) continue;
+      const principal = Object.hasOwn(this.answerers, comment.authorId)
+        ? this.answerers[comment.authorId]
+        : undefined;
+      if (!principal) {
+        ignored.push({ commentId: comment.id, reason: 'not an answerer' });
+        continue;
+      }
+      let rest = text.replace(/^\/owf\s+/i, '');
+      const named = /^#([0-9a-f]{6,24})\s+/i.exec(rest);
+      const open = questions.filter(q => q.decision.status === 'open');
+      const target = named
+        ? open.find(q => q.qid.startsWith((named[1] as string).toLowerCase()))
+        : open.at(-1);
+      if (named) rest = rest.slice(named[0].length);
+      if (!target) {
+        ignored.push({ commentId: comment.id, reason: 'no open question to answer' });
+        continue;
+      }
+      let answer = rest.trim();
+      const options = target.decision.options;
+      if (options.length > 0) {
+        const lower = answer.toLowerCase();
+        const option = options.find(
+          o => o.id.toLowerCase() === lower || o.label.toLowerCase() === lower
+        );
+        if (!option) {
+          ignored.push({ commentId: comment.id, reason: 'not one of the options' });
+          continue;
+        }
+        answer = option.id;
+      }
+      if (!answer) {
+        ignored.push({ commentId: comment.id, reason: 'empty answer' });
+        continue;
+      }
+      target.decision = {
+        ...target.decision,
+        status: 'answered',
+        resolvedBy: principal,
+        resolvedAt: toIso(comment.createdAt),
+        answer: answer.slice(0, 10_000),
+        evidenceRefs: [...target.decision.evidenceRefs, `atelier:comment:${comment.id}`],
+      };
+    }
+    this.ignoredAnswers.set(task._id, ignored);
+    return { items: questions.map(q => q.decision) };
   }
+
+  private async scopedTask(
+    ref: SourceRef
+  ): Promise<{ task: AtelierTask; binding: AtelierProjectBinding }> {
+    if (ref.source !== ATELIER_SOURCE || !ATELIER_ID_PATTERN.test(ref.externalId)) {
+      throw new FactoryError('not_found', `${ref.source} ${ref.externalId} is not an Atelier task`);
+    }
+    const task = await this.fetchTask(ref.externalId);
+    const binding = this.byAtelierId.get(task.projectId);
+    if (!binding || !this.ownOrg(task.orgId)) {
+      throw new FactoryError(
+        'cross_scope_reference',
+        `Atelier task ${ref.externalId} is outside the projects bound to this workspace`,
+        false,
+        { source: ATELIER_SOURCE, externalId: ref.externalId }
+      );
+    }
+    return { task, binding };
+  }
+
   attachArtifact(
     _ref: SourceRef,
     _artifact: ArtifactAttachment,

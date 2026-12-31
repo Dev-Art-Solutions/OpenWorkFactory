@@ -19,6 +19,8 @@ import { AtelierMcpClient } from './atelier-mcp';
 import {
   type AtelierProjectBinding,
   AtelierTaskSource,
+  atelierDecisionId,
+  atelierQuestionId,
   atelierStableId,
   atelierTaskSourceDefinition,
 } from './atelier-task-source';
@@ -365,12 +367,12 @@ describe('AtelierTaskSource — deduplication and outage', () => {
 });
 
 describe('AtelierTaskSource — capabilities and registry', () => {
-  test('a read-write session writes back; claims, children, decisions and attachments stay off', async () => {
+  test('a read-write session writes back; decisions too; claims, children and attachments stay off', async () => {
     const { source } = await setup([task(1)]);
     expect(await source.capabilities()).toEqual({
       atomicClaim: false,
       events: false,
-      decisions: false,
+      decisions: true,
       attachments: false,
       epics: false,
       writeBack: true,
@@ -586,5 +588,159 @@ describe('AtelierTaskSource — compare-and-set writes', () => {
     // the failed attempt recorded nothing, so the same key works once Atelier is back
     await source.updateTask(ref(1), { title: 'x' }, ts(1), 'upd-down');
     expect(world.writes()).toBe(1);
+  });
+});
+
+describe('AtelierTaskSource — questions and answers', () => {
+  const QUESTION = {
+    type: 'clarification' as const,
+    question: 'Which payment provider should checkout use?\nIt must support SEPA.',
+    options: [
+      { id: 'stripe', label: 'Stripe' },
+      { id: 'adyen', label: 'Adyen' },
+    ],
+    recommendation: 'stripe',
+    consequence: 'Checkout stays blocked until answered.',
+  };
+  const ALICE = fakeAtelierId(0xc1); // an answerer
+  const MALLORY = fakeAtelierId(0xc2); // a member, not an answerer
+  const AGENT = fakeAtelierId(0xb0); // the token's own user
+
+  async function asking(tasks: FakeAtelierTask[] = [task(1)]) {
+    const world = fakeAtelierWorld(
+      [{ _id: P1, name: 'Web', orgId: ORG, taskStatuses: FAKE_ATELIER_STATUSES }],
+      tasks,
+      [],
+      AGENT
+    );
+    fake = startFakeAtelier({
+      token: TOKEN,
+      identity: {
+        userId: AGENT,
+        organizationId: ORG,
+        roleSlug: 'member',
+        clientId: 'owf',
+        scopes: ['mcp:read', 'mcp:write'],
+      },
+      handlers: world.handlers,
+    });
+    const client = new AtelierMcpClient({ endpoint: fake.url, token: TOKEN });
+    const session = await connectAtelier(client, { organizationId: ORG, write: true });
+    const make = () =>
+      new AtelierTaskSource({
+        client,
+        session,
+        workspaceId: WORKSPACE,
+        projects: [{ ...BINDING, decisionMentions: [ALICE] }],
+        answerers: { [ALICE]: 'alice@example.test' },
+      });
+    return { source: make(), make, world };
+  }
+  const ref = (n: number) => ({ source: 'atelier', externalId: fakeAtelierId(n) });
+
+  test('a question is a readable task comment with a marker, mentioning the binding’s people', async () => {
+    const { source, world } = await asking();
+    const asked = await source.requestDecision(ref(1), QUESTION, 'q-1');
+    const [comment] = world.comments;
+    expect(asked).toEqual({
+      source: 'atelier',
+      externalId: comment?.id as string,
+      version: atelierQuestionId(WORKSPACE, 'q-1', fakeAtelierId(1)),
+    });
+    expect(comment).toMatchObject({
+      targetId: fakeAtelierId(1),
+      authorId: AGENT,
+      mentions: [ALICE],
+    });
+    expect(comment?.body).toContain(
+      'Question: Which payment provider should checkout use?\nIt must support SEPA.'
+    );
+    expect(comment?.body).toContain('- stripe: Stripe');
+    expect(
+      comment?.body.endsWith(
+        `[owf-decision:${atelierQuestionId(WORKSPACE, 'q-1', fakeAtelierId(1))}]`
+      )
+    ).toBe(true);
+    const [decision] = (await source.listDecisions(ref(1))).items;
+    expect(decision).toMatchObject({
+      id: atelierDecisionId(WORKSPACE, 'q-1', fakeAtelierId(1)),
+      taskId: atelierStableId('atelier', WORKSPACE, ORG, fakeAtelierId(1)),
+      type: 'clarification',
+      question: QUESTION.question,
+      options: QUESTION.options,
+      recommendation: 'stripe',
+      consequence: QUESTION.consequence,
+      status: 'open',
+    });
+  });
+
+  test('asking again with the same key posts nothing new, even from a fresh source', async () => {
+    const { source, make, world } = await asking();
+    const first = await source.requestDecision(ref(1), QUESTION, 'q-dup');
+    expect(await source.requestDecision(ref(1), QUESTION, 'q-dup')).toEqual(first);
+    expect(await make().requestDecision(ref(1), QUESTION, 'q-dup')).toEqual(first);
+    expect(world.comments).toHaveLength(1);
+  });
+
+  test('an answerer’s /owf comment answers it, by option id or label', async () => {
+    const { source, world } = await asking([task(1), task(2)]);
+    await source.requestDecision(ref(1), QUESTION, 'q-1');
+    await source.requestDecision(ref(2), QUESTION, 'q-2');
+    world.comment(fakeAtelierId(1), ALICE, '/owf stripe');
+    world.comment(fakeAtelierId(2), ALICE, '/OWF Adyen');
+    const [one] = (await source.listDecisions(ref(1))).items;
+    const [two] = (await source.listDecisions(ref(2))).items;
+    expect(one).toMatchObject({
+      status: 'answered',
+      answer: 'stripe',
+      resolvedBy: 'alice@example.test',
+    });
+    expect(two).toMatchObject({ status: 'answered', answer: 'adyen' });
+    expect(one?.evidenceRefs).toHaveLength(2);
+  });
+
+  test('comments that are not valid answers are ignored, with the reason', async () => {
+    const { source, world } = await asking();
+    await source.requestDecision(ref(1), QUESTION, 'q-1');
+    world.comment(fakeAtelierId(1), MALLORY, '/owf stripe'); // not an answerer
+    world.comment(fakeAtelierId(1), AGENT, '/owf stripe'); // OWF answering itself
+    world.comment(fakeAtelierId(1), ALICE, '/owf paypal'); // not an option
+    world.comment(fakeAtelierId(1), ALICE, 'I think stripe'); // not addressed to OWF
+    const [decision] = (await source.listDecisions(ref(1))).items;
+    expect(decision?.status).toBe('open');
+    expect(source.ignoredAnswers.get(fakeAtelierId(1))?.map(i => i.reason)).toEqual([
+      'not an answerer',
+      'not one of the options',
+    ]);
+  });
+
+  test('with two open questions an answer goes to the latest, or to the one it names', async () => {
+    const { source, world } = await asking();
+    await source.requestDecision(ref(1), QUESTION, 'q-a');
+    await source.requestDecision(
+      ref(1),
+      { ...QUESTION, question: 'Should refunds be partial?', options: [] },
+      'q-b'
+    );
+    world.comment(fakeAtelierId(1), ALICE, '/owf yes, up to 50%');
+    const qa = atelierQuestionId(WORKSPACE, 'q-a', fakeAtelierId(1));
+    world.comment(fakeAtelierId(1), ALICE, `/owf #${qa.slice(0, 8)} adyen`);
+    const items = (await source.listDecisions(ref(1))).items;
+    expect(items.map(d => [d.question.split('\n')[0], d.status, d.answer])).toEqual([
+      ['Which payment provider should checkout use?', 'answered', 'adyen'],
+      ['Should refunds be partial?', 'answered', 'yes, up to 50%'],
+    ]);
+  });
+
+  test('a task outside the bound projects cannot be asked; a read-only session has no decisions', async () => {
+    const { source } = await asking([task(1), task(2, { projectId: P2 })]);
+    expect((await failure(source.requestDecision(ref(2), QUESTION, 'q-x'))).code).toBe(
+      'cross_scope_reference'
+    );
+    expect((await failure(source.listDecisions(ref(2)))).code).toBe('cross_scope_reference');
+    expect((await source.capabilities()).decisions).toBe(true);
+    await fake?.stop();
+    const readOnly = await setup([task(1)], { write: false });
+    expect((await readOnly.source.capabilities()).decisions).toBe(false);
   });
 });

@@ -256,6 +256,19 @@ export interface FakeAtelierDocument {
   updatedAt: string;
 }
 
+export interface FakeAtelierComment {
+  id: string;
+  targetType: 'task' | 'project';
+  targetId: string;
+  projectId: string;
+  authorId: string;
+  authorName: string;
+  body: string;
+  mentions: string[];
+  createdAt: string;
+  editedAt: string | null;
+}
+
 /** A 24-hex id that sorts with `n`, like a document id created n-th. */
 export function fakeAtelierId(n: number): string {
   return n.toString(16).padStart(24, '0');
@@ -306,11 +319,16 @@ function pick<T extends object>(value: T, fields: readonly string[]): Record<str
 export function fakeAtelierWorld(
   projects: FakeAtelierProject[],
   tasks: FakeAtelierTask[],
-  documents: FakeAtelierDocument[] = []
+  documents: FakeAtelierDocument[] = [],
+  /** The Atelier user the token belongs to: the author of comments created through MCP. */
+  agentUserId = 'owf-agent'
 ): {
   projects: FakeAtelierProject[];
   tasks: FakeAtelierTask[];
   documents: FakeAtelierDocument[];
+  comments: FakeAtelierComment[];
+  /** A comment a person writes in Atelier's UI. */
+  comment(taskId: string, authorId: string, body: string): FakeAtelierComment;
   handlers: Record<string, FakeToolHandler>;
   /** Successful `tasks_update` calls so far. */
   writes: () => number;
@@ -353,11 +371,80 @@ export function fakeAtelierWorld(
   });
   const createdByKey = new Map<string, { input: string; result: unknown }>();
   let nextDoc = 0xd000;
+  const comments: FakeAtelierComment[] = [];
+  let nextComment = 0xe000;
+  let commentClock = Date.UTC(2026, 11, 31, 9, 0);
+  const addComment = (taskId: string, authorId: string, body: string, mentions: string[] = []) => {
+    const task = tasks.find(t => t._id === taskId);
+    if (!task) throw new FakeAtelierToolError('NOT_FOUND', 'Task not found.');
+    commentClock += 1000;
+    const comment: FakeAtelierComment = {
+      id: fakeAtelierId(nextComment++),
+      targetType: 'task',
+      targetId: taskId,
+      projectId: task.projectId,
+      authorId,
+      authorName: authorId === agentUserId ? 'OWF agent' : 'Person',
+      body: body.trim().slice(0, 20_000),
+      mentions,
+      createdAt: new Date(commentClock).toISOString(),
+      editedAt: null,
+    };
+    comments.push(comment);
+    return comment;
+  };
+  const idempotent = (key: string, request: unknown, run: () => unknown) => {
+    const fingerprint = JSON.stringify(request);
+    const seen = createdByKey.get(key);
+    if (seen) {
+      if (seen.input !== fingerprint) {
+        throw new FakeAtelierToolError(
+          'IDEMPOTENCY_CONFLICT',
+          'The key was used for another request.'
+        );
+      }
+      return seen.result;
+    }
+    const result = run();
+    createdByKey.set(key, { input: fingerprint, result });
+    return result;
+  };
   return {
     projects,
     tasks,
     documents,
+    comments,
+    comment: (taskId, authorId, body) => addComment(taskId, authorId, body),
     handlers: {
+      // Atelier's listComments: oldest first, limit 1–500 (default 100), `{comments}`.
+      atelier_comments_list: args => {
+        const limit = Math.max(1, Math.min(500, Number(args.limit ?? 100)));
+        return {
+          comments: comments
+            .filter(c => c.targetType === args.targetType && c.targetId === args.targetId)
+            .slice(0, limit)
+            .map(c => ({
+              ...c,
+              canEdit: c.authorId === agentUserId,
+              canDelete: c.authorId === agentUserId,
+            })),
+        };
+      },
+      atelier_comments_create: args => {
+        const { idempotencyKey, ...request } = args;
+        return idempotent(String(idempotencyKey), { tool: 'comments_create', ...request }, () => {
+          if (args.targetType !== 'task') {
+            throw new FakeAtelierToolError(
+              'VALIDATION_ERROR',
+              'The fake supports task comments only.'
+            );
+          }
+          const body = String(args.body ?? '').trim();
+          if (!body) throw new FakeAtelierToolError('VALIDATION_ERROR', 'Comment cannot be empty.');
+          const mentions = Array.isArray(args.mentions) ? args.mentions.map(String) : [];
+          return { ...addComment(String(args.targetId), agentUserId, body, mentions) };
+        });
+      },
       // Atelier's listDocuments: newest first, no content, `{documents, nextCursor: id | null}`.
       atelier_documents_list: args => {
         const limit = Math.max(1, Math.min(100, Number(args.limit ?? 25)));

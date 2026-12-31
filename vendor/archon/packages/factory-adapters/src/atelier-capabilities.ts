@@ -96,14 +96,14 @@ export const ATELIER_TASK_SOURCE_MAP = {
     support: 'emulated',
     tools: ['atelier_comments_create'],
     notes:
-      'A decision is a structured task comment; mentions notify the people asked. No native question or approval object exists.',
+      'A question is a task comment that people can read, ending in a marker; mentions notify the binding people. Atelier has no question or approval object. The Atelier idempotency key is derived per (key, task), so one inbox group asked on several tasks is one comment each.',
     card: 'P05-05a',
   },
   listDecisions: {
     support: 'emulated',
     tools: ['atelier_comments_list'],
     notes:
-      'comments_list returns at most 500 comments oldest first with no cursor; answers are matched to the decision comment by marker. Past 500 comments the oldest decisions are unreachable.',
+      'An answer is a later comment starting with "/owf " by a configured answerer (Atelier authenticates the author; OWF decides whose answer counts), never by OWF itself. comments_list returns at most 500 comments oldest first with no cursor, so past 500 comments the newest are unreachable.',
     card: 'P05-05a',
   },
   attachArtifact: {

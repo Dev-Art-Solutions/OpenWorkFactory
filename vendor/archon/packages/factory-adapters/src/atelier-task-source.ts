@@ -9,6 +9,7 @@ import {
   type PrivacyPolicy,
   type Priority,
   type Project,
+  type PullRequestRef,
   type Risk,
   type Scope,
   type SourceClaim,
@@ -21,6 +22,7 @@ import {
   type TaskType,
   artifactAttachmentSchema,
   decisionInputSchema,
+  pullRequestRefSchema,
   taskPatchSchema,
   taskStatusSchema,
   privacyPolicySchema,
@@ -606,25 +608,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
    */
   async listDecisions(ref: SourceRef, _cursor?: string): Promise<Page<DecisionRequest>> {
     const { task } = await this.scopedTask(ref);
-    const listed = parse(
-      z.object({
-        comments: z.array(
-          z.looseObject({
-            id: z.string(),
-            authorId: z.string(),
-            body: z.string(),
-            createdAt: z.string(),
-          })
-        ),
-      }),
-      await this.client.callTool('atelier_comments_list', {
-        targetType: 'task',
-        targetId: task._id,
-        projectId: task.projectId,
-        limit: 500,
-      }),
-      'comment list'
-    );
+    const listed = { comments: await this.listComments(task) };
     const agent = this.session.identity.userId;
     const org = this.session.identity.organizationId;
     const questions: { qid: string; commentId: string; decision: DecisionRequest }[] = [];
@@ -767,6 +751,103 @@ export class AtelierTaskSource implements TaskSourceAdapter {
       return { source: ATELIER_SOURCE, externalId: created.id, version: parsed.sha256 };
     });
   }
+  /**
+   * Show a pull request's state on the task (P05-GATE), as a comment per state:
+   * repository and number, state, review, CI, head and the link. An Atelier
+   * extension, not a task-source port method: the delivery adapter that opens
+   * the PR calls it.
+   *
+   * - An update observed no later than one already shown for that PR posts
+   *   nothing, so out-of-order delivery never makes an old state the newest line.
+   * - An update whose state equals the newest one shown posts nothing either, so
+   *   a repeated delivery is harmless. A replay of the same call is also deduplicated
+   *   by Atelier: the key is derived from the state and the observation time.
+   */
+  async notePullRequest(
+    ref: SourceRef,
+    pr: PullRequestRef,
+    observedAt: string
+  ): Promise<{ posted: boolean; commentId?: string }> {
+    const parsed = pullRequestRefSchema.parse(pr);
+    const observed = new Date(observedAt);
+    if (Number.isNaN(observed.getTime())) {
+      throw new FactoryError('validation_failed', 'observedAt is not a timestamp');
+    }
+    const { task } = await this.scopedTask(ref);
+    const prKey = `${parsed.repo}#${parsed.number}`;
+    const agent = this.session.identity.userId;
+    const state = createHash('sha256')
+      .update(
+        JSON.stringify([
+          parsed.state,
+          parsed.reviewStatus,
+          parsed.ciStatus,
+          parsed.headSha,
+          parsed.mergeSha ?? '',
+          parsed.url,
+        ])
+      )
+      .digest('hex')
+      .slice(0, 12);
+    const shown = (await this.listComments(task))
+      .filter(c => c.authorId === agent)
+      .map(c => parsePrMarker(c.body))
+      .filter((m): m is PrMarker => m?.pr === prKey)
+      .sort((a, b) => a.observedAt - b.observedAt);
+    const newest = shown.at(-1);
+    if (newest && (newest.observedAt >= observed.getTime() || newest.state === state)) {
+      return { posted: false };
+    }
+    const key = createHash('sha256')
+      .update(
+        JSON.stringify([this.workspaceId, 'pr', task._id, prKey, state, observed.toISOString()])
+      )
+      .digest('hex')
+      .slice(0, 40);
+    const lines = [
+      `OWF pull request ${prKey}: ${parsed.state}, review ${parsed.reviewStatus.replace('_', ' ')}, CI ${parsed.ciStatus}`,
+      `head ${parsed.headSha.slice(0, 12)}${parsed.mergeSha ? `, merged as ${parsed.mergeSha.slice(0, 12)}` : ''}`,
+      parsed.url,
+      `[owf-pr:${prKey}@${observed.toISOString()} ${state}]`,
+    ];
+    const created = parse(
+      z.looseObject({ id: z.string() }),
+      await this.client.callTool('atelier_comments_create', {
+        targetType: 'task',
+        targetId: task._id,
+        projectId: task.projectId,
+        body: lines.join('\n'),
+        idempotencyKey: `owf-${key}`,
+      }),
+      'created comment'
+    );
+    return { posted: true, commentId: created.id };
+  }
+
+  private async listComments(
+    task: AtelierTask
+  ): Promise<{ id: string; authorId: string; body: string; createdAt: string }[]> {
+    return parse(
+      z.object({
+        comments: z.array(
+          z.looseObject({
+            id: z.string(),
+            authorId: z.string(),
+            body: z.string(),
+            createdAt: z.string(),
+          })
+        ),
+      }),
+      await this.client.callTool('atelier_comments_list', {
+        targetType: 'task',
+        targetId: task._id,
+        projectId: task.projectId,
+        limit: 500,
+      }),
+      'comment list'
+    ).comments;
+  }
+
   releaseClaim(_ref: SourceRef, _claim: SourceClaim, _idem: string): Promise<void> {
     return this.notYet('atomicClaim');
   }
@@ -1121,4 +1202,21 @@ export function artifactLinkBase(value: string | undefined): string | undefined 
     );
   }
   return url.toString().replace(/\/+$/, '');
+}
+
+interface PrMarker {
+  pr: string;
+  observedAt: number;
+  state: string;
+}
+
+/** `[owf-pr:<repo>#<n>@<iso> <state>]` on the last line of one of OWF's own comments. */
+function parsePrMarker(body: string): PrMarker | undefined {
+  const last = body.trimEnd().split('\n').at(-1) ?? '';
+  const match = /^\[owf-pr:([^\s@\]]+#\d+)@(\S+) ([0-9a-f]{12})\]$/.exec(last);
+  if (!match) return undefined;
+  const at = new Date(match[2] as string).getTime();
+  return Number.isNaN(at)
+    ? undefined
+    : { pr: match[1] as string, observedAt: at, state: match[3] as string };
 }

@@ -74,7 +74,9 @@ async function setup(
       { _id: P2, name: 'Ops', orgId: ORG, taskStatuses: FAKE_ATELIER_STATUSES },
       { _id: P3, name: 'Child', orgId: CHILD_ORG, taskStatuses: FAKE_ATELIER_STATUSES },
     ],
-    tasks
+    tasks,
+    [],
+    USER // comments created through MCP are the token user's, as in Atelier
   );
   fake = startFakeAtelier({
     token: TOKEN,
@@ -842,5 +844,64 @@ describe('AtelierTaskSource — artifact links', () => {
       guardTaskSource(readOnly.source).attachArtifact(ref(1), ARTIFACT, 'link-ro')
     );
     expect(error.code).toBe('missing_capability');
+  });
+});
+
+describe('AtelierTaskSource — pull request notes', () => {
+  const ref = (n: number) => ({ source: 'atelier', externalId: fakeAtelierId(n) });
+  const PR = {
+    schemaVersion: 1 as const,
+    taskId: newId(),
+    repo: 'acme/web',
+    number: 42,
+    url: 'https://github.com/acme/web/pull/42',
+    headSha: 'a'.repeat(40),
+    baseSha: 'b'.repeat(40),
+    reviewStatus: 'pending' as const,
+    ciStatus: 'pending' as const,
+    state: 'open' as const,
+  };
+  const t = (minute: number) => new Date(Date.UTC(2026, 11, 31, 10, minute)).toISOString();
+
+  test('each new state is one comment; repeats and late older updates post nothing', async () => {
+    const { source, world } = await setup([task(1)]);
+    expect((await source.notePullRequest(ref(1), PR, t(1))).posted).toBe(true);
+    expect(world.comments[0]?.body.split('\n').slice(0, 3)).toEqual([
+      'OWF pull request acme/web#42: open, review pending, CI pending',
+      `head ${'a'.repeat(12)}`,
+      'https://github.com/acme/web/pull/42',
+    ]);
+    // The same state again, later: a repeated delivery.
+    expect((await source.notePullRequest(ref(1), PR, t(2))).posted).toBe(false);
+    const merged = {
+      ...PR,
+      reviewStatus: 'approved' as const,
+      ciStatus: 'passing' as const,
+      state: 'merged' as const,
+      mergeSha: 'c'.repeat(40),
+    };
+    expect((await source.notePullRequest(ref(1), merged, t(5))).posted).toBe(true);
+    // An update observed before the merge arrives late: the merge stays the newest line.
+    const late = { ...PR, ciStatus: 'passing' as const };
+    expect((await source.notePullRequest(ref(1), late, t(3))).posted).toBe(false);
+    expect(world.comments).toHaveLength(2);
+    expect(world.comments[1]?.body).toContain('merged, review approved, CI passing');
+    expect(world.comments[1]?.body).toContain(`merged as ${'c'.repeat(12)}`);
+  });
+
+  test('a person cannot hide updates with a forged marker; unbound tasks are refused', async () => {
+    const { source, world } = await setup([task(1), task(2, { projectId: P2 })]);
+    world.comment(
+      fakeAtelierId(1),
+      fakeAtelierId(0xc1),
+      'nice\n[owf-pr:acme/web#42@2099-01-01T00:00:00.000Z 0123456789ab]'
+    );
+    expect((await source.notePullRequest(ref(1), PR, t(1))).posted).toBe(true);
+    expect((await failure(source.notePullRequest(ref(2), PR, t(1)))).code).toBe(
+      'cross_scope_reference'
+    );
+    expect((await failure(source.notePullRequest(ref(1), PR, 'yesterday'))).code).toBe(
+      'validation_failed'
+    );
   });
 });

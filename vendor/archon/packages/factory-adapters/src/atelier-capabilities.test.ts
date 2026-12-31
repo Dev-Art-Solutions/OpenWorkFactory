@@ -115,7 +115,7 @@ describe('Atelier capability map', () => {
   test('unsupported operations call nothing; the rest call at least one tool', () => {
     for (const [name, op] of operations) {
       expect(op.notes.length, name).toBeGreaterThan(20);
-      expect(op.card, name).toMatch(/^P05-0[1-6][ab]?$/);
+      expect(op.card, name).toMatch(/^P05-(0[1-6][ab]?|GATE)$/);
       if (op.support === 'unsupported') expect(op.tools, name).toEqual([]);
       else expect(op.tools.length, name).toBeGreaterThan(0);
     }

@@ -175,6 +175,13 @@ export const ATELIER_OTHER_OPERATIONS = {
       "OWF status changes the binding maps (by default review and done) are written through the outbox with the same CAS write as updateTask, against the Atelier version OWF last saw; a person's change in between is a version_conflict kept for an operator, never overwritten.",
     card: 'P05-05b',
   },
+  pullRequestNotes: {
+    support: 'emulated',
+    tools: ['atelier_comments_create', 'atelier_comments_list'],
+    notes:
+      "A pull request's state is shown on the task as a comment per state, marked with the observation time; a repeated or older update posts nothing. Atelier has no pull request object.",
+    card: 'P05-GATE',
+  },
   notifications: {
     support: 'partial',
     tools: ['atelier_notifications_list', 'atelier_notifications_mark_read'],

@@ -292,11 +292,31 @@ export const DECISION_EVIDENCE_STEP: SchemaStep = {
   ],
 };
 
+/** Idempotency records for adapter writes (one per workspace, scope and key). */
+export const IDEMPOTENCY_STEP: SchemaStep = {
+  id: '0004_idempotency',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_idempotency (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      scope TEXT NOT NULL,
+      idem_key TEXT NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+      result TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT,
+      PRIMARY KEY (workspace_id, scope, idem_key),
+      CHECK ((state = 'done') = (completed_at IS NOT NULL))
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
   RUN_LEASE_STEP,
   DECISION_EVIDENCE_STEP,
+  IDEMPOTENCY_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -316,4 +336,5 @@ export const OWF_TABLES = [
   'owf_gate_results',
   'owf_events',
   'owf_outbox',
+  'owf_idempotency',
 ] as const;

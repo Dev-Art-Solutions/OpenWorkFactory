@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { type Task, TASK_SOURCE_CAPABILITIES, newId } from '@archon/factory-contracts';
+import {
+  type Task,
+  TASK_SOURCE_CAPABILITIES,
+  canonicalJson,
+  newId,
+} from '@archon/factory-contracts';
 import {
   FakeKnowledgeProvider,
   FakeTaskSource,
   InMemoryIdempotencyLedger,
-  canonicalJson,
   guardKnowledgeProvider,
   guardTaskSource,
 } from './index';

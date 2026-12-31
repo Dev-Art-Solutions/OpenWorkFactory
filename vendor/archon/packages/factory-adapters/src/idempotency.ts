@@ -1,4 +1,4 @@
-import { FactoryError, idempotencyKeySchema } from '@archon/factory-contracts';
+import { FactoryError, canonicalJson, idempotencyKeySchema } from '@archon/factory-contracts';
 
 /**
  * Idempotency for adapter writes. `run(scope, key, input, write)` performs
@@ -8,17 +8,6 @@ import { FactoryError, idempotencyKeySchema } from '@archon/factory-contracts';
  */
 export interface IdempotencyLedger {
   run<T>(scope: string, key: string, input: unknown, write: () => Promise<T>): Promise<T>;
-}
-
-/** JSON with object keys sorted, so equal inputs give equal strings. */
-export function canonicalJson(value: unknown): string {
-  if (value === undefined) return 'null';
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
 export function checkIdempotencyKey(key: string): string {

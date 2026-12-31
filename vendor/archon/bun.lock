@@ -142,6 +142,20 @@
         "typescript": "^5.0.0",
       },
     },
+    "packages/factory-cli": {
+      "name": "@archon/factory-cli",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/factory-adapters": "workspace:*",
+        "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-store": "workspace:*",
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
     "packages/factory-contracts": {
       "name": "@archon/factory-contracts",
       "version": "0.21.2",
@@ -417,6 +431,8 @@
     "@archon/docs-web": ["@archon/docs-web@workspace:packages/docs-web"],
 
     "@archon/factory-adapters": ["@archon/factory-adapters@workspace:packages/factory-adapters"],
+
+    "@archon/factory-cli": ["@archon/factory-cli@workspace:packages/factory-cli"],
 
     "@archon/factory-contracts": ["@archon/factory-contracts@workspace:packages/factory-contracts"],
 

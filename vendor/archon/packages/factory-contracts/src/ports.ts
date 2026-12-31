@@ -35,6 +35,17 @@ export interface SourceClaim {
   expiresAt: string;
 }
 
+/** JSON with object keys sorted, so equal inputs give equal strings. */
+export function canonicalJson(value: unknown): string {
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
 /** Caller-chosen key that makes a write safe to retry. */
 export const idempotencyKeySchema = z
   .string()

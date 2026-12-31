@@ -5,7 +5,6 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { newId } from '@archon/factory-contracts';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
 import {
-  DECISION_EVIDENCE_STEP,
   PROJECT_TASK_STEP,
   RUN_LEASE_STEP,
   SCHEMA_STEPS,
@@ -179,7 +178,7 @@ describe('decision and evidence schema', () => {
         },
       })
     ).rejects.toThrow(/already exists/);
-    expect(seen).toEqual([[DECISION_EVIDENCE_STEP.id, '0099_broken']]);
+    expect(seen).toEqual([[...SCHEMA_STEPS.slice(2).map(x => x.id), '0099_broken']]);
     const tables = async () =>
       (
         await db.query<{ name: string }>(
@@ -208,7 +207,9 @@ describe('decision and evidence schema', () => {
       (await restored.query<{ id: string }>('SELECT id FROM owf_tasks')).rows.map(r => r.id)
     ).toEqual([t]);
     // ...and it migrates forward again.
-    expect((await migrateFactoryStore(restored)).applied).toEqual([DECISION_EVIDENCE_STEP.id]);
+    expect((await migrateFactoryStore(restored)).applied).toEqual(
+      SCHEMA_STEPS.slice(2).map(x => x.id)
+    );
     await restored.close();
   });
 

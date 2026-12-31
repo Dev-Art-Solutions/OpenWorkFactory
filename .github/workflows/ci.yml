@@ -45,6 +45,14 @@ jobs:
         run: bash scripts/bootstrap-archon.sh
       - name: Factory pack loads
         run: bash scripts/tests/factory-pack.test.sh
+      - name: OWF factory packages
+        working-directory: vendor/archon
+        run: |
+          for pkg in factory-contracts factory-store factory-adapters factory-cli; do
+            (cd "packages/$pkg" && bun test) || exit 1
+          done
+      - name: OWF factory commands (no network)
+        run: bash scripts/tests/owf-factory.test.sh
       - name: Durable workflow smoke (fake provider, pause/resume, shell)
         run: bash scripts/tests/smoke-durable-workflow.test.sh
       - name: Build Archon web UI (needed by owf serve)

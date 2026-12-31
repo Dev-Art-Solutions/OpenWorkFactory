@@ -729,4 +729,76 @@ describe('owf factory commands on a temporary SQLite home', () => {
     const missing = await owf(dir, 'project', 'get', 'nope');
     expect([missing.code, missing.err[0]]).toEqual([1, 'owf: not_found: no project named nope']);
   });
+
+  test('scheduler controls: map, dispatch, drain, stop, resume, limits, cancel, inbox', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    for (const t of ['A', 'B', 'C'])
+      await owf(dir, 'task', 'create', '--project', 'web', '--title', t, '--ready');
+    // Without a workflow for the profile nothing can start, and the command says why.
+    const unmapped = await owf(dir, 'scheduler', 'dispatch');
+    expect(unmapped.out.filter(l => l.endsWith(' missing_capability')).length).toBe(3);
+    expect(unmapped.out.at(-1)).toBe(
+      'no workflow for profile engineering: owf scheduler map --profile engineering --workflow <name@version>'
+    );
+    expect(
+      (await owf(dir, 'scheduler', 'map', '--profile', 'engineering', '--workflow', 'build@1')).code
+    ).toBe(0);
+    expect(
+      (await owf(dir, 'project', 'limits', 'web', '--max-active', '2', '--weight', '3')).out
+    ).toEqual(['project web: max active 2, weight 3']);
+    const first = (await owf(dir, 'scheduler', 'dispatch', '--json')).json();
+    expect(first.started.length).toBe(2);
+    expect(first.waiting).toEqual([
+      { taskId: expect.any(String), code: 'conflict', slotKey: expect.stringMatching(/^project:/) },
+    ]);
+
+    expect(
+      (await owf(dir, 'scheduler', 'drain', '--project', 'web', '--reason', 'freeze')).out
+    ).toEqual(['web draining (in-flight 2)']);
+    expect((await owf(dir, 'scheduler', 'dispatch')).out).toEqual(['nothing to start']);
+    expect((await owf(dir, 'scheduler', 'status')).out).toEqual([
+      'web\tdraining\tin-flight 2\tready 1\twaiting 0\tfreeze',
+    ]);
+    // Both runs are only CLAIMED here: stopping releases their claims.
+    expect((await owf(dir, 'scheduler', 'stop', '--project', 'web')).out).toEqual([
+      'web stopped: 0 run(s) parked at their checkpoint, 2 claim(s) released',
+    ]);
+    expect((await owf(dir, 'scheduler', 'resume', '--project', 'web')).out).toEqual([
+      'web active: 0 parked run(s) woken',
+    ]);
+    const tasks = (await owf(dir, 'task', 'list', '--project', 'web', '--json')).json() as {
+      externalId: string;
+      status: string;
+    }[];
+    expect(tasks.map(t => t.status).sort()).toEqual(['READY', 'RETRY_WAIT', 'RETRY_WAIT']);
+    const retryWait = tasks.find(t => t.status === 'RETRY_WAIT')?.externalId as string;
+    expect((await owf(dir, 'task', 'retry', retryWait)).code).toBe(0);
+    expect((await owf(dir, 'task', 'priority', retryWait, '--priority', 'p0')).code).toBe(0);
+    const cancelled = await owf(
+      dir,
+      'task',
+      'cancel',
+      retryWait,
+      '--reason',
+      'obsolete',
+      '--policy',
+      'policy://cancel/v1'
+    );
+    expect(cancelled.out[0]).toStartWith(`cancelled ${retryWait} (was READY`);
+    const noPolicy = await owf(
+      dir,
+      'task',
+      'cancel',
+      tasks[0]?.externalId as string,
+      '--reason',
+      'x'
+    );
+    expect(noPolicy.code).toBe(2);
+    expect((await owf(dir, 'scheduler', 'reconcile')).code).toBe(0);
+    expect((await owf(dir, 'inbox', 'list')).out).toEqual(['inbox empty']);
+    const bad = await owf(dir, 'inbox', 'answer', 'nope', '--answer', 'x', '--revision', '1');
+    expect([bad.code, bad.err[0]]).toEqual([1, 'owf: not_found: decision group nope not found']);
+  });
 });

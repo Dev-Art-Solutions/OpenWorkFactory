@@ -151,6 +151,7 @@
         "@archon/core": "workspace:*",
         "@archon/factory-adapters": "workspace:*",
         "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-control": "workspace:*",
         "@archon/factory-store": "workspace:*",
         "@archon/paths": "workspace:*",
       },
@@ -163,6 +164,22 @@
       "version": "0.21.2",
       "dependencies": {
         "zod": "^4.4.3",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-control": {
+      "name": "@archon/factory-control",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-store": "workspace:*",
+      },
+      "devDependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/factory-adapters": "workspace:*",
+        "@archon/paths": "workspace:*",
       },
       "peerDependencies": {
         "typescript": "^5.0.0",
@@ -437,6 +454,8 @@
     "@archon/factory-cli": ["@archon/factory-cli@workspace:packages/factory-cli"],
 
     "@archon/factory-contracts": ["@archon/factory-contracts@workspace:packages/factory-contracts"],
+
+    "@archon/factory-control": ["@archon/factory-control@workspace:packages/factory-control"],
 
     "@archon/factory-store": ["@archon/factory-store@workspace:packages/factory-store"],
 

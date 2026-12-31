@@ -14,6 +14,7 @@
     "@archon/core": "workspace:*",
     "@archon/factory-adapters": "workspace:*",
     "@archon/factory-contracts": "workspace:*",
+    "@archon/factory-control": "workspace:*",
     "@archon/factory-store": "workspace:*",
     "@archon/paths": "workspace:*"
   },

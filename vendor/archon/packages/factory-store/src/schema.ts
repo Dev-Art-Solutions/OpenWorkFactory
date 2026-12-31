@@ -378,6 +378,172 @@ export const DELIVERY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Durable intake: one cursor per source and scope, committed in the same
+ * transaction as the rows of the page it follows; an inbox row per source event so
+ * a page read again changes nothing; and the workflow each ingested task maps to.
+ */
+export const INTAKE_STEP: SchemaStep = {
+  id: '0007_intake',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_intake_cursors (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      source TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      cursor TEXT,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, source, scope_key)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_inbox (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      source TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      task_id TEXT,
+      outcome TEXT NOT NULL CHECK (outcome IN ('created', 'updated', 'unchanged', 'deferred', 'rejected')),
+      detail TEXT NOT NULL DEFAULT '{}',
+      received_at TEXT NOT NULL,
+      UNIQUE (workspace_id, source, event_key)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_inbox_by_outcome ON owf_inbox (workspace_id, outcome)`,
+    `CREATE TABLE IF NOT EXISTS owf_task_workflows (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      workflow TEXT NOT NULL,
+      workflow_version TEXT NOT NULL,
+      mapped_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id)
+    )`,
+  ],
+};
+
+/**
+ * Run admission slots: a run holds one slot of its project (`project:<id>`, up to
+ * the project's `maxActiveTasks`) and one of each conflict key (`repo:<ref>` …).
+ * The primary key makes two holders of one slot impossible on either dialect. A
+ * slot counts only while the task lease it names is live with the same fencing
+ * token, so a run that lost its lease cannot keep, or release, a slot.
+ */
+export const RUN_SLOT_STEP: SchemaStep = {
+  id: '0008_run_slots',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_run_slots (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      slot_key TEXT NOT NULL,
+      slot INTEGER NOT NULL CHECK (slot >= 0),
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      lease_key TEXT NOT NULL,
+      fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+      acquired_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, slot_key, slot)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_run_slots_by_run ON owf_run_slots (workspace_id, run_id)`,
+  ],
+};
+
+/** The fair queue counts each project's recent run starts. */
+export const SCHEDULER_INDEX_STEP: SchemaStep = {
+  id: '0009_scheduler_indexes',
+  statements: [
+    `CREATE INDEX IF NOT EXISTS owf_task_runs_by_project_start
+      ON owf_task_runs (workspace_id, project_id, started_at)`,
+  ],
+};
+
+/**
+ * Persisted waits: a run that waits for a clarification, an approval, CI, a
+ * resource or a retry is paused at its checkpoint and gives its lease and slots
+ * back. A wait moves waiting → woken → resumed once each; the partial unique index
+ * allows one open wait per run.
+ */
+export const RUN_WAIT_STEP: SchemaStep = {
+  id: '0010_run_waits',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_run_waits (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('clarification', 'approval', 'ci', 'resource', 'retry')),
+      wake_key TEXT NOT NULL,
+      checkpoint_ref TEXT,
+      not_before TEXT,
+      detail TEXT NOT NULL DEFAULT '{}',
+      state TEXT NOT NULL CHECK (state IN ('waiting', 'woken', 'resumed', 'stale')),
+      woken_by TEXT,
+      created_at TEXT NOT NULL,
+      woken_at TEXT,
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id)
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS owf_run_waits_open
+      ON owf_run_waits (workspace_id, run_id) WHERE state IN ('waiting', 'woken')`,
+    `CREATE INDEX IF NOT EXISTS owf_run_waits_by_key ON owf_run_waits (workspace_id, kind, wake_key, state)`,
+  ],
+};
+
+/**
+ * Decision inbox: the same question asked by several tasks of one project is one
+ * group with one answer. A group never spans projects (the unique key includes
+ * the project), its revision is bumped by every change, and each member is the
+ * per-task `owf_decisions` row plus who asked it (who may therefore not answer).
+ */
+export const DECISION_INBOX_STEP: SchemaStep = {
+  id: '0011_decision_inbox',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_decision_groups (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      dedup_key TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK (revision >= 1),
+      status TEXT NOT NULL CHECK (status IN ('open', 'answered')),
+      answer TEXT,
+      answered_by TEXT,
+      answered_at TEXT,
+      created_at TEXT NOT NULL,
+      CHECK (status <> 'answered' OR (answer IS NOT NULL AND answered_by IS NOT NULL AND answered_at IS NOT NULL))
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS owf_decision_groups_open
+      ON owf_decision_groups (workspace_id, project_id, dedup_key) WHERE status = 'open'`,
+    `CREATE TABLE IF NOT EXISTS owf_decision_members (
+      decision_id TEXT PRIMARY KEY REFERENCES owf_decisions(id),
+      group_id TEXT NOT NULL REFERENCES owf_decision_groups(id),
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_decision_members_by_group ON owf_decision_members (group_id)`,
+  ],
+};
+
+/**
+ * Operator controls per project. No row means `active`. Paused, draining and
+ * stopped projects start nothing new; a draining project becomes `drained` once
+ * its in-flight runs are done; a stopped project's runs were parked at their
+ * checkpoint and resume when it is resumed.
+ */
+export const PROJECT_CONTROL_STEP: SchemaStep = {
+  id: '0012_project_controls',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_project_controls (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'draining', 'drained', 'stopped')),
+      reason TEXT NOT NULL DEFAULT '',
+      changed_by TEXT NOT NULL,
+      changed_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, project_id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -386,6 +552,12 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   IDEMPOTENCY_STEP,
   KNOWLEDGE_APPROVAL_STEP,
   DELIVERY_STEP,
+  INTAKE_STEP,
+  RUN_SLOT_STEP,
+  SCHEDULER_INDEX_STEP,
+  RUN_WAIT_STEP,
+  DECISION_INBOX_STEP,
+  PROJECT_CONTROL_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -410,4 +582,12 @@ export const OWF_TABLES = [
   'owf_delivery_approvals',
   'owf_deliveries',
   'owf_notifications',
+  'owf_intake_cursors',
+  'owf_inbox',
+  'owf_task_workflows',
+  'owf_run_slots',
+  'owf_run_waits',
+  'owf_decision_groups',
+  'owf_decision_members',
+  'owf_project_controls',
 ] as const;

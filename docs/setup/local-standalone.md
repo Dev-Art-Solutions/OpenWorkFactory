@@ -146,6 +146,44 @@ bash scripts/owf speckit sync --worktree . --feature specs/001-albums --project 
 
 To install the pinned CLI, see [integrations/spec-kit](../../integrations/spec-kit/README.md).
 
+## Scheduling work
+
+The scheduler starts READY tasks through a fair queue. Higher priority goes first, and a task that has waited long enough is treated as top priority. Projects share the run slots by their weight. Each task must know which workflow it runs, so map each project profile once:
+
+```bash
+bash scripts/owf scheduler map --profile engineering --workflow build@1
+bash scripts/owf project limits web --max-active 2 --weight 1
+bash scripts/owf scheduler dispatch --slots 2          # start what admission allows
+bash scripts/owf scheduler refine --max-refining 1     # move unrefined tasks to REFINING
+bash scripts/owf scheduler reconcile                   # timeouts, lost leases, retries
+bash scripts/owf scheduler status
+```
+
+Each `dispatch` line names the task it started, or why a task could not start (a full project or repository slot, or a missing workflow).
+
+Operator controls on a project:
+
+- `pause` starts nothing new.
+- `drain` starts nothing new and records `drained` once the running work is done.
+- `stop` parks running work at its last checkpoint and cuts the workers off.
+- `resume` makes the project active again and continues parked work from its checkpoint.
+
+```bash
+bash scripts/owf scheduler drain --project web --reason "release freeze"
+bash scripts/owf scheduler stop --project web
+bash scripts/owf scheduler resume --project web
+bash scripts/owf task cancel APP-2 --reason obsolete --policy policy://cancel/v1
+bash scripts/owf task retry APP-3
+bash scripts/owf task priority APP-4 --priority p0
+```
+
+The same question asked by several tasks of one project appears once in the inbox. Answering it resumes exactly the runs that asked it. You answer as the local OS user, and the agent that asked a question cannot answer it.
+
+```bash
+bash scripts/owf inbox list
+bash scripts/owf inbox answer <group-id> --answer stripe --revision 1
+```
+
 ## Checking offline operation
 
 `bash scripts/tests/owf-m02-gate.test.sh` runs all of the above end to end. Each command is a separate process, every proxy points at a closed port, and no credentials are set. CI runs the same script inside a Linux network namespace that has no network at all.
@@ -154,4 +192,5 @@ To install the pinned CLI, see [integrations/spec-kit](../../integrations/spec-k
 
 - The PostgreSQL profile: the CLI refuses to run while `DATABASE_URL` is set.
 - Agent runs, gates and model inference: these come in later milestones.
-- Identities: `--by` and `--owner` are free text until access control arrives.
+- Identities: `--by` and `--owner` are free text until access control arrives. The inbox and the scheduler controls record the local OS user.
+- Running the scheduler as a service: `dispatch`, `refine` and `reconcile` are commands for now, and you run them yourself (or from cron).

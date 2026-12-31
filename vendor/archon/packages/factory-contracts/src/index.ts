@@ -3,3 +3,7 @@ export * from './scope';
 export * from './workspace';
 export * from './project';
 export * from './task';
+export * from './run';
+export * from './decision';
+export * from './event';
+export * from './error';

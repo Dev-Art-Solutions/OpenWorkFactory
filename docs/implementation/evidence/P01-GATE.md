@@ -1,0 +1,37 @@
+# P01-GATE — execution evidence
+
+- Status: PASS (SQLite profile); PostgreSQL gate pending
+- Branch / tested commit SHA: `owf/p01`, on top of P01-05b `77f6ed9f` plus this card's gate fixes.
+- Changed behavior (gate fixes only):
+  - `factory-contracts/src/run.ts`: the step usage type is renamed `Usage` → `StepUsage`. Upstream `check-sdk-type-drift` flagged the old name as a copy of an SDK type, and nothing imported it.
+  - `factory-store/src/artifact-store.test.ts` now uses upstream `trackTempRoots` for temp cleanup (`check-test-cleanup-drift`). `artifacts.test.ts` drops a redundant removal.
+- Command(s), exit status and relevant output:
+  - `cd vendor/archon/packages/factory-contracts && bun test` → 74 pass / 0 fail (4 files).
+  - `cd vendor/archon/packages/factory-store && bun test` → 76 pass / 0 fail (9 files).
+  - `bun run type-check` (repo-wide, includes both new packages) → exit 0.
+  - `bun x biome check` of both packages' `src` folders → clean.
+  - `bun run check:package-edges` → passed.
+  - `bun test ./scripts/check-package-edges.test.ts` → 72 pass / 1 fail. The failure is the known space-in-path preload error of this checkout and fails the same way on a pristine tree (P00-03b).
+  - Upstream lint checks one by one: test-cleanup-drift, mock-modules, cli-spec-sqlite, workflow-persistence, sdk-type-drift, web-api-types, openapi-receivers, operator-surface, git-exec and biome → exit 0.
+  - pack-portability and console-tokens → exit 1. These are the known failures of this CRLF checkout (P00-03b) and touch no OWF file.
+  - CI runs the full upstream baseline on the PR; the result is recorded in the PR.
+- Acceptance case results:
+  - Simultaneous claim ×100 → exactly one winner: PASS. `claims.test.ts` runs 100 claims on one connection, and 100 claims from 4 OS processes on one database file released by a barrier. Both give 1 winner and 99 `invalid_transition`, one run, and fencing token 1.
+  - Expired lease cannot write: PASS.
+    - `claims.test.ts`: after expiry, `fencedWrite` and renew fail with `lease_lost`; after a reclaim they fail with `stale_fencing_token` {presented 1, current 2}.
+    - `transitions.test.ts`: moving a leased task with an expired claim fails with `lease_lost`.
+  - Two workspaces cannot read each other's task or artifact: PASS.
+    - `repositories.test.ts`: get, external lookup, list, update and delete are all denied.
+    - `artifacts.test.ts`: get, read, list and remove are all denied, and so is saving onto another workspace's run.
+    - `decisions-evidence.test.ts`: the scoped FKs refuse cross-project and cross-workspace rows.
+  - Process restart recovers persisted state: PASS.
+    - `migrate.test.ts`: reopen and re-migrate keep tasks and dependencies.
+    - `runs-leases.test.ts`: a populated 0001 database migrates to the current schema with its rows kept.
+    - `artifacts.test.ts`: after closing and reopening the database and the store, metadata and bytes read back with the digest verified.
+    - `decisions-evidence.test.ts`: a backup taken before migrating reopens and migrates forward.
+  - Malformed events rejected: PASS. `events.test.ts` refuses a non-dotted kind, empty or duplicate destinations and `schemaVersion: 9` with typed codes and writes nothing. The contract tests cover the event and outbox schemas.
+  - Transaction failure leaves no partial state or outbox: PASS. `events.test.ts` injects a failure at the event insert, the first outbox insert and the second outbox insert, and a throw after appending. In each case there are 0 events, 0 outbox rows and an unchanged task. A claim whose outbox write fails leaves no lease, run, claim or event.
+  - Stale version rejected: PASS. Repository update with an old version, claim with a wrong expected version, and a transition with a stale version all fail with `version_conflict` (retryable, with details).
+  - PostgreSQL profile: NOT RUN — pending. The owf DDL and queries were written to the shared `IDatabase` dialect and tested on SQLite only. Running them on PostgreSQL needs its DDL variant, a row-locking claim and a running server. Per this card that is recorded as pending, not passed.
+- Limitations: PostgreSQL pending as above. No dispatcher process and no orphan-file sweeper yet; both are noted in P01-03c and P01-05b.
+- Next ID (only if PASS): P02-01a

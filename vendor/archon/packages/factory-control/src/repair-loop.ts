@@ -329,6 +329,26 @@ export function recordCommit(
   return { state: next, invalidated, action: null };
 }
 
+/**
+ * Record a gate that is not a repair stage (G2 build, G6 documentation) for the current head.
+ * Like every gate result it is void once the head moves.
+ */
+export function recordGate(
+  state: RepairState,
+  gate: EngineeringGate,
+  headSha: string,
+  status: GateVerdict
+): RepairState {
+  if (state.status === 'escalated')
+    throw new FactoryError('invalid_transition', 'the change is escalated; a human decides next');
+  if (headSha !== state.headSha)
+    throw new FactoryError('conflict', 'the result is about another head; it is void', false, {
+      result: headSha,
+      head: state.headSha,
+    });
+  return { ...state, gates: { ...state.gates, [gate]: status } };
+}
+
 /** A gate's result about the current head; anything older is void, so NOT_RUN. */
 export function gateOnHead(state: RepairState, gate: EngineeringGate): GateVerdict {
   return state.gates[gate] ?? 'NOT_RUN';

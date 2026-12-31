@@ -17,6 +17,7 @@ import {
   defectOutcome,
   gateOnHead,
   recordCommit,
+  recordGate,
   recordOutcome,
   resolvedProblems,
   resumeRepair,
@@ -389,5 +390,46 @@ describe('the task state each action leads to', () => {
       expect(taskStatusAfter(action)).toBe(status);
       if (status !== 'VERIFYING') expect(isTransitionAllowed('VERIFYING', status)).toBe(true);
     }
+  });
+});
+
+describe('the final SHA', () => {
+  test('a docs commit after every gate passed voids them all; each must run on the new head', () => {
+    let s = start();
+    s = recordGate(s, 'G2', head(1), 'PASS');
+    s = recordOutcome(s, review(head(1), [])).state;
+    s = recordOutcome(s, {
+      stage: 'qa',
+      gate: 'G4',
+      headSha: head(1),
+      status: 'PASS',
+      items: [],
+    }).state;
+    s = recordOutcome(s, {
+      stage: 'design',
+      gate: 'G5',
+      headSha: head(1),
+      status: 'PASS',
+      items: [],
+    }).state;
+    s = recordGate(s, 'G6', head(1), 'PASS');
+    // The documentation role commits its guide update: a new final SHA.
+    const docs = recordCommit(s, head(2));
+    expect(docs.invalidated).toEqual(['G2', 'G3', 'G4', 'G5', 'G6']);
+    for (const gate of ['G2', 'G3', 'G4', 'G5', 'G6'] as const)
+      expect(gateOnHead(docs.state, gate)).toBe('NOT_RUN');
+    // Results about the old head are refused; the new head starts again from G2.
+    throwsCode(() => recordGate(docs.state, 'G6', head(1), 'PASS'), 'conflict');
+    const rerun = recordGate(docs.state, 'G2', head(2), 'PASS');
+    expect(gateOnHead(rerun, 'G2')).toBe('PASS');
+    expect(gateOnHead(rerun, 'G6')).toBe('NOT_RUN');
+  });
+
+  test('an escalated change takes no gate results', () => {
+    let s = start();
+    s = recordOutcome(s, review(head(1), [item(A)])).state;
+    s = recordCommit(s, head(2)).state;
+    const escalated = recordOutcome(s, review(head(2), [item(A)])).state;
+    throwsCode(() => recordGate(escalated, 'G2', head(2), 'PASS'), 'invalid_transition');
   });
 });

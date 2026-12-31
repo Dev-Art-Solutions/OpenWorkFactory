@@ -37,6 +37,8 @@ bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-know
 
 Local tasks, questions, knowledge, approval-bound delivery and Spec Kit files work with no network and no accounts: see [Standalone local operation](docs/setup/local-standalone.md).
 
+The engineering-team gates (review, repair loop, QA, design, documentation) are described in [Engineering gates](docs/guide/engineering-gates.md).
+
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 
 ## Source layout

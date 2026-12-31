@@ -13,3 +13,4 @@ export * from './role-defaults';
 export * from './context';
 export * from './retrieval';
 export * from './po-refinement';
+export * from './decomposition';

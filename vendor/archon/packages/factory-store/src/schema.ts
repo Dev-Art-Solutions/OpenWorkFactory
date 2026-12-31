@@ -620,6 +620,39 @@ export const REFINEMENT_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Epic decompositions (P06-04): the proposal an epic is split by, its hash and
+ * the scope decision it waits on; and each child by its logical key, with the
+ * source reference and task it became. A child row is written once.
+ */
+export const DECOMPOSITION_STEP: SchemaStep = {
+  id: '0016_decompositions',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_decompositions (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      epic_task_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      proposal TEXT NOT NULL,
+      proposal_sha256 TEXT NOT NULL CHECK (length(proposal_sha256) = 64),
+      status TEXT NOT NULL CHECK (status IN ('awaiting_scope', 'creating', 'created')),
+      scope_decision_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, epic_task_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_epic_children (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      epic_task_id TEXT NOT NULL,
+      child_key TEXT NOT NULL,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      task_id TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, epic_task_id, child_key)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -637,6 +670,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   ROLE_REGISTRY_STEP,
   CONTEXT_BUNDLE_STEP,
   REFINEMENT_STEP,
+  DECOMPOSITION_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -673,4 +707,6 @@ export const OWF_TABLES = [
   'owf_role_instances',
   'owf_context_bundles',
   'owf_refinements',
+  'owf_decompositions',
+  'owf_epic_children',
 ] as const;

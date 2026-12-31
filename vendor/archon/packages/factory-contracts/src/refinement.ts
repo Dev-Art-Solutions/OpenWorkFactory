@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { modelClassSchema } from './agent';
 import { idSchema, refSchema, schemaVersionSchema } from './ids';
-import { riskSchema } from './task';
+import { prioritySchema, riskSchema } from './task';
 
 /**
  * What a PO refinement returns (P06-03): `ready` with a spec, `questions` that
@@ -128,3 +128,40 @@ export const refinementResultSchema = z.discriminatedUnion('outcome', [
   }),
 ]);
 export type RefinementResult = z.infer<typeof refinementResultSchema>;
+
+/**
+ * An epic's decomposition (P06-04): atomic children with a logical key each,
+ * explicit dependencies between them, and anything the PO adds beyond the epic
+ * as written declared as a scope change, which a human must confirm before a
+ * child is created. The key is the child's identity: `epic id + key` is the
+ * idempotency key of its creation, so a retry never duplicates a child.
+ */
+export const childKeySchema = z.string().regex(/^[a-z][a-z0-9-]{0,62}$/, 'a lower-case slug');
+
+export const decompositionChildSchema = z.strictObject({
+  key: childKeySchema,
+  title: text(500).min(1),
+  description: text(100_000),
+  type: z.enum(['feature', 'bug', 'chore', 'research', 'content']),
+  priority: prioritySchema,
+  risk: riskSchema,
+  acceptanceCriteria: z.array(text(2_000).min(1)).min(1).max(50),
+  /** Keys of sibling children this one needs first. */
+  dependsOn: z.array(childKeySchema).max(50),
+  repository: text(500).min(1).optional(),
+  /** What this child delivers; two children never deliver the same thing. */
+  inScope: z.array(text(1_000).min(1)).min(1).max(50),
+  testImpact: text(5_000).min(1),
+});
+export type DecompositionChild = z.infer<typeof decompositionChildSchema>;
+
+export const decompositionProposalSchema = z.strictObject({
+  schemaVersion: schemaVersionSchema,
+  children: z.array(decompositionChildSchema).min(1).max(50),
+  /** Work beyond the epic as written; each needs a human's confirmation. */
+  scopeChanges: z
+    .array(z.strictObject({ item: text(1_000).min(1), reason: text(2_000).min(1) }))
+    .max(20),
+  evidence: z.array(refSchema).max(100),
+});
+export type DecompositionProposal = z.infer<typeof decompositionProposalSchema>;

@@ -176,11 +176,14 @@ describe('Atelier capability flags follow the map', () => {
       [...KNOWLEDGE_CAPABILITIES].sort()
     );
     for (const [method, capability] of Object.entries(KNOWLEDGE_METHOD_CAPABILITY)) {
-      const op = ATELIER_KNOWLEDGE_MAP[method as keyof typeof ATELIER_KNOWLEDGE_MAP];
+      const op: AtelierOperation =
+        ATELIER_KNOWLEDGE_MAP[method as keyof typeof ATELIER_KNOWLEDGE_MAP];
       expect(ATELIER_KNOWLEDGE_CAPABILITIES[capability], method).toBe(op.support !== 'unsupported');
     }
     expect(ATELIER_KNOWLEDGE_CAPABILITIES.versions).toBe(
-      ATELIER_KNOWLEDGE_MAP.get.tools.includes('atelier_document_versions_list')
+      (ATELIER_KNOWLEDGE_MAP.get.tools as readonly string[]).includes(
+        'atelier_document_versions_list'
+      )
     );
   });
 });

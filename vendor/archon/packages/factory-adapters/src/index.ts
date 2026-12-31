@@ -13,3 +13,4 @@ export * from './atelier-mcp';
 export * from './atelier-identity';
 export * from './atelier-task-source';
 export * from './atelier-fake';
+export * from './atelier-knowledge';

@@ -123,24 +123,24 @@ export const ATELIER_TASK_SOURCE_MAP = {
 
 export const ATELIER_KNOWLEDGE_MAP = {
   search: {
-    support: 'unsupported',
-    tools: [],
+    support: 'partial',
+    tools: ['atelier_documents_list', 'atelier_documents_get'],
     notes:
-      'documents_list takes only limit and cursor; there is no text search. The search capability is off; get and propose work.',
+      'documents_list takes only limit and cursor: no text search and no project filter. OWF reads up to a bounded number of the project documents (content cached by updatedAt) and ranks them lexically itself.',
     card: 'P05-04',
   },
   get: {
     support: 'supported',
-    tools: ['atelier_documents_get', 'atelier_document_versions_list'],
+    tools: ['atelier_documents_get'],
     notes:
-      'A named version comes from document_versions_list. Atelier documents carry no approval status, so provenance.approval is "none" and approvedOnly filters exclude them.',
+      'Current revision only: document_versions_list lists snapshots without content and no tool reads one, so another revision is a version_conflict and the versions capability is off. Atelier documents carry no approval status: provenance.approval is "recorded" only for an OWF ledger decision on the exact content, otherwise "none", and approvedOnly excludes them.',
     card: 'P05-04',
   },
   propose: {
     support: 'partial',
     tools: ['atelier_documents_create'],
     notes:
-      'Creates a private richtext document for a person to review; approval stays outside Atelier.',
+      'Creates a private richtext document in the bound project for a person to review; proposing never approves.',
     card: 'P05-04',
   },
 } as const satisfies Record<KnowledgeMethod, AtelierOperation>;
@@ -209,8 +209,8 @@ export const ATELIER_TASK_SOURCE_CAPABILITIES: TaskSourceCapabilities = {
 };
 
 export const ATELIER_KNOWLEDGE_CAPABILITIES: KnowledgeCapabilities = {
-  search: false,
-  versions: true,
+  search: true,
+  versions: false,
   propose: true,
 };
 

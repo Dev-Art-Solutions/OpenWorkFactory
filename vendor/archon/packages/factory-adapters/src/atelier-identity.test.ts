@@ -72,7 +72,7 @@ describe('connectAtelier — exclusive-owner mode', () => {
         scopes: READ_WRITE,
       },
       taskSource: ATELIER_TASK_SOURCE_CAPABILITIES,
-      knowledge: { search: false, versions: true, propose: true },
+      knowledge: { search: true, versions: false, propose: true },
       unavailable: {},
       verifiedAt: '2026-12-31T10:00:00.000Z',
     });
@@ -99,7 +99,7 @@ describe('connectAtelier — exclusive-owner mode', () => {
       epics: false,
       writeBack: false,
     });
-    expect(session.knowledge).toEqual({ search: false, versions: true, propose: false });
+    expect(session.knowledge).toEqual({ search: true, versions: false, propose: false });
   });
 
   test('scope denial: writing without mcp:write is forbidden', async () => {
@@ -179,8 +179,9 @@ describe('connectAtelier — exclusive-owner mode', () => {
     expect(session.knowledge).toEqual({ search: false, versions: false, propose: false });
     expect(session.unavailable).toEqual({
       attachArtifact: ['atelier_attachments_link'],
+      search: ['atelier_documents_list', 'atelier_documents_get'],
       propose: ['atelier_documents_create'],
-      get: ['atelier_documents_get', 'atelier_document_versions_list'],
+      get: ['atelier_documents_get'],
     });
   });
 

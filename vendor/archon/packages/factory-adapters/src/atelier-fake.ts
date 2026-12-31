@@ -243,6 +243,19 @@ export interface FakeAtelierTask {
   updatedAt: string;
 }
 
+export interface FakeAtelierDocument {
+  _id: string;
+  title: string;
+  type: 'richtext' | 'sheet';
+  ownerId: string;
+  visibility: 'private' | 'team' | 'org';
+  projectId: string | null;
+  version: number;
+  content: { json?: unknown; html?: string } | Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** A 24-hex id that sorts with `n`, like a document id created n-th. */
 export function fakeAtelierId(n: number): string {
   return n.toString(16).padStart(24, '0');
@@ -292,10 +305,12 @@ function pick<T extends object>(value: T, fields: readonly string[]): Record<str
  */
 export function fakeAtelierWorld(
   projects: FakeAtelierProject[],
-  tasks: FakeAtelierTask[]
+  tasks: FakeAtelierTask[],
+  documents: FakeAtelierDocument[] = []
 ): {
   projects: FakeAtelierProject[];
   tasks: FakeAtelierTask[];
+  documents: FakeAtelierDocument[];
   handlers: Record<string, FakeToolHandler>;
   /** Successful `tasks_update` calls so far. */
   writes: () => number;
@@ -320,10 +335,86 @@ export function fakeAtelierWorld(
       ...(sorted.length > limit ? { nextCursor: items.at(-1)?._id } : {}),
     };
   };
+  const serializeDoc = (doc: FakeAtelierDocument, withContent: boolean) => ({
+    id: doc._id,
+    title: doc.title,
+    type: doc.type,
+    ownerId: doc.ownerId,
+    visibility: doc.visibility,
+    teamIds: [],
+    sharedUserIds: [],
+    projectId: doc.projectId,
+    version: doc.version,
+    shareEnabled: false,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    updatedBy: doc.ownerId,
+    ...(withContent ? { content: doc.content } : {}),
+  });
+  const createdByKey = new Map<string, { input: string; result: unknown }>();
+  let nextDoc = 0xd000;
   return {
     projects,
     tasks,
+    documents,
     handlers: {
+      // Atelier's listDocuments: newest first, no content, `{documents, nextCursor: id | null}`.
+      atelier_documents_list: args => {
+        const limit = Math.max(1, Math.min(100, Number(args.limit ?? 25)));
+        const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+        const sorted = [...documents]
+          .filter(d => cursor === undefined || d._id < cursor)
+          .sort((a, b) => (a._id < b._id ? 1 : -1));
+        const page = sorted.slice(0, limit);
+        return {
+          documents: page.map(d => serializeDoc(d, false)),
+          nextCursor: sorted.length > limit ? (page.at(-1)?._id ?? null) : null,
+        };
+      },
+      atelier_documents_get: args => {
+        const doc = documents.find(d => d._id === args.id);
+        if (!doc) throw new FakeAtelierToolError('NOT_FOUND', 'Document not found.');
+        return serializeDoc(doc, true);
+      },
+      // createDocument behind Atelier's idempotency wrapper (same key + input → same result).
+      atelier_documents_create: args => {
+        const key = String(args.idempotencyKey);
+        const { idempotencyKey: _key, ...request } = args;
+        const fingerprint = JSON.stringify(request);
+        const seen = createdByKey.get(key);
+        if (seen) {
+          if (seen.input !== fingerprint) {
+            throw new FakeAtelierToolError(
+              'IDEMPOTENCY_CONFLICT',
+              'The key was used for another request.'
+            );
+          }
+          return seen.result;
+        }
+        const now = new Date().toISOString();
+        const doc: FakeAtelierDocument = {
+          _id: fakeAtelierId(nextDoc++),
+          title:
+            String(args.title ?? '')
+              .trim()
+              .slice(0, 200) || 'Untitled document',
+          type: args.type === 'sheet' ? 'sheet' : 'richtext',
+          ownerId: 'owf-agent',
+          visibility: (args.visibility as FakeAtelierDocument['visibility']) ?? 'private',
+          projectId: typeof args.projectId === 'string' ? args.projectId : null,
+          version: args.content === undefined ? 0 : 1,
+          content: (args.content as FakeAtelierDocument['content']) ?? {
+            json: { type: 'doc', content: [] },
+            html: '',
+          },
+          createdAt: now,
+          updatedAt: now,
+        };
+        documents.push(doc);
+        const result = serializeDoc(doc, true);
+        createdByKey.set(key, { input: fingerprint, result });
+        return result;
+      },
       atelier_projects_list: args => page(projects, args, PROJECT_LIST_FIELDS),
       atelier_tasks_list: args => page(tasks, args, TASK_LIST_FIELDS),
       atelier_tasks_get: args => {

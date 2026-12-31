@@ -183,11 +183,8 @@ export async function connectAtelier(
       unavailable[method] = lacking;
     }
   }
-  const versionTools = missing(ATELIER_KNOWLEDGE_MAP.get.tools);
-  if (versionTools.length > 0) {
-    knowledge.versions = false;
-    unavailable.get = versionTools;
-  }
+  const getTools = missing(ATELIER_KNOWLEDGE_MAP.get.tools);
+  if (getTools.length > 0) unavailable.get = getTools;
 
   return {
     source: ATELIER_SOURCE,

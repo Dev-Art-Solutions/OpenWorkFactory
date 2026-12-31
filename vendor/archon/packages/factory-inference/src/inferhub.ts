@@ -207,3 +207,145 @@ export function inferHubCoordinator(
 ): InferHubAdapter {
   return inferHubAdapter('coordinator', profile, options);
 }
+
+// --- Standalone (solo) node ----------------------------------------------------
+
+/**
+ * What a solo node reports about itself (InferHub README "Solo mode", and
+ * `LocalStatusEndpoints.cs`): `GET /health` is open and says `mode: "solo"`;
+ * `GET /api/status` is a smaller document than the hub's, with the node's
+ * capability kinds (`chat`, `embed`, `transcribe`, ...), its enforced
+ * concurrency and its models.
+ */
+export interface SoloNodeStatus {
+  mode: 'solo';
+  nodeVersion?: string;
+  backend?: { name?: string; health?: string | null };
+  kinds: string[];
+  concurrency: { limit: number; inFlight: number } | null;
+  models: string[];
+}
+
+export interface NodeCapabilityReport {
+  status: SoloNodeStatus;
+  profile: ProfileCheck;
+  /** Problems that make the profile wrong for this node. */
+  problems: string[];
+  /** What a solo node does not do that a coordinator does; facts, not failures. */
+  limitations: string[];
+}
+
+/** Limits of a solo node relative to a coordinator, from the README's "What it serves". */
+export const SOLO_NODE_LIMITATIONS = [
+  'no routing or failover: one machine, one backend',
+  'no community or shared compute: models are only this node',
+  'no fleet APIs (/api/admin, /metrics, /console answer 404)',
+  'concurrency over the node cap waits LocalApi:MaxWaitSeconds, then 503 + Retry-After',
+  'tool calls and structured output are translated to the backend; whether a model honours them depends on that model',
+] as const;
+
+export interface InferHubNodeAdapter extends InferHubAdapter {
+  status(signal?: AbortSignal): Promise<SoloNodeStatus>;
+  checkCapabilities(signal?: AbortSignal): Promise<NodeCapabilityReport>;
+}
+
+export function inferHubNode(
+  profile: ResolvedProfile,
+  options: Omit<InferHubOptions, 'allowCommunity'> = {}
+): InferHubNodeAdapter {
+  const adapter = inferHubAdapter('node', profile, options);
+  const doFetch = options.fetch ?? fetch;
+  const origin = new URL(profile.profile.endpoint).origin;
+
+  async function getJson(path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    let response: Response;
+    try {
+      response = await doFetch(`${origin}${path}`, {
+        headers: { accept: 'application/json', ...profile.authHeaders() },
+        signal: signal ?? AbortSignal.timeout(profile.profile.limits.connectTimeoutMs),
+      });
+    } catch (error) {
+      throw profile.redactError(
+        new FactoryError(
+          'source_unavailable',
+          `${profile.id}: ${path}: ${(error as Error).message}`,
+          true,
+          {
+            profile: profile.id,
+          }
+        )
+      );
+    }
+    if (!response.ok)
+      throw new FactoryError(
+        'source_unavailable',
+        `${profile.id}: ${path} → ${response.status}`,
+        response.status >= 500,
+        {
+          profile: profile.id,
+          status: response.status,
+        }
+      );
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  async function status(signal?: AbortSignal): Promise<SoloNodeStatus> {
+    const health = await getJson('/health', signal);
+    if (health.mode !== 'solo')
+      throw new FactoryError(
+        'missing_capability',
+        `${profile.id}: ${origin} is not a solo InferHub node (health mode ${String(health.mode ?? 'absent')})`,
+        false,
+        { profile: profile.id, mode: health.mode ?? null }
+      );
+    const doc = await getJson('/api/status', signal);
+    const concurrency = doc.concurrency as
+      | { limit?: unknown; inFlight?: unknown }
+      | null
+      | undefined;
+    const backend = (doc.backend ?? {}) as { name?: unknown; health?: unknown };
+    return {
+      mode: 'solo',
+      ...(typeof doc.nodeVersion === 'string' ? { nodeVersion: doc.nodeVersion } : {}),
+      backend: {
+        ...(typeof backend.name === 'string' ? { name: backend.name } : {}),
+        health: typeof backend.health === 'string' ? backend.health : null,
+      },
+      kinds: Array.isArray(doc.capabilities) ? doc.capabilities.map(String) : [],
+      concurrency:
+        concurrency && typeof concurrency.limit === 'number'
+          ? { limit: concurrency.limit, inFlight: Number(concurrency.inFlight ?? 0) }
+          : null,
+      models: Array.isArray(doc.models)
+        ? doc.models.map(m => String((m as { name?: unknown }).name ?? '')).filter(Boolean)
+        : [],
+    };
+  }
+
+  return {
+    ...adapter,
+    status,
+    async checkCapabilities(signal) {
+      const nodeStatus = await status(signal);
+      const check = await adapter.checkProfile(signal);
+      const problems: string[] = [];
+      if (!nodeStatus.kinds.includes('chat')) problems.push('the node does not serve chat');
+      for (const model of check.missing) problems.push(`model ${model} is not on the node`);
+      if (check.community.length > 0)
+        problems.push(`a solo node listed community models: ${check.community.join(', ')}`);
+      const limit = profile.profile.limits.maxConcurrentRequests;
+      if (nodeStatus.concurrency && limit > nodeStatus.concurrency.limit)
+        problems.push(
+          `profile allows ${limit} concurrent requests but the node enforces ${nodeStatus.concurrency.limit}`
+        );
+      if (nodeStatus.backend?.health && nodeStatus.backend.health !== 'healthy')
+        problems.push(`backend health is ${nodeStatus.backend.health}`);
+      return {
+        status: nodeStatus,
+        profile: check,
+        problems,
+        limitations: [...SOLO_NODE_LIMITATIONS],
+      };
+    },
+  };
+}

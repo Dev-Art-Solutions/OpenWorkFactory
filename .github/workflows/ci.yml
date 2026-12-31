@@ -48,7 +48,7 @@ jobs:
       - name: OWF factory packages
         working-directory: vendor/archon
         run: |
-          for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control; do
+          for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control factory-inference; do
             (cd "packages/$pkg" && bun test) || exit 1
           done
       - name: OWF factory commands (no network)

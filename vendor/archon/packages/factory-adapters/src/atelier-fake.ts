@@ -297,7 +297,10 @@ export function fakeAtelierWorld(
   projects: FakeAtelierProject[];
   tasks: FakeAtelierTask[];
   handlers: Record<string, FakeToolHandler>;
+  /** Successful `tasks_update` calls so far. */
+  writes: () => number;
 } {
+  let updateCount = 0;
   const page = <T extends { _id: string }>(
     rows: T[],
     args: Record<string, unknown>,
@@ -328,6 +331,55 @@ export function fakeAtelierWorld(
         if (!task) throw new FakeAtelierToolError('NOT_FOUND', 'Task not found.');
         return structuredClone(task);
       },
+      // Atelier's updateTask: validate, then updateOne({_id, updatedAt: expected}); 0 matched → CONFLICT.
+      atelier_tasks_update: args => {
+        const task = tasks.find(t => t._id === args.id);
+        if (!task) throw new FakeAtelierToolError('NOT_FOUND', 'Task not found.');
+        const expected = new Date(String(args.expectedUpdatedAt));
+        if (Number.isNaN(expected.getTime())) {
+          throw new FakeAtelierToolError(
+            'VALIDATION_ERROR',
+            'expectedUpdatedAt must be an ISO date-time.'
+          );
+        }
+        const raw = (args.patch ?? {}) as Record<string, unknown>;
+        const updates: Partial<FakeAtelierTask> = {};
+        if (raw.title !== undefined) updates.title = String(raw.title).trim().slice(0, 300);
+        if (raw.description !== undefined)
+          updates.description = String(raw.description).trim().slice(0, 20_000);
+        if (raw.priority !== undefined) {
+          if (!['low', 'medium', 'high', 'urgent'].includes(String(raw.priority))) {
+            throw new FakeAtelierToolError('VALIDATION_ERROR', 'Invalid task priority.');
+          }
+          updates.priority = raw.priority as FakeAtelierTask['priority'];
+        }
+        if (raw.status !== undefined) {
+          const project = projects.find(p => p._id === task.projectId);
+          if (!project?.taskStatuses.some(s => s.key === raw.status)) {
+            throw new FakeAtelierToolError(
+              'VALIDATION_ERROR',
+              'Task status is not a project column.'
+            );
+          }
+          updates.status = String(raw.status);
+        }
+        if (Object.keys(updates).length === 0) {
+          throw new FakeAtelierToolError('VALIDATION_ERROR', 'No supported task fields supplied.');
+        }
+        if (new Date(task.updatedAt).getTime() !== expected.getTime()) {
+          throw new FakeAtelierToolError(
+            'CONFLICT',
+            'The task changed after it was read. Fetch it and retry.'
+          );
+        }
+        const now = new Date(
+          Math.max(Date.now(), new Date(task.updatedAt).getTime() + 1)
+        ).toISOString();
+        Object.assign(task, updates, { updatedAt: now });
+        updateCount++;
+        return { id: task._id, updatedAt: now };
+      },
     },
+    writes: () => updateCount,
   };
 }

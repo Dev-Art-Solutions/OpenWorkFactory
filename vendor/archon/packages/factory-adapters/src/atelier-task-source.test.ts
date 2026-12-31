@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { FactoryError, type Task, newId, taskSchema } from '@archon/factory-contracts';
+import {
+  FactoryError,
+  type FactoryErrorCode,
+  type Task,
+  newId,
+  taskSchema,
+} from '@archon/factory-contracts';
 import {
   FAKE_ATELIER_STATUSES,
   type FakeAtelier,
@@ -359,7 +365,7 @@ describe('AtelierTaskSource — deduplication and outage', () => {
 });
 
 describe('AtelierTaskSource — capabilities and registry', () => {
-  test('writes stay off until P05-03b, even for a read-write session', async () => {
+  test('a read-write session writes back; claims, children, decisions and attachments stay off', async () => {
     const { source } = await setup([task(1)]);
     expect(await source.capabilities()).toEqual({
       atomicClaim: false,
@@ -367,11 +373,36 @@ describe('AtelierTaskSource — capabilities and registry', () => {
       decisions: false,
       attachments: false,
       epics: false,
-      writeBack: false,
+      writeBack: true,
     });
     const guarded = guardTaskSource(source);
+    const ref = { source: 'atelier', externalId: fakeAtelierId(1) };
+    const claim = { runId: newId(), fence: 1, expiresAt: ts(90) };
+    for (const [capability, call] of [
+      ['atomicClaim', () => guarded.claimTask(ref, claim, 'k-claim')],
+      ['atomicClaim', () => guarded.releaseClaim(ref, claim, 'k-release')],
+      [
+        'epics',
+        () =>
+          guarded.createChildTask(
+            ref,
+            { title: 'c', type: 'feature', priority: 'p2', risk: 'low' },
+            'k-c'
+          ),
+      ],
+    ] as const) {
+      const error = await failure(call());
+      expect(error.code).toBe('missing_capability');
+      expect(error.details).toMatchObject({ capability, source: 'atelier' });
+    }
+    expect(fake?.calls).toEqual([]);
+  });
+
+  test('a read-only session cannot write back', async () => {
+    const { source } = await setup([task(1)], { write: false });
+    expect((await source.capabilities()).writeBack).toBe(false);
     const error = await failure(
-      guarded.updateTask(
+      guardTaskSource(source).updateTask(
         { source: 'atelier', externalId: fakeAtelierId(1) },
         { title: 'x' },
         ts(1),
@@ -379,7 +410,6 @@ describe('AtelierTaskSource — capabilities and registry', () => {
       )
     );
     expect(error.code).toBe('missing_capability');
-    expect(error.details).toMatchObject({ capability: 'writeBack', source: 'atelier' });
   });
 
   test('bindings are validated: 24-hex ids, no project bound twice', async () => {
@@ -441,5 +471,120 @@ describe('AtelierTaskSource — capabilities and registry', () => {
       )
     );
     expect(noProjects.code).toBe('validation_failed');
+  });
+});
+
+describe('AtelierTaskSource — compare-and-set writes', () => {
+  const STATUS_MAP = { READY: 'todo', EXECUTING: 'in_progress', READY_FOR_USER: 'review' } as const;
+  const ref = (n: number) => ({ source: 'atelier', externalId: fakeAtelierId(n) });
+
+  async function writable(tasks: FakeAtelierTask[]) {
+    return setup(tasks, { bindings: [{ ...BINDING, statusMap: STATUS_MAP }] });
+  }
+
+  test('a write at the current version lands and returns the new version', async () => {
+    const { source, world } = await writable([task(1)]);
+    const updated = await source.updateTask(
+      ref(1),
+      { title: 'Ship checkout', priority: 'p0', status: 'READY_FOR_USER' },
+      ts(1),
+      'upd-1'
+    );
+    expect(fake?.calls.find(c => c.name === 'atelier_tasks_update')?.args).toEqual({
+      id: fakeAtelierId(1),
+      expectedUpdatedAt: ts(1),
+      patch: { title: 'Ship checkout', priority: 'urgent', status: 'review' },
+    });
+    expect(updated).toMatchObject({ title: 'Ship checkout', priority: 'p0' });
+    expect(updated.externalVersion).not.toBe(ts(1));
+    expect(updated.externalVersion).toBe(world.tasks[0]?.updatedAt as string);
+    expect(world.writes()).toBe(1);
+  });
+
+  test('409: a task a person changed in between is a version conflict, and nothing is written', async () => {
+    const { source, world } = await writable([task(1)]);
+    const stored = world.tasks[0] as FakeAtelierTask;
+    stored.title = 'Edited by a person';
+    stored.updatedAt = ts(30);
+    const error = await failure(source.updateTask(ref(1), { title: 'Mine' }, ts(1), 'upd-1'));
+    expect(error.code).toBe('version_conflict');
+    expect(error.details).toMatchObject({ expected: ts(1), actual: ts(30) });
+    expect(calls('atelier_tasks_update')).toBe(0);
+    expect(stored.title).toBe('Edited by a person');
+  });
+
+  test('409 from Atelier itself, in a race after the read, is a version conflict too', async () => {
+    const { source, world } = await writable([task(1)]);
+    const update = world.handlers.atelier_tasks_update as (a: Record<string, unknown>) => unknown;
+    world.handlers.atelier_tasks_update = args => {
+      const stored = world.tasks[0] as FakeAtelierTask;
+      stored.title = 'Raced';
+      stored.updatedAt = ts(31); // a person saved between OWF's read and its write
+      return update(args);
+    };
+    const error = await failure(source.updateTask(ref(1), { title: 'Mine' }, ts(1), 'upd-1'));
+    expect(error.code).toBe('version_conflict');
+    expect(calls('atelier_tasks_update')).toBe(1);
+    expect(world.tasks[0]?.title).toBe('Raced');
+  });
+
+  test('a retry whose first attempt landed is recognised, not written twice', async () => {
+    const { source, world } = await writable([task(1)]);
+    // the first attempt reached Atelier, but its answer was lost
+    const stored = world.tasks[0] as FakeAtelierTask;
+    stored.title = 'Ship checkout';
+    stored.updatedAt = ts(40);
+    const result = await source.updateTask(ref(1), { title: 'Ship checkout' }, ts(1), 'upd-retry');
+    expect(result.externalVersion).toBe(ts(40));
+    expect(calls('atelier_tasks_update')).toBe(0);
+  });
+
+  test('a duplicate request with the same key is replayed; the key reused for another patch is a conflict', async () => {
+    const { source, world } = await writable([task(1)]);
+    const first = await source.updateTask(ref(1), { title: 'Once' }, ts(1), 'upd-dup');
+    const again = await source.updateTask(ref(1), { title: 'Once' }, ts(1), 'upd-dup');
+    expect(again).toEqual(first);
+    expect(world.writes()).toBe(1);
+    const reused = await failure(source.updateTask(ref(1), { title: 'Other' }, ts(1), 'upd-dup'));
+    expect(reused.code).toBe('conflict');
+  });
+
+  test('fields Atelier cannot hold, or would truncate, are refused before any write', async () => {
+    const { source } = await writable([task(1)]);
+    const cases: [Parameters<AtelierTaskSource['updateTask']>[1], FactoryErrorCode][] = [
+      [{ risk: 'high' }, 'missing_capability'],
+      [{ acceptanceCriteria: ['a'] }, 'missing_capability'],
+      [{ title: 'x'.repeat(301) }, 'validation_failed'],
+      [{ description: 'x'.repeat(20_001) }, 'validation_failed'],
+      [{ status: 'DONE' }, 'validation_failed'], // not in the status map
+    ];
+    for (const [patch, code] of cases) {
+      const error = await failure(
+        source.updateTask(ref(1), patch, ts(1), `bad-${code}-${Object.keys(patch)[0]}`)
+      );
+      expect(error.code).toBe(code);
+    }
+    expect(calls('atelier_tasks_update')).toBe(0);
+  });
+
+  test('a task outside the bound projects is not written', async () => {
+    const { source } = await writable([task(1), task(2, { projectId: P2 })]);
+    const error = await failure(source.updateTask(ref(2), { title: 'x' }, ts(2), 'upd-scope'));
+    expect(error.code).toBe('cross_scope_reference');
+    expect(calls('atelier_tasks_update')).toBe(0);
+  });
+
+  test('a deleted task is not_found; an outage is retryable', async () => {
+    const { source, world } = await writable([task(1)]);
+    const missing = await failure(source.updateTask(ref(7), { title: 'x' }, ts(1), 'upd-gone'));
+    expect(missing.code).toBe('not_found');
+    fake?.setOffline(true);
+    const down = await failure(source.updateTask(ref(1), { title: 'x' }, ts(1), 'upd-down'));
+    expect(down.code).toBe('source_unavailable');
+    expect(down.retryable).toBe(true);
+    fake?.setOffline(false);
+    // the failed attempt recorded nothing, so the same key works once Atelier is back
+    await source.updateTask(ref(1), { title: 'x' }, ts(1), 'upd-down');
+    expect(world.writes()).toBe(1);
   });
 });

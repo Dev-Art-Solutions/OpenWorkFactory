@@ -17,15 +17,19 @@ import {
   type TaskPatch,
   type TaskSourceAdapter,
   type TaskSourceCapabilities,
+  type TaskStatus,
   type TaskType,
+  taskPatchSchema,
+  taskStatusSchema,
   privacyPolicySchema,
   riskSchema,
   taskTypeSchema,
 } from '@archon/factory-contracts';
 import { z } from 'zod';
-import { ATELIER_ID_PATTERN, ATELIER_SOURCE } from './atelier-capabilities';
+import { ATELIER_ID_PATTERN, ATELIER_PRIORITY, ATELIER_SOURCE } from './atelier-capabilities';
 import { type AtelierSession, connectAtelier } from './atelier-identity';
 import { AtelierMcpClient } from './atelier-mcp';
+import { type IdempotencyLedger, InMemoryIdempotencyLedger } from './idempotency';
 import type { AdapterDefinition } from './registry';
 
 /**
@@ -56,8 +60,19 @@ import type { AdapterDefinition } from './registry';
  * - Completed tasks (the project's last status by order, or `done`) are not
  *   offered unless the binding includes them.
  *
- * Writes (claim, update, decisions, attachments) arrive in P05-03b and P05-05;
- * until then their capabilities are off.
+ * Writes (P05-03b): `updateTask` is a compare-and-set on Atelier's `updatedAt`
+ * (`tasks_update` with `expectedUpdatedAt`; a mismatch is 409 CONFLICT). Before
+ * writing, and again after a CONFLICT, the adapter re-reads the task: if it
+ * already holds every value of the patch, the write is taken as done (a retry
+ * whose first attempt landed but whose answer was lost), otherwise it is a
+ * `version_conflict` and nothing is written. Atelier truncates long titles and
+ * descriptions silently, so the adapter refuses them instead. Status goes through
+ * the binding's `statusMap`; risk and acceptance criteria have no Atelier field.
+ *
+ * Not offered: claims (`atomicClaim` off; Atelier has no claim field and its
+ * comments carry no compare-and-set, so a marker would not be atomic; OWF claims
+ * locally, architecture §4.3) and children (`epics` off; no parent link).
+ * Decisions and attachments arrive in P05-05.
  */
 
 export interface AtelierProjectBinding {
@@ -72,6 +87,8 @@ export interface AtelierProjectBinding {
   taskType?: TaskType;
   risk?: Risk;
   includeCompleted?: boolean;
+  /** OWF status → Atelier status key of this project. A status not mapped cannot be written. */
+  statusMap?: Partial<Record<TaskStatus, string>>;
 }
 
 export interface AtelierTaskSourceOptions {
@@ -81,6 +98,8 @@ export interface AtelierTaskSourceOptions {
   projects: readonly AtelierProjectBinding[];
   /** Tasks per intake page; defaults to 50. Atelier pages are read at 100. */
   pageSize?: number;
+  /** Replays writes by idempotency key; defaults to one in memory. Pass a durable one in production. */
+  ledger?: IdempotencyLedger;
 }
 
 /** What this card implements; the session can only turn these off further. */
@@ -90,7 +109,7 @@ const IMPLEMENTED: TaskSourceCapabilities = {
   decisions: false,
   attachments: false,
   epics: false,
-  writeBack: false,
+  writeBack: true,
 };
 
 const PRIORITY: Record<string, Priority> = { urgent: 'p0', high: 'p1', medium: 'p2', low: 'p3' };
@@ -173,6 +192,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
   /** Atelier task id → the full task at the version last read; skips unchanged `tasks_get`s. */
   private readonly cache = new Map<string, AtelierTask>();
   private passCounter = 0;
+  private readonly ledger: IdempotencyLedger;
   /** Tasks the last pass of each project held back, with the reason. */
   readonly held = new Map<string, { externalId: string; reason: string }[]>();
 
@@ -181,6 +201,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
     this.session = options.session;
     this.workspaceId = options.workspaceId;
     this.pageSize = Math.max(1, Math.min(500, options.pageSize ?? 50));
+    this.ledger = options.ledger ?? new InMemoryIdempotencyLedger();
     this.bindings = new Map();
     this.byAtelierId = new Map();
     for (const binding of options.projects) {
@@ -282,9 +303,147 @@ export class AtelierTaskSource implements TaskSourceAdapter {
   claimTask(_ref: SourceRef, _claim: SourceClaim, _idem: string): Promise<{ version: string }> {
     return this.notYet('atomicClaim');
   }
-  updateTask(_ref: SourceRef, _patch: TaskPatch, _expected: string, _idem: string): Promise<Task> {
-    return this.notYet('writeBack');
+  async updateTask(
+    ref: SourceRef,
+    patch: TaskPatch,
+    expectedVersion: string,
+    idem: string
+  ): Promise<Task> {
+    const parsed = taskPatchSchema.safeParse(patch);
+    if (!parsed.success) {
+      throw new FactoryError('validation_failed', 'invalid task patch', false, {
+        issues: parsed.error.issues.map(i => i.message),
+      });
+    }
+    return this.ledger.run(
+      `atelier:update:${ref.externalId}`,
+      idem,
+      { patch: parsed.data, expectedVersion },
+      () => this.writeTask(ref, parsed.data, expectedVersion)
+    );
   }
+
+  private async writeTask(
+    ref: SourceRef,
+    patch: TaskPatch,
+    expectedVersion: string
+  ): Promise<Task> {
+    if (ref.source !== ATELIER_SOURCE || !ATELIER_ID_PATTERN.test(ref.externalId)) {
+      throw new FactoryError('not_found', `${ref.source} ${ref.externalId} is not an Atelier task`);
+    }
+    const current = await this.fetchTask(ref.externalId);
+    const binding = this.byAtelierId.get(current.projectId);
+    if (!binding || !this.ownOrg(current.orgId)) {
+      throw new FactoryError(
+        'cross_scope_reference',
+        `Atelier task ${ref.externalId} is outside the projects bound to this workspace`,
+        false,
+        { source: ATELIER_SOURCE, externalId: ref.externalId }
+      );
+    }
+    const fields = this.atelierPatch(binding, patch);
+    const matches = (task: AtelierTask) =>
+      Object.entries(fields).every(
+        ([key, value]) => (task as Record<string, unknown>)[key] === value
+      );
+    const expected = this.version(expectedVersion);
+
+    if (toIso(current.updatedAt) !== expected) {
+      if (matches(current)) return this.getTask(ref); // an earlier attempt already landed
+      throw this.conflict(ref, expected, current.updatedAt);
+    }
+    try {
+      await this.client.callTool('atelier_tasks_update', {
+        id: ref.externalId,
+        expectedUpdatedAt: expected,
+        patch: fields,
+      });
+    } catch (error) {
+      if (!(error instanceof FactoryError && error.code === 'version_conflict')) throw error;
+      const after = await this.fetchTask(ref.externalId);
+      this.cache.set(after._id, after);
+      if (matches(after)) return this.getTask(ref);
+      throw this.conflict(ref, expected, after.updatedAt);
+    }
+    return this.getTask(ref);
+  }
+
+  private version(value: string): string {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      throw new FactoryError(
+        'validation_failed',
+        `expected version ${value} is not an Atelier timestamp`
+      );
+    }
+    return date.toISOString();
+  }
+
+  private conflict(ref: SourceRef, expected: string, actual: string): FactoryError {
+    return new FactoryError(
+      'version_conflict',
+      `Atelier task ${ref.externalId} changed after version ${expected}`,
+      false,
+      { source: ATELIER_SOURCE, externalId: ref.externalId, expected, actual: toIso(actual) }
+    );
+  }
+
+  /** The Atelier fields of an OWF patch; refuses what Atelier cannot hold or would truncate. */
+  private atelierPatch(binding: AtelierProjectBinding, patch: TaskPatch): Record<string, string> {
+    const unsupported = (['risk', 'acceptanceCriteria'] as const).filter(
+      f => patch[f] !== undefined
+    );
+    if (unsupported.length > 0) {
+      throw new FactoryError(
+        'missing_capability',
+        `Atelier tasks have no ${unsupported.join(' or ')} field`,
+        false,
+        { source: ATELIER_SOURCE, capability: 'writeBack', fields: unsupported }
+      );
+    }
+    const fields: Record<string, string> = {};
+    if (patch.title !== undefined) {
+      const title = patch.title.trim();
+      if (title.length === 0 || title.length > 300) {
+        throw new FactoryError(
+          'validation_failed',
+          'an Atelier task title is 1–300 characters',
+          false,
+          {
+            length: title.length,
+          }
+        );
+      }
+      fields.title = title;
+    }
+    if (patch.description !== undefined) {
+      const description = patch.description.trim();
+      if (description.length > 20_000) {
+        throw new FactoryError(
+          'validation_failed',
+          'an Atelier task description is at most 20 000 characters',
+          false,
+          { length: description.length }
+        );
+      }
+      fields.description = description;
+    }
+    if (patch.priority !== undefined) fields.priority = ATELIER_PRIORITY[patch.priority];
+    if (patch.status !== undefined) {
+      const key = binding.statusMap?.[patch.status];
+      if (!key) {
+        throw new FactoryError(
+          'validation_failed',
+          `no Atelier status is mapped for ${patch.status} in project ${binding.atelierProjectId}`,
+          false,
+          { status: patch.status }
+        );
+      }
+      fields.status = key;
+    }
+    return fields;
+  }
+
   createChildTask(_epic: SourceRef, _input: NewTaskInput, _idem: string): Promise<SourceRef> {
     return this.notYet('epics');
   }
@@ -571,6 +730,7 @@ const bindingSchema = z.strictObject({
   taskType: taskTypeSchema.optional(),
   risk: riskSchema.optional(),
   includeCompleted: z.boolean().optional(),
+  statusMap: z.partialRecord(taskStatusSchema, z.string().min(1).max(100)).optional(),
 });
 
 export const atelierTaskSourceConfigSchema = z.strictObject({

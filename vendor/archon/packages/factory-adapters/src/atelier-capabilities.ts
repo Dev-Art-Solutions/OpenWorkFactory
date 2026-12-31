@@ -72,17 +72,17 @@ export const ATELIER_TASK_SOURCE_MAP = {
     card: 'P05-03a',
   },
   claimTask: {
-    support: 'emulated',
-    tools: ['atelier_tasks_get', 'atelier_tasks_update', 'atelier_comments_create'],
+    support: 'unsupported',
+    tools: [],
     notes:
-      'Atelier tasks have no claim or lease field. A claim is a CAS write (expectedUpdatedAt) plus a claim comment carrying run id, fence and expiry; a lost CAS race is a 409 CONFLICT.',
+      'Atelier tasks have no claim or lease field, and comments carry no compare-and-set, so a claim marker would not be atomic: two claimants could both post one. atomicClaim is off and OWF claims locally (architecture §4.3).',
     card: 'P05-03b',
   },
   updateTask: {
     support: 'partial',
     tools: ['atelier_tasks_update'],
     notes:
-      'expectedUpdatedAt is a real compare-and-set (409 CONFLICT on mismatch). status must be a key of the project taskStatuses map; priority maps p0→urgent, p1→high, p2→medium, p3→low; risk and acceptanceCriteria have no Atelier field. Titles over 300 and descriptions over 20 000 characters do not fit.',
+      'expectedUpdatedAt is a real compare-and-set (409 CONFLICT on mismatch); a patch the task already holds is taken as done. status goes through the binding statusMap to a project column; priority maps p0→urgent, p1→high, p2→medium, p3→low; risk and acceptanceCriteria have no Atelier field. Atelier truncates titles over 300 and descriptions over 20 000 characters silently, so OWF refuses them.',
     card: 'P05-03b',
   },
   createChildTask: {
@@ -114,9 +114,9 @@ export const ATELIER_TASK_SOURCE_MAP = {
     card: 'P05-05b',
   },
   releaseClaim: {
-    support: 'emulated',
-    tools: ['atelier_tasks_get', 'atelier_tasks_update', 'atelier_comments_create'],
-    notes: 'The inverse of claimTask: a CAS write plus a release comment for the same fence.',
+    support: 'unsupported',
+    tools: [],
+    notes: 'No claim is taken in Atelier, so none is released there; OWF releases its local claim.',
     card: 'P05-03b',
   },
 } as const satisfies Record<TaskSourceMethod, AtelierOperation>;

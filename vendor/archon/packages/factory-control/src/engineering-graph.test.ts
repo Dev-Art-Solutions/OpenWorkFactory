@@ -434,6 +434,14 @@ describe('engineering records', () => {
   };
 
   test('valid records of each kind parse', () => {
+    expect(
+      engineeringEvidenceSchema.parse({
+        ...evidence,
+        status: 'BLOCKED',
+        exitCode: undefined,
+        signal: 'SIGTERM',
+      }).signal
+    ).toBe('SIGTERM');
     expect(engineeringSpecSchema.parse(spec).kind).toBe('spec');
     expect(changeSchema.parse(change).kind).toBe('change');
     expect(findingSchema.parse(finding).kind).toBe('finding');
@@ -509,6 +517,20 @@ describe('engineering records', () => {
         engineeringEvidenceSchema.parse({ ...evidence, finishedAt: '2026-12-31T09:00:00.000Z' }),
     ],
     ['an unknown gate', () => engineeringEvidenceSchema.parse({ ...evidence, gate: 'G12' })],
+    [
+      'a killed process that also claims an exit code',
+      () => engineeringEvidenceSchema.parse({ ...evidence, status: 'BLOCKED', signal: 'SIGTERM' }),
+    ],
+    [
+      'a killed process recorded as FAIL',
+      () =>
+        engineeringEvidenceSchema.parse({
+          ...evidence,
+          status: 'FAIL',
+          exitCode: undefined,
+          signal: 'SIGKILL',
+        }),
+    ],
   ];
   test.each(refused)('%s is refused', (_name, parse) => {
     expect(parse).toThrow();

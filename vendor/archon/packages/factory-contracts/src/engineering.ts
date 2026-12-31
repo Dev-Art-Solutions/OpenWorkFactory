@@ -222,8 +222,12 @@ export const engineeringEvidenceSchema = z
     executorVersion: z.string().min(1),
     policyVersion: z.string().min(1),
     command: z.string().min(1).max(4000),
-    /** The real exit code; absent only when nothing ran (NOT_RUN, SKIPPED_BY_POLICY). */
+    /**
+     * The real exit code; absent when nothing ran (NOT_RUN, SKIPPED_BY_POLICY), or when the
+     * process was killed by a signal (then `signal` names it and the gate is BLOCKED).
+     */
     exitCode: z.number().int().optional(),
+    signal: z.string().min(1).max(32).optional(),
     startedAt: timestampSchema,
     finishedAt: timestampSchema,
     outputHash: sha256Schema,
@@ -237,12 +241,17 @@ export const engineeringEvidenceSchema = z
   })
   .refine(
     e =>
-      (e.status === 'NOT_RUN' || e.status === 'SKIPPED_BY_POLICY') === (e.exitCode === undefined),
+      (e.status === 'NOT_RUN' || e.status === 'SKIPPED_BY_POLICY') ===
+      (e.exitCode === undefined && e.signal === undefined),
     {
-      message: 'a gate that ran records its exit code; one that did not records none',
+      message: 'a gate that ran records its exit code or signal; one that did not records neither',
       path: ['exitCode'],
     }
   )
+  .refine(e => e.signal === undefined || (e.exitCode === undefined && e.status === 'BLOCKED'), {
+    message: 'a process killed by a signal has no exit code and blocks its gate',
+    path: ['signal'],
+  })
   .refine(e => e.status !== 'PASS' || e.exitCode === 0, {
     message: 'PASS needs exit code 0',
     path: ['status'],
@@ -319,3 +328,50 @@ export const packFlowSchema = z.strictObject({
 });
 export type PackFlow = z.infer<typeof packFlowSchema>;
 export type PackFlowArrow = PackFlow['arrows'][number];
+
+const policyPathSchema = z
+  .string()
+  .min(1)
+  .max(500)
+  .refine(
+    v => !v.startsWith('/') && !/^[A-Za-z]:/.test(v) && !v.split(/[\\/]/).includes('..'),
+    'must be a relative path inside the repository'
+  );
+
+/**
+ * A project's trusted build policy (gate G2): the exact commands its build, lint and unit
+ * steps run, as argument vectors (no shell), approved by a human and pinned by hash. An
+ * agent cannot change it: the runner refuses any policy whose hash is not the approved one.
+ */
+export const buildPolicySchema = z
+  .strictObject({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+    version: z.number().int().min(1),
+    steps: z
+      .array(
+        z.strictObject({
+          name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+          gate: engineeringGateSchema,
+          /** Program and arguments, run without a shell in the run's worktree. */
+          argv: z.array(z.string().min(1).max(4000)).min(1).max(100),
+          timeoutMs: z
+            .number()
+            .int()
+            .min(1000)
+            .max(6 * 60 * 60 * 1000),
+          /** A failing required step fails the gate and stops the steps after it. */
+          required: z.boolean(),
+          /** Report files the step writes (JUnit, coverage), relative to the worktree. */
+          reports: z.array(policyPathSchema).max(20).default([]),
+        })
+      )
+      .min(1)
+      .max(20),
+    /** Variables passed to every step besides the runner's minimal environment. */
+    env: z.record(z.string().regex(/^[A-Z_][A-Z0-9_]*$/), z.string().max(4000)).default({}),
+  })
+  .refine(p => new Set(p.steps.map(s => s.name)).size === p.steps.length, {
+    message: 'step names are unique',
+    path: ['steps'],
+  });
+export type BuildPolicy = z.infer<typeof buildPolicySchema>;

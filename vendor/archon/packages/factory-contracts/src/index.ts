@@ -10,3 +10,4 @@ export * from './error';
 export * from './evidence';
 export * from './agent';
 export * from './references';
+export * from './transitions';

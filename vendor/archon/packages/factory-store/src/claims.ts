@@ -1,4 +1,4 @@
-import { FactoryError, newId } from '@archon/factory-contracts';
+import { FactoryError, LEASED_TASK_STATUSES, newId } from '@archon/factory-contracts';
 import type { FactoryDb, FactoryQuery } from './db';
 import { appendEvent } from './events';
 
@@ -61,15 +61,40 @@ export interface ClaimService {
 
 export const taskLeaseKey = (taskId: string): string => `task:${taskId}`;
 
-interface LeaseRow {
+export interface LeaseRow {
   lease_key: string;
   owner: string | null;
   fencing_token: number;
   expires_at: string | null;
 }
 
-/** The task statuses a lease covers; expiry moves these to RETRY_WAIT. */
-const LEASED_STATUSES = ['CLAIMED', 'EXECUTING'] as const;
+/** Throw unless `claim` still holds its task's lease at `now` (`lease_lost` or `stale_fencing_token`). */
+export async function assertClaimHolds(
+  query: FactoryQuery,
+  workspaceId: string,
+  claim: Pick<Claim, 'leaseKey' | 'owner' | 'fencingToken'>,
+  now: string
+): Promise<void> {
+  const { rows } = await query<LeaseRow>(
+    'SELECT * FROM owf_leases WHERE workspace_id = $1 AND lease_key = $2',
+    [workspaceId, claim.leaseKey]
+  );
+  const lease = rows[0];
+  if (!lease) throw new FactoryError('lease_lost', `no lease ${claim.leaseKey}`);
+  if (lease.fencing_token !== claim.fencingToken) {
+    throw new FactoryError(
+      'stale_fencing_token',
+      `fencing token ${claim.fencingToken} is stale; the lease is at ${lease.fencing_token}`,
+      false,
+      { presented: claim.fencingToken, current: lease.fencing_token }
+    );
+  }
+  if (lease.owner !== claim.owner || lease.expires_at === null || lease.expires_at <= now) {
+    throw new FactoryError('lease_lost', `lease ${claim.leaseKey} expired or was released`, false, {
+      expiresAt: lease.expires_at,
+    });
+  }
+}
 
 export interface ClaimServiceOptions {
   clock?: () => Date;
@@ -88,34 +113,6 @@ export function claimService(
   const clock = options.clock ?? (() => new Date());
   const destinations = options.eventDestinations ?? ['audit'];
   const at = (offsetMs = 0): string => new Date(clock().getTime() + offsetMs).toISOString();
-
-  /** Throw unless `claim` still holds its task's lease at `now`. */
-  const checkFence = async (query: FactoryQuery, claim: Claim, now: string): Promise<void> => {
-    const { rows } = await query<LeaseRow>(
-      'SELECT * FROM owf_leases WHERE workspace_id = $1 AND lease_key = $2',
-      [workspaceId, claim.leaseKey]
-    );
-    const lease = rows[0];
-    if (!lease) throw new FactoryError('lease_lost', `no lease ${claim.leaseKey}`);
-    if (lease.fencing_token !== claim.fencingToken) {
-      throw new FactoryError(
-        'stale_fencing_token',
-        `fencing token ${claim.fencingToken} is stale; the lease is at ${lease.fencing_token}`,
-        false,
-        { presented: claim.fencingToken, current: lease.fencing_token }
-      );
-    }
-    if (lease.owner !== claim.owner || lease.expires_at === null || lease.expires_at <= now) {
-      throw new FactoryError(
-        'lease_lost',
-        `lease ${claim.leaseKey} expired or was released`,
-        false,
-        {
-          expiresAt: lease.expires_at,
-        }
-      );
-    }
-  };
 
   return {
     workspaceId,
@@ -269,7 +266,7 @@ export function claimService(
       }
       return db.withTransaction(async query => {
         const now = at();
-        await checkFence(query, claim, now);
+        await assertClaimHolds(query, workspaceId, claim, now);
         const expiresAt = at(leaseMs);
         await query(
           `UPDATE owf_leases SET expires_at = $3, renewed_at = $4
@@ -282,7 +279,7 @@ export function claimService(
 
     async fencedWrite(claim, write) {
       return db.withTransaction(async query => {
-        await checkFence(query, claim, at());
+        await assertClaimHolds(query, workspaceId, claim, at());
         return write(query);
       });
     },
@@ -314,7 +311,7 @@ export function claimService(
             );
             await query(
               `UPDATE owf_tasks SET status = 'RETRY_WAIT', version = version + 1, updated_at = $3
-               WHERE workspace_id = $1 AND id = $2 AND status IN (${LEASED_STATUSES.map(s => `'${s}'`).join(', ')})`,
+               WHERE workspace_id = $1 AND id = $2 AND status IN (${LEASED_TASK_STATUSES.map(s => `'${s}'`).join(', ')})`,
               [workspaceId, claim.task_id, now]
             );
             await query('DELETE FROM owf_task_claims WHERE task_id = $1', [claim.task_id]);

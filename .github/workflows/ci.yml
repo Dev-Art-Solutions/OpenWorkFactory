@@ -53,6 +53,13 @@ jobs:
           done
       - name: OWF factory commands (no network)
         run: bash scripts/tests/owf-factory.test.sh
+      - name: M02 gate, standalone local operation (network namespace with no network)
+        # A fresh network namespace has only a down loopback: any network use fails.
+        run: |
+          sudo -E env "PATH=$PATH" unshare --net bash -c '
+            git config --global --add safe.directory "*"
+            if getent hosts github.com >/dev/null 2>&1; then echo "network still reachable" >&2; exit 1; fi
+            bash scripts/tests/owf-m02-gate.test.sh'
       - name: Durable workflow smoke (fake provider, pause/resume, shell)
         run: bash scripts/tests/smoke-durable-workflow.test.sh
       - name: Build Archon web UI (needed by owf serve)

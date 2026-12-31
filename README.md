@@ -30,8 +30,12 @@ bash scripts/tests/check-spec-kit.test.sh
 bash scripts/tests/factory-pack.test.sh           # loads the vendored factory pack
 bash scripts/tests/smoke-durable-workflow.test.sh # fake provider, pause/resume, shell
 bash scripts/tests/owf-profile.test.sh
+bash scripts/tests/owf-factory.test.sh            # factory commands, no network
+bash scripts/tests/owf-m02-gate.test.sh           # standalone local operation end to end
 bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt
 ```
+
+Local tasks, questions, knowledge, approval-bound delivery and Spec Kit files work with no network and no accounts: see [Standalone local operation](docs/setup/local-standalone.md).
 
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 

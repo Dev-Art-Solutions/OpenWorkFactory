@@ -50,7 +50,7 @@ A QA or design result counts only if G3 passed on the same head. Every new commi
 
 If anything is missing, the result is BLOCKED, and so is a run whose report is missing or unreadable. Neither is ever reported as a pass.
 
-**Browser tests.** These run from an isolated copy of the worktree. Each failure keeps its screenshot and trace as artifacts.
+**Browser tests.** These run from an isolated copy of the worktree. Each failure keeps its screenshot and trace as artifacts, and becomes a defect for the repair loop: how to reproduce it, what was expected and what happened, the browser build, and its evidence.
 
 **The regression run.** This runs every suite in the project's QA inventory. Each suite must be a required step that produces a JUnit report.
 
@@ -102,6 +102,8 @@ For each required row, the gate takes the latest result about the exact head. Th
 - a record contradicts its row: another commit, gate, status or executor, or a build log that is not the one its evidence recorded.
 
 On PASS, the gate saves a manifest of the head. It lists each check with its artifacts and their digests, the known gaps, and the privacy flags (the highest sensitivity, and the confidential or restricted artifacts).
+
+Nothing may be published (a ready PR, a delivery) without that manifest. Before publishing, the gate's `require` step checks that the run's latest manifest is intact, is about the exact head, and has no gate result recorded after it. Otherwise it refuses with `gate_failed`.
 
 ## Known limits
 

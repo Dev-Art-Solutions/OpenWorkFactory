@@ -161,6 +161,69 @@ export function finalEvidenceGate(
   }
 
   return {
+    /**
+     * What publishing (a ready PR, a delivery) must show first: the run's latest final
+     * manifest, intact, about this exact head, with no gate result recorded after it. Throws
+     * `gate_failed` otherwise, so nothing is marked ready on missing, stale or failed evidence.
+     */
+    async require(input: {
+      projectId: string;
+      taskId: string;
+      runId: string;
+      headSha: string;
+    }): Promise<{ manifest: FinalManifest; manifestArtifactId: string; manifestHash: string }> {
+      const manifests = (await options.artifacts.listByRun(input.runId)).filter(
+        a =>
+          a.type === 'final-manifest' &&
+          a.taskId === input.taskId &&
+          a.projectId === input.projectId
+      );
+      const latest = manifests[manifests.length - 1];
+      if (!latest)
+        throw new FactoryError('gate_failed', 'there is no passing final evidence for this run');
+      let manifest: FinalManifest;
+      try {
+        manifest = JSON.parse(new TextDecoder().decode(await options.artifacts.read(latest.id)));
+      } catch (error) {
+        throw new FactoryError(
+          'gate_failed',
+          'the final evidence does not match its digest',
+          false,
+          {
+            artifactId: latest.id,
+            cause: error instanceof FactoryError ? error.code : String(error),
+          }
+        );
+      }
+      if (manifest.kind !== 'final-evidence' || manifest.runId !== input.runId)
+        throw new FactoryError('gate_failed', "the final evidence is not this run's");
+      if (manifest.headSha !== input.headSha)
+        throw new FactoryError(
+          'gate_failed',
+          `the final evidence is about ${manifest.headSha}`,
+          false,
+          {
+            evidence: manifest.headSha,
+            head: input.headSha,
+          }
+        );
+      const later = await db.query<{ gate_id: string }>(
+        `SELECT gate_id FROM owf_gate_results
+          WHERE workspace_id = $1 AND project_id = $2 AND run_id = $3 AND timestamp > $4`,
+        [workspaceId, input.projectId, input.runId, latest.createdAt]
+      );
+      if (later.rows.length > 0)
+        throw new FactoryError(
+          'gate_failed',
+          'gate results were recorded after the final evidence',
+          false,
+          {
+            gates: [...new Set(later.rows.map(r => r.gate_id))].sort(),
+          }
+        );
+      return { manifest, manifestArtifactId: latest.id, manifestHash: latest.sha256 };
+    },
+
     async evaluate(input: {
       projectId: string;
       taskId: string;

@@ -86,7 +86,7 @@ async function scene(name: string) {
   });
   const storeRoot = join(root, 'artifacts');
   const store = await LocalArtifactStore.open(storeRoot, { maxBytes: 10_000_000 });
-  const artifacts = artifactRepository(f.db, store, f.ws);
+  const artifacts = artifactRepository(f.db, store, f.ws, { clock: f.clock });
   const ids = { projectId: project.id, taskId, runId: claim.runId };
   const recorder = (executor = FACTORY) =>
     gateRecorder(f.db, f.ws, { artifacts, executor, clock: f.clock });
@@ -528,6 +528,51 @@ describe('final evidence gate', () => {
         required: [{ gateId: 'G3:review' }, { gateId: 'G3:review' }],
       })
     ).toThrow('listed twice');
+  });
+
+  test('publishing requires the latest passing manifest, intact, at the head, with nothing after it', async () => {
+    const s = await scene('final-require');
+    const need = (headSha = s.h1) => s.gate.require({ ...s.ids, headSha });
+    await s.all(s.h1);
+    await expect(need()).rejects.toMatchObject({
+      code: 'gate_failed',
+      message: 'there is no passing final evidence for this run',
+    });
+    // A failing evaluation leaves nothing to publish with.
+    await s.record('review', s.h1, 'FAIL');
+    expect((await s.evaluate(s.h1)).status).toBe('FAIL');
+    await expect(need()).rejects.toMatchObject({ code: 'gate_failed' });
+    await s.record('review', s.h1);
+    s.f.advance(1000);
+    const passed = await s.evaluate(s.h1);
+    const ok = await need();
+    expect(ok.manifestArtifactId).toBe(passed.manifestArtifactId as string);
+    expect(ok.manifestHash).toBe(passed.manifestHash as string);
+    expect(ok.manifest.headSha).toBe(s.h1);
+    // Another head is not covered by it.
+    await expect(need('b'.repeat(40))).rejects.toMatchObject({
+      code: 'gate_failed',
+      details: { evidence: s.h1 },
+    });
+    // A result recorded after it, even a passing one, makes it stale until evaluated again.
+    await s.record('docs', s.h1);
+    await expect(need()).rejects.toMatchObject({
+      code: 'gate_failed',
+      details: { gates: ['G6:docs'] },
+    });
+    s.f.advance(1000);
+    const again = await s.evaluate(s.h1);
+    expect((await need()).manifestArtifactId).toBe(again.manifestArtifactId as string);
+    // A manifest whose bytes changed is refused.
+    const saved = await s.artifacts.get(again.manifestArtifactId as string);
+    writeFileSync(
+      join(s.storeRoot, ...(saved?.storageRef ?? '').split('/')),
+      '{"kind":"final-evidence"}'
+    );
+    await expect(need()).rejects.toMatchObject({
+      code: 'gate_failed',
+      message: 'the final evidence does not match its digest',
+    });
   });
 
   test('the recorder keeps only full commits and artifacts of the same run', async () => {

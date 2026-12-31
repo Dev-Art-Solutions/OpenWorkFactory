@@ -31,6 +31,7 @@ import {
   defaultBrowsersPath,
   qaPreflight,
   qaWebRunner,
+  webDefects,
 } from './index';
 
 setDefaultTimeout(180_000);
@@ -327,6 +328,26 @@ describe.skipIf(!browserReady)('Playwright web test in Chromium (G4)', () => {
       ['G4:isolation', 'passed'],
       ['G4:web', 'failed'],
     ]);
+    // The failure as a defect for the correction loop, with all of its evidence.
+    const changeId = newId();
+    const executor = { name: 'owf-qa-runner', version: '0.21.2' };
+    const [d] = webDefects(r, { changeId, commit: bad, executor });
+    const step = r.build?.steps[1];
+    expect(d).toMatchObject({ source: 'qa', severity: 'major', headSha: bad, changeId });
+    expect(d.title).toBe(`web: ${f.title}`);
+    expect(d.steps[2]).toBe(`see test "${f.title}" at invoices.pw.mjs:${f.line}`);
+    expect(d.actual).toBe(f.error);
+    expect(d.environment).toContain(`chromium-headless-shell ${r.preflight.browser?.revision}`);
+    expect(d.evidenceRefs).toEqual([
+      `artifact:${step?.evidenceArtifactId}`,
+      `artifact:${step?.logArtifactId}`,
+      `artifact:${step?.reportArtifactIds[0]}`,
+      `artifact:${f.screenshotArtifactId}`,
+      `artifact:${f.traceArtifactId}`,
+    ]);
+    // The same test failing again is the same problem; a passing run has none.
+    expect(webDefects(r, { changeId, commit: bad, executor })[0].fingerprint).toBe(d.fingerprint);
+    expect(webDefects({ ...r, failures: [] }, { changeId, commit: bad, executor })).toEqual([]);
   });
 });
 

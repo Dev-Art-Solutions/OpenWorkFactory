@@ -3,7 +3,13 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'no
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { FactoryError, type GateVerdict, newId } from '@archon/factory-contracts';
+import {
+  type Defect,
+  FactoryError,
+  type GateVerdict,
+  defectSchema,
+  newId,
+} from '@archon/factory-contracts';
 import type { ArtifactRepository, FactoryDb } from '@archon/factory-store';
 import { type BuildRunInput, type BuildRunResult, buildRunner } from './build-runner';
 
@@ -421,4 +427,55 @@ export function qaWebRunner(
       return { ...base, status, tests, failures };
     },
   };
+}
+
+/**
+ * The failed browser tests of a QA web run as structured defects for the correction loop
+ * (roles §6.2 step 6): how to reproduce each, what was expected and what happened, the
+ * environment, and its evidence (the step's log and report, the screenshot and the trace).
+ * The fingerprint is the test, so the same failure on a later head is recognised as a repeat.
+ */
+export function webDefects(
+  result: QaRunResult,
+  input: { changeId: string; commit: string; executor: { name: string; version: string } }
+): Defect[] {
+  // The failures come from the report, so their evidence is the step that wrote it.
+  const step = result.build?.steps.find(s => s.gate === 'G4' && s.reportArtifactIds.length > 0);
+  if (!step) return [];
+  const browser = result.preflight.browser;
+  return result.failures.map(failure =>
+    defectSchema.parse({
+      schemaVersion: 1,
+      kind: 'defect',
+      id: newId(),
+      changeId: input.changeId,
+      headSha: input.commit,
+      source: 'qa',
+      severity: 'major',
+      title: `web: ${failure.title}`.slice(0, 500),
+      steps: [
+        `check out ${input.commit} in a clean worktree`,
+        `run QA policy ${result.build?.policyVersion}, step ${step.step}`,
+        `see test "${failure.title}" at ${failure.file}:${failure.line}`,
+      ],
+      expected: 'the test passes',
+      actual: (failure.error || `the test ended ${failure.status} without a message`).slice(
+        0,
+        4000
+      ),
+      environment: `commit ${input.commit}; ${input.executor.name} ${input.executor.version}; ${
+        browser ? `${browser.name} ${browser.revision}` : 'no browser recorded'
+      }`.slice(0, 1000),
+      evidenceRefs: [
+        `artifact:${step.evidenceArtifactId}`,
+        `artifact:${step.logArtifactId}`,
+        ...step.reportArtifactIds.map(id => `artifact:${id}`),
+        ...(failure.screenshotArtifactId ? [`artifact:${failure.screenshotArtifactId}`] : []),
+        ...(failure.traceArtifactId ? [`artifact:${failure.traceArtifactId}`] : []),
+      ],
+      fingerprint: createHash('sha256')
+        .update(`qa\0web\0${failure.file}\0${failure.title}`)
+        .digest('hex'),
+    })
+  );
 }

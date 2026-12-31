@@ -16,3 +16,4 @@ export * from './atelier-fake';
 export * from './atelier-knowledge';
 export * from './atelier-decisions';
 export * from './atelier-notifications';
+export * from './atelier-live-check';

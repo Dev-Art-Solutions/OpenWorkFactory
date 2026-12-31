@@ -11,6 +11,7 @@ import {
   type Scope,
   type SourceRef,
   type TaskSourceAdapter,
+  type TaskStatus,
   taskSourceCapabilitiesSchema,
 } from '@archon/factory-contracts';
 import { guardTaskSource } from '../guard';
@@ -21,9 +22,19 @@ export { fixture };
 export interface ContractSubject {
   adapter: TaskSourceAdapter;
   scope: Scope;
-  /** Refs of the fixture tasks, by external id. */
+  /** Refs of the fixture tasks, by fixture external id. */
   refs: Record<string, SourceRef>;
+  /**
+   * The status the adapter reports for a fixture task it lists; defaults to the
+   * fixture's. A source that does not run OWF's lifecycle (Atelier) reports every
+   * new task as DISCOVERED.
+   */
+  initialStatus?: TaskStatus;
 }
+
+/** The source's external id of a fixture task: its ref's, or the fixture id itself. */
+const sourceId = (subject: ContractSubject, fixtureId: string) =>
+  subject.refs[fixtureId]?.externalId ?? fixtureId;
 
 export async function failsWith(
   promise: Promise<unknown>,
@@ -58,7 +69,8 @@ export function describeTaskSourceContract(
     });
 
     test('lists the fixture tasks of the scope only, and reads each one', async () => {
-      const { adapter, scope, refs } = await make();
+      const subject = await make();
+      const { adapter, scope, refs } = subject;
       const seen: string[] = [];
       let cursor: string | undefined;
       do {
@@ -66,14 +78,19 @@ export function describeTaskSourceContract(
         seen.push(...page.items.map(t => t.externalId));
         cursor = page.nextCursor;
       } while (cursor);
-      expect(seen.sort()).toEqual(fixture.tasks.map(t => t.externalId).sort());
-      expect(
-        await adapter.listTasks({ ...scope, projectId: '0193f5a0-0000-7000-8000-0000000000ff' })
-      ).toEqual({
-        items: [],
-      });
+      expect(seen.sort()).toEqual(fixture.tasks.map(t => sourceId(subject, t.externalId)).sort());
+      // Another project's tasks never appear: an empty page, or a refusal.
+      const other = await adapter
+        .listTasks({ ...scope, projectId: '0193f5a0-0000-7000-8000-0000000000ff' })
+        .catch((error: unknown) => error);
+      if (other instanceof FactoryError) expect(other.code).toBe('cross_scope_reference');
+      else expect(other).toEqual({ items: [] });
       const task = await adapter.getTask(refs['WEB-1'] as SourceRef);
-      expect(task).toMatchObject({ externalId: 'WEB-1', title: 'Add login form', status: 'READY' });
+      expect(task).toMatchObject({
+        externalId: sourceId(subject, 'WEB-1'),
+        title: 'Add login form',
+        status: subject.initialStatus ?? 'READY',
+      });
     });
 
     test('an unknown task is not_found', async () => {

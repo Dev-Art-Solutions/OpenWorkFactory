@@ -9,6 +9,7 @@ export * from './event';
 export * from './error';
 export * from './evidence';
 export * from './agent';
+export * from './role';
 export * from './references';
 export * from './transitions';
 export * from './ports';

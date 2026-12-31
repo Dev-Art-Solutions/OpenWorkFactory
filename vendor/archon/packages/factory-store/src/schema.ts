@@ -544,6 +544,41 @@ export const PROJECT_CONTROL_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Versioned role, skill and policy definitions, immutable per (kind, id, version),
+ * and the role instances running them (P06-01).
+ */
+export const ROLE_REGISTRY_STEP: SchemaStep = {
+  id: '0013_role_registry',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_role_definitions (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      kind TEXT NOT NULL CHECK (kind IN ('role', 'skill', 'policy')),
+      definition_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+      definition TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, kind, definition_id, version)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_role_instances (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      role_version INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      label TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('idle', 'busy', 'draining', 'offline')),
+      heartbeat_at TEXT NOT NULL,
+      current_run TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_role_instances_active
+      ON owf_role_instances (workspace_id, role_id, state)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -558,6 +593,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   RUN_WAIT_STEP,
   DECISION_INBOX_STEP,
   PROJECT_CONTROL_STEP,
+  ROLE_REGISTRY_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -590,4 +626,6 @@ export const OWF_TABLES = [
   'owf_decision_groups',
   'owf_decision_members',
   'owf_project_controls',
+  'owf_role_definitions',
+  'owf_role_instances',
 ] as const;

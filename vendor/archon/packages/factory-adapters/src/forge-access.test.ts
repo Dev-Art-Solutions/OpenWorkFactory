@@ -57,6 +57,8 @@ describe('forge access', () => {
   test('the operations are the upstream forge contract, plus git.push', () => {
     const upstream = new Set(upstreamForgeOperations());
     expect(upstream.has('pr.merge')).toBe(true);
+    expect(upstream.has('checks.state')).toBe(true);
+    expect(FORGE_OPERATION_PERMISSION['checks.state']).toBe('read');
     for (const op of Object.keys(FORGE_OPERATION_PERMISSION))
       if (op !== GIT_PUSH) expect(upstream.has(op)).toBe(true);
     expect(upstream.has(GIT_PUSH)).toBe(false);

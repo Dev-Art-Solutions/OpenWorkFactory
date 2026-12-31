@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { FactoryError } from '@archon/factory-contracts';
-import type { ForgePrRecord, ForgeRequest, SourceActor } from '@archon/forge';
+import {
+  type CheckObservation,
+  type ForgePrRecord,
+  type ForgeRequest,
+  type SourceActor,
+  summarizeChecks,
+} from '@archon/forge';
 import type { FinalEvidenceRequirer } from '../pr-delivery';
 
 /** Shared by the pull request tests: a forge in memory and a final evidence gate. */
@@ -31,11 +37,14 @@ export const POLICY = {
         developer: ['read', 'push'],
         pr_reviewer: ['read', 'comment'],
         discussion: ['read', 'comment'],
+        release_manager: ['read', 'merge'],
       },
     },
   ],
 };
 export const developer = { roleId: 'developer', runId: 'run-dev' };
+export const releaser = { roleId: 'release_manager', runId: 'run-release' };
+export const MERGE_SHA = 'e'.repeat(40);
 export const discussion = { roleId: 'discussion', runId: 'run-discussion' };
 
 /** Forge accounts: an approver, a reviewer, a stranger, a bot and the factory itself. */
@@ -68,6 +77,31 @@ export interface FakeComment {
   body: string;
 }
 
+export type CheckStand = 'green' | 'pending' | 'red' | 'gated' | 'no-required' | 'runs-pending';
+
+const unit = (name: string, state: 'green' | 'pending' | 'red' | 'gated'): CheckObservation => ({
+  unit: { kind: 'check', id: name, name },
+  nativeState: state === 'pending' ? 'in_progress' : 'completed',
+  phase: state === 'pending' ? 'running' : 'completed',
+  nativeResult:
+    state === 'pending'
+      ? null
+      : state === 'red'
+        ? 'failure'
+        : state === 'gated'
+          ? 'action_required'
+          : 'success',
+  result:
+    state === 'pending'
+      ? null
+      : state === 'red'
+        ? 'failure'
+        : state === 'gated'
+          ? 'action_required'
+          : 'success',
+  state,
+});
+
 export type Mode =
   | 'lose-after'
   | 'unknown'
@@ -80,7 +114,15 @@ export type Mode =
 
 /** A forge in memory: pull requests, branch heads, and one-shot misbehaviour per operation. */
 export function fakeForge() {
-  const prs: (ForgePrRecord & { title: string; body: string })[] = [];
+  const prs: (ForgePrRecord & { title: string; body: string; mergeCommit?: string })[] = [];
+  /** Per head: how its checks stand. Absent means green, required ones included. */
+  const checks = new Map<string, CheckStand>();
+  /** How the pull request merges into its base now. */
+  const mergeState = {
+    behind: 0,
+    mergeable: 'clean' as 'clean' | 'conflict' | 'unknown',
+    base: BASE_SHA,
+  };
   const branches = new Map<string, string>();
   const calls: { op: string; credential: string }[] = [];
   const modes = new Map<string, Mode>();
@@ -89,7 +131,7 @@ export function fakeForge() {
   const comments = new Map<number, FakeComment[]>();
   const authors = new Map<number, SourceActor>();
   const record = (pr: (typeof prs)[number]): ForgePrRecord => {
-    const { title: _t, body: _b, ...rest } = pr;
+    const { title: _t, body: _b, mergeCommit: _m, ...rest } = pr;
     return { ...rest, head_revision: branches.get(pr.head) ?? null };
   };
   const applied = (operationId: string, op: string, pr: (typeof prs)[number]) => ({
@@ -114,6 +156,8 @@ export function fakeForge() {
     reviews,
     comments,
     authors,
+    checks,
+    mergeState,
     review(number: number, item: Omit<FakeReview, 'url' | 'createdAt'> & { createdAt?: string }) {
       const list = reviews.get(number) ?? [];
       list.push({
@@ -161,6 +205,7 @@ export function fakeForge() {
                   title: pr.title,
                   body: pr.body,
                   author: authors.get(pr.number) ?? FACTORY,
+                  merge_commit: pr.state === 'merged' ? (pr.mergeCommit ?? null) : null,
                 }
               : null,
           },
@@ -194,6 +239,84 @@ export function fakeForge() {
         if (request.op === 'pr.edit-body') pr.body = request.body;
         else pr.is_draft = request.op === 'pr.draft';
         answer = applied(id, request.op, pr);
+      } else if (request.op === 'checks.state') {
+        const pr = prs.find(p => p.number === request.ref.number);
+        const revision = request.revision ?? (pr ? branches.get(pr.head) : undefined) ?? BASE_SHA;
+        const stand = checks.get(revision) ?? 'green';
+        const units = [
+          unit('build', stand === 'red' ? 'red' : stand === 'gated' ? 'gated' : 'green'),
+        ];
+        const required = [unit('ci', stand === 'pending' ? 'pending' : 'green')];
+        answer = {
+          operationId: id,
+          ok: true,
+          result: {
+            op: 'checks.state',
+            value: {
+              units,
+              summary: summarizeChecks(units),
+              ref: request.ref,
+              revision,
+              required:
+                stand === 'no-required'
+                  ? null
+                  : { units: required, summary: summarizeChecks(required) },
+              runsPending: stand === 'runs-pending',
+            },
+          },
+        };
+      } else if (request.op === 'pr.merge-state') {
+        const pr = prs.find(p => p.number === request.ref.number);
+        answer = {
+          operationId: id,
+          ok: true,
+          result: {
+            op: 'pr.merge-state',
+            value: {
+              ref: request.ref,
+              head_revision: (pr ? branches.get(pr.head) : undefined) ?? BASE_SHA,
+              base_branch: pr?.base ?? 'main',
+              base_revision: mergeState.base,
+              behind: mergeState.behind,
+              mergeable: mergeState.mergeable,
+              merge_commit: pr?.state === 'merged' ? (pr.mergeCommit ?? null) : null,
+            },
+          },
+        };
+      } else if (request.op === 'pr.merge') {
+        const pr = prs.find(p => p.number === request.ref.number);
+        if (!pr) throw new Error('no such pull request');
+        const { head, base } = request.conditions;
+        if (
+          pr.state !== 'open' ||
+          branches.get(pr.head) !== head ||
+          (base && base !== mergeState.base)
+        )
+          return {
+            operationId: id,
+            ok: false,
+            error: { kind: 'conflict', message: 'the head or base moved' },
+            mutation: { outcome: 'refused', op: 'pr.merge', target: request.ref },
+          };
+        pr.state = 'merged';
+        pr.mergeCommit = MERGE_SHA;
+        answer = {
+          operationId: id,
+          ok: true,
+          result: {
+            op: 'pr.merge',
+            value: {
+              target: request.ref,
+              outcome: 'applied',
+              changed: true,
+              pr: record(pr),
+              method: request.method,
+              conditions: request.conditions,
+              enforcedConditions: ['head', 'base'],
+              landed: { commit: MERGE_SHA, tree: null, parents: [mergeState.base, head] },
+            },
+          },
+        };
       } else if (request.op === 'pr.reviews') {
         answer = {
           operationId: id,

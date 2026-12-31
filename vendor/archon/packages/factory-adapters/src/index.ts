@@ -30,3 +30,4 @@ export * from './forge-call';
 export * from './github-events';
 export * from './pr-delivery';
 export * from './pr-feedback';
+export * from './merge-queue';

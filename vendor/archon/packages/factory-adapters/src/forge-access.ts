@@ -1,5 +1,10 @@
 import { FactoryError, type SecretRef, secretRefSchema } from '@archon/factory-contracts';
-import { lifecycleReadRequestSchemas, mutationRequestSchemas } from '@archon/forge';
+import {
+  checksCommitRequestSchema,
+  checksRequestSchema,
+  lifecycleReadRequestSchemas,
+  mutationRequestSchemas,
+} from '@archon/forge';
 import { z } from 'zod';
 import type { SecretResolver } from './registry';
 
@@ -33,6 +38,8 @@ export const FORGE_OPERATION_PERMISSION: Readonly<Record<string, ForgePermission
   'pr.reviews': 'read',
   'pr.threads': 'read',
   'pr.merge-state': 'read',
+  'checks.state': 'read',
+  'checks.commit': 'read',
   'repo.file': 'read',
   'actor.self': 'read',
   'workitem.view': 'read',
@@ -52,7 +59,12 @@ export const FORGE_OPERATION_PERMISSION: Readonly<Record<string, ForgePermission
 
 /** The operation names of the upstream forge contract. */
 export function upstreamForgeOperations(): string[] {
-  return [...lifecycleReadRequestSchemas, ...mutationRequestSchemas]
+  return [
+    checksRequestSchema,
+    checksCommitRequestSchema,
+    ...lifecycleReadRequestSchemas,
+    ...mutationRequestSchemas,
+  ]
     .map(s => s.shape.op.value)
     .sort();
 }

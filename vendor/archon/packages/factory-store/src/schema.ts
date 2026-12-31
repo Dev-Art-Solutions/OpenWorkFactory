@@ -800,6 +800,38 @@ export const PR_FEEDBACK_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Merge queue (P08-04): approved pull requests waiting to merge, in order per repository and
+ * base branch, with the exact head they were approved at, who wrote them, and how each left
+ * the queue (merged, or removed and why).
+ */
+export const MERGE_QUEUE_STEP: SchemaStep = {
+  id: '0021_merge_queue',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_merge_queue (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      seq INTEGER NOT NULL CHECK (seq >= 1),
+      repo TEXT NOT NULL,
+      base_branch TEXT NOT NULL,
+      number INTEGER NOT NULL CHECK (number >= 1),
+      head_sha TEXT NOT NULL CHECK (length(head_sha) = 40),
+      author TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('queued', 'merging', 'merged', 'removed')),
+      reason TEXT,
+      operation_id TEXT,
+      merge_commit TEXT,
+      enqueued_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id, seq),
+      UNIQUE (workspace_id, seq),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -822,6 +854,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   FORGE_EVENT_STEP,
   PR_DELIVERY_STEP,
   PR_FEEDBACK_STEP,
+  MERGE_QUEUE_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -866,4 +899,5 @@ export const OWF_TABLES = [
   'owf_pr_deliveries',
   'owf_pr_feedback',
   'owf_pr_approvals',
+  'owf_merge_queue',
 ] as const;

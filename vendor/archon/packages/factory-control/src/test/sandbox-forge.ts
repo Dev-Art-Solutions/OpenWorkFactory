@@ -30,7 +30,7 @@ const HOST = { host: 'github.com', path: 'acme/web' };
 
 type Stand = 'pending' | 'green' | 'red';
 
-interface SandboxPr {
+export interface SandboxPr {
   number: number;
   head: string;
   base: string;

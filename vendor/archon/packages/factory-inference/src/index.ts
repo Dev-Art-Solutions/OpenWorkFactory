@@ -5,6 +5,7 @@ export * from './gateway';
 export * from './inferhub';
 export * from './ollama';
 export * from './openai-client';
+export * from './openai-provider';
 export * from './opencode';
 export * from './opencode-process';
 export * from './profile';

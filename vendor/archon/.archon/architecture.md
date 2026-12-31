@@ -12,6 +12,7 @@ A map of the code as it is, where it is going, and the boundaries that hold whil
 | `provider-contract` | `IAgentProvider`, provider chunks and failure classes, registration rules, the provider plugin wire | none | |
 | `factory-contracts` | OpenWorkFactory domain contracts: ids, tenant scope, workspaces, projects, tasks, runs and evidence records (added by OpenWorkFactory) | none | |
 | `factory-store` | OpenWorkFactory durable store: additive `owf_*` schema steps in Archon's database and scoped repositories (added by OpenWorkFactory) | `factory-contracts` | `core`, `paths` |
+| `factory-adapters` | OpenWorkFactory adapters: capability-guarded task source, knowledge and delivery ports, fakes and local no-network adapters (added by OpenWorkFactory) | `factory-contracts`, `factory-store` | `core`, `paths` |
 | `script-api` | The `archon:script` module a workflow script imports and its checked declaration; the author-facing SDK entry | none | `paths` |
 | `chat-contract` | `ChatPlugin`, the chat plugin wire, `splitMessage` for platform message limits | `provider-contract` | |
 | `plugin-manifest` | Plugin manifest schema for the `provider`, `chat`, `forge` and `workflow-pack` kinds, install receipts | `chat-contract`, `paths`, `provider-contract` | |

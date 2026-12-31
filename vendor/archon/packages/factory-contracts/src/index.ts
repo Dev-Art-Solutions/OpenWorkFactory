@@ -11,3 +11,4 @@ export * from './evidence';
 export * from './agent';
 export * from './references';
 export * from './transitions';
+export * from './ports';

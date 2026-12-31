@@ -547,6 +547,86 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect((await owf(dir, 'delivery', 'deliver', id, '--digest', digest)).code).toBe(2);
   });
 
+  test('speckit: discover, import twice, draft refused, CLI status without the CLI', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'albums');
+    const wt = join(dir, 'wt');
+    const feature = join(wt, 'specs', '001-albums');
+    mkdirSync(feature, { recursive: true });
+    const spec = (status: string) => `# Feature Specification: Albums\n\n**Status**: ${status}\n`;
+    writeFileSync(join(feature, 'spec.md'), spec('Draft'));
+    writeFileSync(
+      join(feature, 'tasks.md'),
+      '## Phase 1\n\n- [ ] T001 Album model\n- [x] T002 Lint\n'
+    );
+    const found = await owf(
+      dir,
+      'speckit',
+      'discover',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums'
+    );
+    expect(found.out[0]).toBe('specs/001-albums\tAlbums\tstatus Draft');
+    const draft = await owf(
+      dir,
+      'speckit',
+      'import',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--project',
+      'albums'
+    );
+    expect([draft.code, draft.err.at(-1)?.startsWith('owf: policy_denied')]).toEqual([1, true]);
+    writeFileSync(join(feature, 'spec.md'), spec('Approved'));
+    const args = [
+      'speckit',
+      'import',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--project',
+      'albums',
+    ];
+    expect((await owf(dir, ...args)).out[0]).toBe(
+      'imported specs/001-albums: 1 created, 0 updated, 0 unchanged, 1 skipped'
+    );
+    expect((await owf(dir, ...args)).out[0]).toBe(
+      'imported specs/001-albums: 0 created, 0 updated, 1 unchanged, 1 skipped'
+    );
+    expect((await owf(dir, 'task', 'list', '--project', 'albums')).out).toHaveLength(1);
+    expect(
+      (await owf(dir, 'speckit', 'import', '--worktree', wt, '--project', 'albums')).code
+    ).toBe(2);
+
+    const lock = join(dir, 'lock.json');
+    writeFileSync(
+      lock,
+      JSON.stringify({
+        version: '1.5.1',
+        executable: 'specify',
+        installCommand: 'uv tool install x',
+      })
+    );
+    const db = new SqliteAdapter(join(dir, 'archon.db'));
+    dbs.push(db);
+    const out: string[] = [];
+    const code = await runFactoryCli(['speckit', 'status', '--bin', join(dir, 'no-specify-here')], {
+      db,
+      home: dir,
+      out: l => out.push(l),
+      err: () => undefined,
+      specKitLock: lock,
+    });
+    expect([code, out[0]]).toEqual([3, 'MISSING spec-kit: pinned 1.5.1']);
+    expect(out[1]).toBe('install: uv tool install x');
+  });
+
   test('usage errors exit 2 with the usage text', async () => {
     const dir = await home();
     await owf(dir, 'init');

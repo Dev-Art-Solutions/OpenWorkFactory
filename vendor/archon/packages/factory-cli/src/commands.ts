@@ -7,7 +7,11 @@ import {
   LocalKnowledgeProvider,
   LocalNotificationAdapter,
   LocalTaskSource,
+  checkSpecKitCli,
+  discoverSpecKitFeature,
   importLocalTasks,
+  importSpecKitFeature,
+  readSpecKitLock,
 } from '@archon/factory-adapters';
 import {
   type DecisionRequest,
@@ -52,6 +56,8 @@ export interface CliEnv {
   out: (line: string) => void;
   err: (line: string) => void;
   clock?: () => Date;
+  /** The Spec Kit pin (default: the repository's integrations/spec-kit/spec-kit.lock.json). */
+  specKitLock?: string;
 }
 
 export const FACTORY_COMMANDS = [
@@ -64,6 +70,7 @@ export const FACTORY_COMMANDS = [
   'knowledge',
   'delivery',
   'notifications',
+  'speckit',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -99,6 +106,10 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf delivery deliver <externalId> --digest <d> --target folder:<dir>|patch:<file>|branch:<repo>#<name>
   owf delivery list <externalId>
   owf notifications
+  owf speckit discover --feature <specs/NNN-name> [--worktree <dir>]     read a feature's artifacts
+  owf speckit import --feature <specs/NNN-name> --project <name> [--worktree <dir>]
+                       (only an Approved spec; stable ids; checked tasks are not imported as done)
+  owf speckit status [--bin <specify>]                is the pinned CLI installed? (never installs)
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
   owf epic children <epicExternalId>`;
@@ -198,6 +209,9 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         reason: { type: 'string' },
         digest: { type: 'string' },
         target: { type: 'string' },
+        worktree: { type: 'string' },
+        feature: { type: 'string' },
+        bin: { type: 'string' },
         category: { type: 'string', multiple: true },
         limit: { type: 'string' },
         all: { type: 'boolean' },
@@ -647,6 +661,64 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
           d => `${d.id}@${d.version}\t${d.status}\t${d.contentHash.slice(0, 12)}\t${d.sourceRef}`
         ),
         versions
+      );
+      return 0;
+    }
+
+    if (command === 'speckit') {
+      if (sub === 'status') {
+        const lock = readSpecKitLock(
+          env.specKitLock ??
+            resolve(import.meta.dir, '../../../../../integrations/spec-kit/spec-kit.lock.json')
+        );
+        const st = await checkSpecKitCli(lock, {
+          ...(values.bin ? { bin: values.bin as string } : {}),
+        });
+        print(
+          st.status === 'ok'
+            ? [`ok spec-kit ${st.found}`]
+            : [
+                `${st.status === 'missing' ? 'MISSING' : 'WRONG'} spec-kit: pinned ${st.pinned}${st.found ? `, found ${st.found}` : ''}`,
+                `install: ${st.install}`,
+                'discover and import still work: they read the feature files directly',
+              ],
+          st
+        );
+        return st.status === 'ok' ? 0 : st.status === 'missing' ? 3 : 4;
+      }
+      if (sub !== 'discover' && sub !== 'import')
+        throw new UsageError('speckit discover|import|status');
+      const featurePath = required(values, 'feature');
+      const projectName = sub === 'import' ? required(values, 'project') : '';
+      const feature = discoverSpecKitFeature(
+        resolve((values.worktree as string | undefined) ?? '.'),
+        featurePath
+      );
+      if (sub === 'discover') {
+        print(
+          [
+            `${feature.feature}\t${feature.spec.title}\tstatus ${feature.spec.status}`,
+            `constitution: ${feature.constitution ? 'yes' : 'no'}  plan: ${feature.plan ? 'yes' : 'no'}  tasks: ${feature.tasks ? `${feature.tasks.items.length} (${feature.tasks.items.filter(t => t.done).length} checked)` : 'no'}`,
+            ...feature.checklists.map(c => `checklist ${c.path}: ${c.done}/${c.total}`),
+            ...(feature.tasks?.items ?? []).map(
+              t =>
+                `  [${t.done ? 'x' : ' '}] ${t.id}${t.parallel ? ' [P]' : ''}${t.story ? ` [${t.story}]` : ''} ${t.description}`
+            ),
+          ],
+          feature
+        );
+        return 0;
+      }
+      const project = await projectByName(projectName);
+      const report = await importSpecKitFeature(env.db, local, workspaceId, project.id, feature, {
+        clock: env.clock,
+      });
+      print(
+        [
+          `imported ${feature.feature}: ${report.created.length} created, ${report.updated.length} updated, ${report.unchanged.length} unchanged, ${report.skipped.length} skipped`,
+          ...report.skipped.map(sk => `  skipped ${sk.externalId}: ${sk.reason}`),
+        ],
+        report
       );
       return 0;
     }

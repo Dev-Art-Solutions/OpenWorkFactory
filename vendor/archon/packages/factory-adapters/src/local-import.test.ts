@@ -203,6 +203,11 @@ describe('local import', () => {
       ['a.yaml', 'tasks:\n  - {id: A-1, title: x, status: merged}', /status must be/],
       ['a.yaml', 'tasks:\n  - {id: A-1, title: x, priority: urgent}', /invalid priority/],
       ['a.yaml', 'tasks:\n  - {id: A-1, title: x, depends_on: [NOPE-1]}', /unknown task NOPE-1/],
+      [
+        'a.yaml',
+        'tasks:\n  - {id: A-1, title: x}\n  - {id: A-2, title: y, depends_on: [NOPE-2]}',
+        /unknown task NOPE-2/,
+      ],
       ['a.yaml', 'tasks: : :', /not valid YAML/],
       ['a.txt', 'x', /reads \.yaml/],
     ];

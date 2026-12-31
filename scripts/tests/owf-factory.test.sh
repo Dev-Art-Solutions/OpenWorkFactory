@@ -54,6 +54,9 @@ check "unapproved delivery refused (exit 1)" test "$code" -eq 1
 run delivery approve "$id" --digest "$digest" --by owner >/dev/null
 out="$(run delivery deliver "$id" --digest "$digest" --target "folder:$outdir")"; check "approved delivery to a folder" has "$out" "delivered $id to folder:"
 check "delivered file on disk" test -f "$tmp/out/$id-${digest:0:12}/notes.md"
+out="$(run speckit status --bin "$tmp/no-specify")"; code=$?
+check "speckit status reports a missing CLI (exit 3)" test "$code" -eq 3
+check "missing CLI names the pinned install" has "$out" "install: uv tool install specify-cli"
 out="$(bash "$owf" profile)"; check "archon words still reach the profile" has "$out" "OWF_PROFILE=local"
 
 echo "$pass passed, $fail failed"

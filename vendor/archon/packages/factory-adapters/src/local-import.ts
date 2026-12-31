@@ -251,9 +251,36 @@ export async function importLocalTasks(
   text: string,
   options: { clock?: () => Date } = {}
 ): Promise<ImportReport> {
-  const tasks = ordered(parseTaskFile(file, text));
+  return importParsedTasks(db, source, workspaceId, projectId, parseTaskFile(file, text), options);
+}
+
+/**
+ * Import tasks already parsed (from a task file, a Spec Kit feature, ...) by
+ * their stable external ids, with the same rules as `importLocalTasks`. Every
+ * dependency and parent is checked before the first write, so a bad reference
+ * anywhere leaves the store unchanged.
+ */
+export async function importParsedTasks(
+  db: FactoryDb,
+  source: LocalTaskSource,
+  workspaceId: string,
+  projectId: string,
+  parsed: ImportedTask[],
+  options: { clock?: () => Date } = {}
+): Promise<ImportReport> {
+  const tasks = ordered(parsed);
   const repo = taskRepository(db, workspaceId);
   const report: ImportReport = { created: [], updated: [], unchanged: [], skipped: [] };
+  const inFile = new Set(tasks.map(t => t.externalId));
+  for (const t of tasks) {
+    for (const ref of [...t.dependsOn, ...(t.parent ? [t.parent] : [])]) {
+      if (inFile.has(ref)) continue;
+      const found = await repo.getByExternalId('local', ref);
+      if (!found) invalid(t.origin, `unknown task ${ref}`);
+      if (found.task.projectId !== projectId)
+        invalid(t.origin, `${ref} belongs to another project`);
+    }
+  }
   const resolve = async (externalId: string, origin: string): Promise<string> => {
     const found = await repo.getByExternalId('local', externalId);
     if (!found) invalid(origin, `unknown task ${externalId}`);

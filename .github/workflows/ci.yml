@@ -41,6 +41,8 @@ jobs:
         run: bash scripts/tests/verify-upstreams.test.sh
       - name: Spec Kit pin check tests
         run: bash scripts/tests/check-spec-kit.test.sh
+      - name: Harness2 sidecar env script tests (build skipped without OWF_TEST_UV)
+        run: bash scripts/tests/harness2-env.test.sh
       - name: Install pinned Archon dependencies (frozen lockfile)
         run: bash scripts/bootstrap-archon.sh
       - name: Factory pack loads

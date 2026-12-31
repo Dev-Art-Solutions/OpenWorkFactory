@@ -3,7 +3,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -11,6 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { HarnessEditCategory } from '@archon/factory-contracts';
+import { removeTempTree } from '@archon/paths/test-utils';
 import {
   categoryOf,
   checkCandidate,
@@ -23,8 +23,8 @@ import {
 } from './harness-candidates';
 
 const roots: string[] = [];
-afterEach(() => {
-  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+afterEach(async () => {
+  for (const r of roots.splice(0)) await removeTempTree(r);
 });
 
 const BASE: HarnessFiles = {

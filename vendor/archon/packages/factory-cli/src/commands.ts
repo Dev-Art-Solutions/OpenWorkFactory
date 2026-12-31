@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { userInfo } from 'node:os';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -16,6 +17,18 @@ import {
   setSpecKitChecks,
   syncSpecKitStatus,
 } from '@archon/factory-adapters';
+import {
+  type WorkflowMap,
+  cancelTask,
+  decisionInbox,
+  dispatch,
+  dispatchRefinement,
+  projectControls,
+  reconcile,
+  recordWorkflowMappings,
+  retryTask,
+  setTaskPriority,
+} from '@archon/factory-control';
 import {
   type DecisionRequest,
   FactoryError,
@@ -74,6 +87,8 @@ export const FACTORY_COMMANDS = [
   'delivery',
   'notifications',
   'speckit',
+  'scheduler',
+  'inbox',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -120,7 +135,20 @@ const USAGE = `Usage: owf <command> [options] [--json]
                        (marks [x] for tasks OWF finished; a changed tasks.md is a version_conflict)
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
-  owf epic children <epicExternalId>`;
+  owf epic children <epicExternalId>
+  owf project limits <name> [--max-active <n>] [--weight <w>]
+  owf task cancel <externalId> --reason <r> --policy <policy://…>
+  owf task retry <externalId>                          RETRY_WAIT → READY (an operator retry)
+  owf task priority <externalId> --priority p0|p1|p2|p3
+  owf scheduler map --profile <engineering|content|…> --workflow <name@version>
+  owf scheduler status [--project <name>]
+  owf scheduler pause|drain|stop|resume --project <name> [--reason <r>]
+  owf scheduler settle                                record drained projects
+  owf scheduler dispatch [--slots <n>] [--owner <worker>] [--lease-ms 600000]
+  owf scheduler refine [--max-refining <n>]
+  owf scheduler reconcile [--max-attempts 3]
+  owf inbox list [--project <name>]
+  owf inbox answer <groupId> --answer <a> --revision <n>    (answered as the local OS user)`;
 
 class UsageError extends Error {}
 
@@ -151,6 +179,33 @@ function required(values: Record<string, unknown>, flag: string): string {
   const v = values[flag];
   if (typeof v !== 'string' || v.length === 0) throw new UsageError(`--${flag} is required`);
   return v;
+}
+
+function positiveInt(values: Record<string, unknown>, flag: string, fallback?: number): number {
+  const raw = values[flag];
+  if (raw === undefined) {
+    if (fallback === undefined) throw new UsageError(`--${flag} is required`);
+    return fallback;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new UsageError(`--${flag} must be a positive integer`);
+  return n;
+}
+
+const WORKFLOWS_FILE = 'owf-workflows.json';
+
+function readWorkflows(home: string): WorkflowMap {
+  const file = join(home, WORKFLOWS_FILE);
+  if (!existsSync(file)) return {};
+  return JSON.parse(readFileSync(file, 'utf8')) as WorkflowMap;
+}
+
+/**
+ * The local CLI runs as the OS user who owns the OWF home; that session is the
+ * authentication boundary of the standalone install, so it is the principal.
+ */
+function sessionPrincipal(): string {
+  return `local:${userInfo().username}`;
 }
 
 const MIME: Record<string, string> = {
@@ -228,6 +283,14 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         limit: { type: 'string' },
         all: { type: 'boolean' },
         dir: { type: 'string' },
+        'max-active': { type: 'string' },
+        weight: { type: 'string' },
+        policy: { type: 'string' },
+        profile: { type: 'string' },
+        workflow: { type: 'string' },
+        slots: { type: 'string' },
+        'max-refining': { type: 'string' },
+        'max-attempts': { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -316,7 +379,30 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         print([`${p.name}\t${p.workflowProfile}\t${p.sourceRef}\t${p.privacyPolicy}`], p);
         return 0;
       }
-      throw new UsageError('project create|list|get');
+      if (sub === 'limits') {
+        const p = await projectByName(arg ?? required(values, 'name'));
+        const limits: { maxActiveTasks?: number; priorityWeight?: number } = {};
+        if (values['max-active'] !== undefined)
+          limits.maxActiveTasks = positiveInt(values, 'max-active');
+        if (values.weight !== undefined) {
+          const w = Number(values.weight);
+          if (!Number.isInteger(w) || w < 0)
+            throw new UsageError('--weight must be an integer >= 0');
+          limits.priorityWeight = w;
+        }
+        if (Object.keys(limits).length === 0)
+          throw new UsageError('--max-active or --weight is required');
+        const updated = await projectControls(env.db, workspaceId, { clock: env.clock }).setLimits(
+          p.id,
+          limits
+        );
+        print(
+          `project ${updated.name}: max active ${updated.maxActiveTasks}, weight ${updated.priorityWeight}`,
+          updated
+        );
+        return 0;
+      }
+      throw new UsageError('project create|list|get|limits');
     }
 
     const createFromFlags = async (type: Task['type']) => {
@@ -483,7 +569,50 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         );
         return 0;
       }
-      throw new UsageError('task create|list|get|claim|update|attach|artifacts');
+      if (sub === 'cancel') {
+        const found = await taskByExternal(arg);
+        const result = await cancelTask(
+          env.db,
+          workspaceId,
+          {
+            taskId: found.task.id,
+            expectedVersion: found.version,
+            by: sessionPrincipal(),
+            reason: required(values, 'reason'),
+            policy: required(values, 'policy'),
+          },
+          { clock: env.clock }
+        );
+        print(
+          `cancelled ${arg} (was ${result.from}; runs cancelled: ${result.cancelledRuns.length})`,
+          result
+        );
+        return 0;
+      }
+      if (sub === 'retry') {
+        const found = await taskByExternal(arg);
+        const result = await retryTask(env.db, workspaceId, found.task.id, found.version, {
+          clock: env.clock,
+        });
+        print(`${arg} is READY again (v${result.version})`, result);
+        return 0;
+      }
+      if (sub === 'priority') {
+        const found = await taskByExternal(arg);
+        const priority = enumValue(prioritySchema, required(values, 'priority'), 'priority', 'p2');
+        const result = await setTaskPriority(
+          env.db,
+          workspaceId,
+          found.task.id,
+          found.version,
+          priority
+        );
+        print(`${arg} priority ${priority} (v${result.version})`, { ...result, priority });
+        return 0;
+      }
+      throw new UsageError(
+        'task create|list|get|claim|update|attach|artifacts|cancel|retry|priority'
+      );
     }
 
     if (command === 'epic') {
@@ -839,6 +968,162 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         list
       );
       return 0;
+    }
+
+    if (command === 'scheduler') {
+      const controls = projectControls(env.db, workspaceId, { clock: env.clock });
+      if (sub === 'map') {
+        const profile = required(values, 'profile');
+        const spec = required(values, 'workflow');
+        const at = spec.lastIndexOf('@');
+        if (at <= 0 || at === spec.length - 1)
+          throw new UsageError('--workflow is <name>@<version>');
+        const map = {
+          ...readWorkflows(env.home),
+          [profile]: { workflow: spec.slice(0, at), version: spec.slice(at + 1) },
+        };
+        writeFileSync(join(env.home, WORKFLOWS_FILE), `${JSON.stringify(map, null, 2)}\n`);
+        print(`profile ${profile} runs ${spec}`, map);
+        return 0;
+      }
+      if (sub === 'status') {
+        const p = values.project ? await projectByName(values.project as string) : undefined;
+        const list = await controls.status(p?.id);
+        print(
+          list.map(
+            s =>
+              `${s.name}\t${s.state}\tin-flight ${s.inFlight}\tready ${s.ready}\twaiting ${s.waiting}${s.reason ? `\t${s.reason}` : ''}`
+          ),
+          list
+        );
+        return 0;
+      }
+      if (sub === 'pause' || sub === 'drain' || sub === 'stop' || sub === 'resume') {
+        const p = await projectByName(required(values, 'project'));
+        const reason = (values.reason as string | undefined) ?? '';
+        const by = sessionPrincipal();
+        if (sub === 'pause') await controls.pause(p.id, by, reason);
+        if (sub === 'drain') await controls.drain(p.id, by, reason);
+        if (sub === 'stop') {
+          const stopped = await controls.stop(p.id, by, reason);
+          print(
+            `${p.name} stopped: ${stopped.parked.length} run(s) parked at their checkpoint, ${stopped.released.length} claim(s) released`,
+            stopped
+          );
+          return 0;
+        }
+        if (sub === 'resume') {
+          const resumed = await controls.resume(p.id, by, reason);
+          print(`${p.name} active: ${resumed.woken.length} parked run(s) woken`, resumed);
+          return 0;
+        }
+        const [status] = await controls.status(p.id);
+        print(`${p.name} ${status?.state} (in-flight ${status?.inFlight})`, status);
+        return 0;
+      }
+      if (sub === 'settle') {
+        const drained = await controls.settle();
+        print(drained.length ? drained.map(id => `drained ${id}`) : 'nothing drained', { drained });
+        return 0;
+      }
+      if (sub === 'dispatch') {
+        const workflows = readWorkflows(env.home);
+        const mapping = await recordWorkflowMappings(env.db, workspaceId, workflows, {
+          clock: env.clock,
+        });
+        const leaseMs = positiveInt(values, 'lease-ms', 600_000);
+        const report = await dispatch(env.db, workspaceId, {
+          ...(env.clock ? { clock: env.clock } : {}),
+          owner: (values.owner as string | undefined) ?? 'owf-scheduler',
+          leaseMs,
+          contextSnapshot: () => newId(),
+          ...(values.slots !== undefined ? { maxActiveRuns: positiveInt(values, 'slots') } : {}),
+        });
+        const lines = [
+          ...report.started.map(
+            s =>
+              `started ${s.claim.taskId} run ${s.claim.runId} ${s.workflowVersion}${s.resumed ? ' (resumed)' : ''}`
+          ),
+          ...report.waiting.map(
+            w => `waiting ${w.taskId} ${w.code}${w.slotKey ? ` ${w.slotKey}` : ''}`
+          ),
+          ...mapping.unmappedProfiles.map(
+            p =>
+              `no workflow for profile ${p}: owf scheduler map --profile ${p} --workflow <name@version>`
+          ),
+        ];
+        print(lines.length ? lines : 'nothing to start', {
+          ...report,
+          unmappedProfiles: mapping.unmappedProfiles,
+        });
+        return 0;
+      }
+      if (sub === 'refine') {
+        const result = await dispatchRefinement(env.db, workspaceId, {
+          ...(env.clock ? { clock: env.clock } : {}),
+          maxRefining: positiveInt(values, 'max-refining', 1),
+        });
+        print(
+          [
+            ...result.started.map(e => `refining ${e.taskId} (${e.urgency}, backlog ${e.backlog})`),
+            ...result.throttled.map(t => `throttled ${t.projectId} (backlog ${t.backlog})`),
+          ],
+          result
+        );
+        return 0;
+      }
+      if (sub === 'reconcile') {
+        const report = await reconcile(env.db, workspaceId, {
+          ...(env.clock ? { clock: env.clock } : {}),
+          maxAttempts: positiveInt(values, 'max-attempts', 3),
+        });
+        const settled = await controls.settle();
+        print(
+          [
+            `timed out ${report.timedOut.length}, lease lost ${report.leaseLost.length}, retried ${report.retried.length}`,
+            ...report.stalled.map(s => `stalled ${s.taskId} owner ${s.owner} since ${s.renewedAt}`),
+            ...report.exhausted.map(e => `exhausted ${e.taskId} after ${e.attempts} attempts`),
+            ...settled.map(id => `drained ${id}`),
+          ],
+          { ...report, drained: settled }
+        );
+        return 0;
+      }
+      throw new UsageError(
+        'scheduler map|status|pause|drain|stop|resume|settle|dispatch|refine|reconcile'
+      );
+    }
+
+    if (command === 'inbox') {
+      const inbox = decisionInbox(env.db, workspaceId, { clock: env.clock });
+      if (sub === 'list') {
+        const p = values.project ? await projectByName(values.project as string) : undefined;
+        const groups = await inbox.list(p ? { projectId: p.id } : {});
+        const lines: string[] = [];
+        for (const g of groups) {
+          for (const item of g.items) {
+            lines.push(
+              `${item.groupId}\tr${item.revision}\t${item.type}\t${item.question}\t[${item.options.map(o => o.id).join('|')}]\tblocks ${item.impact.length}`
+            );
+          }
+        }
+        print(lines.length ? lines : 'inbox empty', groups);
+        return 0;
+      }
+      if (sub === 'answer') {
+        if (!arg) throw new UsageError('inbox answer <groupId>');
+        const result = await inbox.answer(arg, {
+          answer: required(values, 'answer'),
+          expectedRevision: positiveInt(values, 'revision'),
+          principal: { id: sessionPrincipal(), authenticated: true },
+        });
+        print(
+          `answered ${result.answered.length} decision(s); resumed ${result.resumed.woken.length} run(s)`,
+          result
+        );
+        return 0;
+      }
+      throw new UsageError('inbox list|answer');
     }
 
     if (command === 'decision') {

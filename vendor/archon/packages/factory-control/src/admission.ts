@@ -156,6 +156,16 @@ export function runAdmission(
         if (!project.enabled) {
           throw new FactoryError('policy_denied', `project ${project.name} is disabled`);
         }
+        const control = await query<{ state: string }>(
+          'SELECT state FROM owf_project_controls WHERE workspace_id = $1 AND project_id = $2',
+          [workspaceId, project.id]
+        );
+        const state = control.rows[0]?.state ?? 'active';
+        if (state !== 'active') {
+          throw new FactoryError('policy_denied', `project ${project.name} is ${state}`, false, {
+            state,
+          });
+        }
         const mapping = await taskWorkflow(tx, workspaceId, request.taskId);
         if (!mapping) {
           throw new FactoryError(

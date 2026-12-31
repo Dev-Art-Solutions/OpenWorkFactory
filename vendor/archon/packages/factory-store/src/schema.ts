@@ -523,6 +523,27 @@ export const DECISION_INBOX_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Operator controls per project. No row means `active`. Paused, draining and
+ * stopped projects start nothing new; a draining project becomes `drained` once
+ * its in-flight runs are done; a stopped project's runs were parked at their
+ * checkpoint and resume when it is resumed.
+ */
+export const PROJECT_CONTROL_STEP: SchemaStep = {
+  id: '0012_project_controls',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_project_controls (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'draining', 'drained', 'stopped')),
+      reason TEXT NOT NULL DEFAULT '',
+      changed_by TEXT NOT NULL,
+      changed_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, project_id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -536,6 +557,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   SCHEDULER_INDEX_STEP,
   RUN_WAIT_STEP,
   DECISION_INBOX_STEP,
+  PROJECT_CONTROL_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -567,4 +589,5 @@ export const OWF_TABLES = [
   'owf_run_waits',
   'owf_decision_groups',
   'owf_decision_members',
+  'owf_project_controls',
 ] as const;

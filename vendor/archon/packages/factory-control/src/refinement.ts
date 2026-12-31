@@ -81,6 +81,8 @@ export async function refinementQueue(
      LEFT JOIN owf_tasks t ON t.workspace_id = p.workspace_id AND t.project_id = p.id
        AND t.status IN ('READY', 'REFINING')
      WHERE p.workspace_id = $1 AND p.enabled = 1
+       AND NOT EXISTS (SELECT 1 FROM owf_project_controls c
+         WHERE c.workspace_id = p.workspace_id AND c.project_id = p.id AND c.state <> 'active')
      GROUP BY p.id, p.priority_weight`,
     [workspaceId]
   );

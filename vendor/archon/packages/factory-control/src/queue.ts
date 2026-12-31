@@ -3,8 +3,8 @@ import type { FactoryDb } from '@archon/factory-store';
 import { type Admission, type AdmissionOptions, GLOBAL_SLOT_KEY, runAdmission } from './admission';
 
 /**
- * The fair ready queue. Eligible = READY, in an enabled project, every dependency
- * DONE, and no live lease. Order:
+ * The fair ready queue. Eligible = READY, in an enabled and active (not paused,
+ * draining or stopped) project, every dependency DONE, and no live lease. Order:
  *
  * 1. effective priority: the task's priority rank (p0 = 0 … p3 = 3) minus one per
  *    `agingStepMs` it has waited since it became READY, floored at 0, so a task
@@ -78,7 +78,10 @@ export async function readyQueue(
        AND NOT EXISTS (
          SELECT 1 FROM owf_leases l
          WHERE l.workspace_id = t.workspace_id AND l.lease_key = 'task:' || t.id
-           AND l.owner IS NOT NULL AND l.expires_at > $2)`,
+           AND l.owner IS NOT NULL AND l.expires_at > $2)
+       AND NOT EXISTS (
+         SELECT 1 FROM owf_project_controls c
+         WHERE c.workspace_id = t.workspace_id AND c.project_id = t.project_id AND c.state <> 'active')`,
     [workspaceId, nowIso]
   );
   const since = new Date(now.getTime() - windowMs).toISOString();
@@ -118,14 +121,15 @@ export interface DispatchOptions extends QueueOptions, Omit<AdmissionOptions, 'c
 
 export interface DispatchReport {
   started: Admission[];
-  /** Candidates admission refused this round, with the slot that was full. */
+  /** Candidates refused this round: the typed error code, and the full slot if that was why. */
   waiting: { taskId: string; slotKey?: string; code: string }[];
 }
 
 /**
  * Start as many queued tasks as admission allows, best first. The queue is read
  * again after every start, so each start updates the projects' shares. A
- * candidate refused for a full slot is passed over, not retried, this round.
+ * candidate refused with a typed error (a full slot, no workflow mapping, a
+ * paused project) is passed over, not retried, this round.
  */
 export async function dispatch(
   db: FactoryDb,
@@ -152,7 +156,9 @@ export async function dispatch(
         startedOne = true;
         break;
       } catch (error) {
-        if (!(error instanceof FactoryError) || !error.retryable) throw error;
+        // A typed refusal is about this candidate (a full slot, no workflow mapping,
+        // a paused project): pass it over and keep going. Anything else is a fault.
+        if (!(error instanceof FactoryError)) throw error;
         passed.add(entry.taskId);
         const slotKey = error.details?.slotKey;
         report.waiting.push({

@@ -470,3 +470,49 @@ export async function pollSource(
   }
   return { reports, failures };
 }
+
+/**
+ * Record the workflow of every task that has none yet, in enabled projects whose
+ * profile `workflows` maps. Tasks a source does not poll (the local source writes
+ * straight into the store) get their mapping here. Returns the mapped task ids
+ * and the profiles that had no binding.
+ */
+export async function recordWorkflowMappings(
+  db: FactoryDb,
+  workspaceId: string,
+  workflows: WorkflowMap,
+  options: { clock?: () => Date } = {}
+): Promise<{ mapped: string[]; unmappedProfiles: string[] }> {
+  const now = (options.clock ?? (() => new Date()))().toISOString();
+  const projects = await projectRepository(db, workspaceId).list();
+  const mapped: string[] = [];
+  const unmappedProfiles = new Set<string>();
+  for (const project of projects) {
+    if (!project.enabled) continue;
+    let binding: WorkflowBinding;
+    try {
+      binding = workflowFor(workflows, project);
+    } catch (error) {
+      if (error instanceof FactoryError && error.code === 'missing_capability') {
+        unmappedProfiles.add(project.workflowProfile);
+        continue;
+      }
+      throw error;
+    }
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT t.id FROM owf_tasks t WHERE t.workspace_id = $1 AND t.project_id = $2
+         AND NOT EXISTS (SELECT 1 FROM owf_task_workflows w WHERE w.workspace_id = t.workspace_id AND w.task_id = t.id)
+       ORDER BY t.id`,
+      [workspaceId, project.id]
+    );
+    for (const row of rows) {
+      await db.query(
+        `INSERT INTO owf_task_workflows (workspace_id, task_id, profile, workflow, workflow_version, mapped_at)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (workspace_id, task_id) DO NOTHING`,
+        [workspaceId, row.id, project.workflowProfile, binding.workflow, binding.version, now]
+      );
+      mapped.push(row.id);
+    }
+  }
+  return { mapped, unmappedProfiles: [...unmappedProfiles].sort() };
+}

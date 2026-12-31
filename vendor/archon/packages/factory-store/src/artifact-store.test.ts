@@ -1,28 +1,22 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FactoryError, type FactoryErrorCode } from '@archon/factory-contracts';
+import { trackTempRoots } from '@archon/paths/test-utils';
 import { LocalArtifactStore, parseStorageRef } from './index';
 
-let dirs: string[] = [];
-afterEach(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
-  dirs = [];
-});
+const trackTempRoot = trackTempRoots();
 function tempDir(): string {
-  const d = mkdtempSync(join(tmpdir(), 'owf-artifacts-'));
-  dirs.push(d);
-  return d;
+  return trackTempRoot(mkdtempSync(join(tmpdir(), 'owf-artifacts-')));
 }
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const text = (s: string) => new TextEncoder().encode(s);

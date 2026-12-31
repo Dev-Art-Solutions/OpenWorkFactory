@@ -48,7 +48,7 @@ export const usageSchema = z.strictObject({
   costUsd: z.number().min(0).optional(),
   durationMs: z.number().int().min(0).optional(),
 });
-export type Usage = z.infer<typeof usageSchema>;
+export type StepUsage = z.infer<typeof usageSchema>;
 
 export const stepRunSchema = z.strictObject({
   schemaVersion: schemaVersionSchema,

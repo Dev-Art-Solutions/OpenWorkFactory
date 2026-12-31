@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FactoryError, type FactoryErrorCode } from '@archon/factory-contracts';
 import {
@@ -36,7 +36,6 @@ async function setup() {
   const s = scratchDb();
   cleanups.push(s.cleanup);
   const root = join(s.path, '..', 'artifacts');
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const db = s.open();
   await migrateFactoryStore(db);
   const store = await LocalArtifactStore.open(root, { maxBytes: 1 << 20 });

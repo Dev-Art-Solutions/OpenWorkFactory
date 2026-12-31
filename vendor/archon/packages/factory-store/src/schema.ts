@@ -1016,6 +1016,66 @@ export const PACK_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * P11-04: the Harness2 version registry. A candidate is one proposed role harness for one
+ * project (separate per project and role), with its parent version, evidence and status;
+ * promotions record the active harness per project and role, so a rollback returns to the
+ * one before. Lessons are proposals for the scoped knowledge provider, never authoritative.
+ */
+const HARNESS_STEP: SchemaStep = {
+  id: '0026_harness',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_harness_candidates (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      role_version INTEGER NOT NULL CHECK (role_version >= 1),
+      harness_version INTEGER NOT NULL CHECK (harness_version >= 1),
+      parent_harness_version INTEGER,
+      experiment_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      tree_sha256 TEXT NOT NULL CHECK (length(tree_sha256) = 64),
+      diff_sha256 TEXT NOT NULL CHECK (length(diff_sha256) = 64),
+      files TEXT NOT NULL,
+      evaluation TEXT NOT NULL,
+      proposed_by TEXT NOT NULL,
+      status TEXT NOT NULL,
+      security_review TEXT,
+      approval TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (workspace_id, project_id, role_id, harness_version)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_harness_promotions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      seq INTEGER NOT NULL CHECK (seq >= 1),
+      action TEXT NOT NULL,
+      harness_version INTEGER,
+      candidate_id TEXT,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      at TEXT NOT NULL,
+      UNIQUE (workspace_id, project_id, role_id, seq)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_harness_lessons (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+      lesson TEXT NOT NULL,
+      provenance TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (workspace_id, project_id, role_id, content_sha256)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -1043,6 +1103,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   POST_DEPLOY_STEP,
   PUBLICATION_STEP,
   PACK_STEP,
+  HARNESS_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -1098,4 +1159,7 @@ export const OWF_TABLES = [
   'owf_publications',
   'owf_packs',
   'owf_workflow_definitions',
+  'owf_harness_candidates',
+  'owf_harness_promotions',
+  'owf_harness_lessons',
 ] as const;

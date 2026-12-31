@@ -47,12 +47,17 @@ jobs:
         run: bash scripts/tests/factory-pack.test.sh
       - name: Chromium for the QA web tests (the build the pinned Playwright expects)
         working-directory: vendor/archon/packages/factory-adapters
+        env:
+          # A fixed place: the test preload gives every test process its own HOME, so the
+          # default ~/.cache/ms-playwright of the tests is not the one the install wrote to.
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: node node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
       - name: OWF factory packages
         working-directory: vendor/archon
         env:
           # The QA web tests must run here, not skip for want of a browser.
           OWF_QA_BROWSER: required
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: |
           for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control factory-inference; do
             (cd "packages/$pkg" && bun test) || exit 1

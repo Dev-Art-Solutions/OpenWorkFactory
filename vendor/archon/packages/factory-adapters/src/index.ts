@@ -27,6 +27,8 @@ export * from './docs-check';
 export * from './gate-record';
 export * from './forge-access';
 export * from './forge-call';
+export * from './forge-intents';
+export * from './forge-recovery';
 export * from './github-events';
 export * from './pr-delivery';
 export * from './pr-feedback';

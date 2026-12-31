@@ -5,6 +5,7 @@ import { type ForgeRequest, settledChecks } from '@archon/forge';
 import { z } from 'zod';
 import type { ForgeActor, ForgeGrant, forgeAccess } from './forge-access';
 import { type ForgeClient, forgeCall, lostForgeAnswer } from './forge-call';
+import { MERGE_INTENT, recordForgeIntent, settleForgeIntents } from './forge-intents';
 import type { FinalEvidenceRequirer } from './pr-delivery';
 
 /**
@@ -277,11 +278,13 @@ export function mergeQueue(
             REWORK.has(reason) ? 'CHANGES_REQUIRED' : 'BLOCKED',
             reason
           );
+        await settleForgeIntents(db, workspaceId, row.task_id, MERGE_INTENT);
         return { outcome: 'removed', taskId: row.task_id, reason, status };
       };
       const merged = async (mergeCommit: string): Promise<MergeOutcome> => {
         await setRow(row, 'merged', { mergeCommit });
         const status = await move(row.task_id, 'MERGED', 'merged');
+        await settleForgeIntents(db, workspaceId, row.task_id, MERGE_INTENT);
         return { outcome: 'merged', taskId: row.task_id, mergeCommit, status };
       };
 
@@ -356,7 +359,24 @@ export function mergeQueue(
 
       // Merged only at the approved head onto the base it was checked against.
       const operationId = opId('merge');
-      await setRow(row, 'merging', { operationId });
+      // The row in flight and the intent in the outbox, together: a crash leaves both.
+      const at = now();
+      const taskVersion = (await taskRow(row.task_id))?.version ?? 1;
+      await db.withTransaction(async query => {
+        await query(
+          `UPDATE owf_merge_queue SET status = 'merging', operation_id = $4, updated_at = $5
+            WHERE workspace_id = $1 AND task_id = $2 AND seq = $3`,
+          [workspaceId, row.task_id, row.seq, operationId, at]
+        );
+        await recordForgeIntent(query, workspaceId, {
+          kind: MERGE_INTENT,
+          taskId: row.task_id,
+          taskVersion,
+          operationId,
+          at,
+          payload: { actor: input.actor, repo, base: input.base, seq: row.seq },
+        });
+      });
       let result: Awaited<ReturnType<typeof call>>;
       try {
         result = await call(

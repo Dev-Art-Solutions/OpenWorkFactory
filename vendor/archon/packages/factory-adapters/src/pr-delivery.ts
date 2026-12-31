@@ -4,6 +4,7 @@ import { type FactoryDb, transitionTask } from '@archon/factory-store';
 import type { ForgePrRecord, ForgeRequest } from '@archon/forge';
 import type { ForgeActor, ForgeGrant, forgeAccess } from './forge-access';
 import { type ForgeClient, forgeCall, lostForgeAnswer } from './forge-call';
+import { PR_CREATE_INTENT, recordForgeIntent, settleForgeIntents } from './forge-intents';
 
 /**
  * Pull request delivery: the change a task produced, put in front of its user as one pull
@@ -254,28 +255,39 @@ export function prDelivery(
         } else {
           const operationId = opId('create');
           const at = now();
-          await db.query(
-            `INSERT INTO owf_pr_deliveries (workspace_id, project_id, task_id, repo, head_branch, base_branch,
+          // The row in flight and the intent in the outbox, together: a crash leaves both.
+          await db.withTransaction(async query => {
+            await query(
+              `INSERT INTO owf_pr_deliveries (workspace_id, project_id, task_id, repo, head_branch, base_branch,
                head_sha, manifest_hash, draft, status, operation_id, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'creating', $10, $11, $11)
              ON CONFLICT (workspace_id, task_id) DO UPDATE SET
                head_sha = excluded.head_sha, manifest_hash = excluded.manifest_hash,
                draft = excluded.draft, operation_id = excluded.operation_id,
                updated_at = excluded.updated_at`,
-            [
-              workspaceId,
-              input.projectId,
-              input.taskId,
-              name,
-              input.head,
-              input.base,
-              input.headSha,
-              evidence.manifestHash,
-              input.draft ? 1 : 0,
+              [
+                workspaceId,
+                input.projectId,
+                input.taskId,
+                name,
+                input.head,
+                input.base,
+                input.headSha,
+                evidence.manifestHash,
+                input.draft ? 1 : 0,
+                operationId,
+                at,
+              ]
+            );
+            await recordForgeIntent(query, workspaceId, {
+              kind: PR_CREATE_INTENT,
+              taskId: input.taskId,
+              taskVersion: task.version,
               operationId,
               at,
-            ]
-          );
+              payload: { input: { ...input } },
+            });
+          });
           const created = await call(
             {
               operationId,
@@ -388,6 +400,8 @@ export function prDelivery(
         },
         `owf-pr/${input.taskId}/${input.headSha}/${evidence.manifestHash.slice(0, 16)}/${state}`
       );
+      // Recorded and told: no create intent of this task is left to reconcile.
+      await settleForgeIntents(db, workspaceId, input.taskId, PR_CREATE_INTENT);
       return {
         number: pr.number,
         url: pr.url,

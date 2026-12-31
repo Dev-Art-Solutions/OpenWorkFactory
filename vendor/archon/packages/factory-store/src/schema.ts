@@ -93,8 +93,82 @@ export const PROJECT_TASK_STEP: SchemaStep = {
   ],
 };
 
+export const RUN_LEASE_STEP: SchemaStep = {
+  id: '0002_runs_leases',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_task_runs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      generation INTEGER NOT NULL CHECK (generation >= 0),
+      workflow_version TEXT NOT NULL,
+      role_assignment TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+      checkpoint_ref TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      context_snapshot_id TEXT NOT NULL,
+      base_sha TEXT,
+      head_sha TEXT,
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id),
+      UNIQUE (workspace_id, project_id, id),
+      UNIQUE (task_id, generation, attempt)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_task_runs_by_task ON owf_task_runs (task_id, status)`,
+    `CREATE TABLE IF NOT EXISTS owf_step_runs (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_run_id TEXT NOT NULL,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      step_id TEXT NOT NULL,
+      iteration INTEGER NOT NULL DEFAULT 0 CHECK (iteration >= 0),
+      role_version TEXT NOT NULL,
+      state TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+      provider TEXT,
+      model TEXT,
+      usage TEXT,
+      output_refs TEXT NOT NULL DEFAULT '[]',
+      error_code TEXT,
+      timestamp TEXT NOT NULL,
+      FOREIGN KEY (workspace_id, project_id, task_run_id) REFERENCES owf_task_runs(workspace_id, project_id, id),
+      UNIQUE (task_run_id, step_id, iteration)
+    )`,
+    // One row per lease key ever claimed; the row survives release so the fencing
+    // token keeps growing. A lease is active while owner IS NOT NULL and unexpired.
+    `CREATE TABLE IF NOT EXISTS owf_leases (
+      lease_key TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      owner TEXT,
+      fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+      expires_at TEXT,
+      generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+      renewed_at TEXT,
+      CHECK ((owner IS NULL) = (expires_at IS NULL)),
+      FOREIGN KEY (workspace_id) REFERENCES owf_workspaces(id)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_leases_expiry ON owf_leases (expires_at) WHERE owner IS NOT NULL`,
+    // A claim records which run holds a task under which fence.
+    `CREATE TABLE IF NOT EXISTS owf_task_claims (
+      task_id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      lease_key TEXT NOT NULL REFERENCES owf_leases(lease_key),
+      fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+      claimed_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id),
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
-export const SCHEMA_STEPS: readonly SchemaStep[] = [PROJECT_TASK_STEP];
+export const SCHEMA_STEPS: readonly SchemaStep[] = [PROJECT_TASK_STEP, RUN_LEASE_STEP];
 
 export const OWF_TABLES = [
   'owf_schema_steps',
@@ -103,4 +177,8 @@ export const OWF_TABLES = [
   'owf_tasks',
   'owf_task_external_mappings',
   'owf_task_dependencies',
+  'owf_task_runs',
+  'owf_step_runs',
+  'owf_leases',
+  'owf_task_claims',
 ] as const;

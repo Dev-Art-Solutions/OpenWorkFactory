@@ -97,14 +97,14 @@ describe('factory store migration', () => {
     );
     expect(await migrateFactoryStore(first)).toEqual({
       applied: [],
-      alreadyApplied: [PROJECT_TASK_STEP.id],
+      alreadyApplied: SCHEMA_STEPS.map(x => x.id),
     });
     await first.close();
 
     const second = s.open();
     expect(await migrateFactoryStore(second)).toEqual({
       applied: [],
-      alreadyApplied: [PROJECT_TASK_STEP.id],
+      alreadyApplied: SCHEMA_STEPS.map(x => x.id),
     });
     const count = async (table: string) =>
       (
@@ -133,7 +133,7 @@ describe('factory store migration', () => {
     await archonOnly.close();
     const db = s.open();
     expect(await objects(db, 'owf_')).toEqual([]);
-    expect((await migrateFactoryStore(db)).applied).toEqual([PROJECT_TASK_STEP.id]);
+    expect((await migrateFactoryStore(db)).applied).toEqual(SCHEMA_STEPS.map(s => s.id));
     const kept = await db.query<{ n: number }>(
       `SELECT (SELECT count(*) FROM sqlite_master WHERE name = 'legacy_probe') + (SELECT count(*) FROM remote_agent_codebases WHERE id = 'cb-1') AS n`
     );

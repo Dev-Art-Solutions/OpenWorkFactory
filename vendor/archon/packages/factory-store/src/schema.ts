@@ -597,6 +597,29 @@ export const CONTEXT_BUNDLE_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * PO refinement results (P06-03): each round's typed outcome, its hash, the run
+ * and the context snapshot it was made from. Written once, never updated.
+ */
+export const REFINEMENT_STEP: SchemaStep = {
+  id: '0015_refinements',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_refinements (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('ready', 'questions', 'blocked')),
+      result TEXT NOT NULL,
+      sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+      context_snapshot_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_refinements_by_task ON owf_refinements (workspace_id, task_id, created_at)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -613,6 +636,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_CONTROL_STEP,
   ROLE_REGISTRY_STEP,
   CONTEXT_BUNDLE_STEP,
+  REFINEMENT_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -648,4 +672,5 @@ export const OWF_TABLES = [
   'owf_role_definitions',
   'owf_role_instances',
   'owf_context_bundles',
+  'owf_refinements',
 ] as const;

@@ -214,6 +214,20 @@ export const ATELIER_KNOWLEDGE_CAPABILITIES: KnowledgeCapabilities = {
   propose: true,
 };
 
+/** Port methods that write to Atelier; a read-only connection turns them off. */
+export const ATELIER_WRITE_METHODS = [
+  'claimTask',
+  'releaseClaim',
+  'updateTask',
+  'createChildTask',
+  'requestDecision',
+  'attachArtifact',
+  'propose',
+] as const;
+
+/** Methods a task source cannot work without: no capability flag can turn them off. */
+export const ATELIER_CORE_METHODS = ['listProjects', 'listTasks', 'getTask'] as const;
+
 /** Atelier `structuredContent.error.code` → OWF error code. */
 export const ATELIER_ERROR_CODES = {
   NOT_FOUND: 'not_found',

@@ -10,6 +10,7 @@ import {
 import {
   ATELIER_ALLOWED_RISKS,
   ATELIER_ALLOWED_SCOPES,
+  ATELIER_CORE_METHODS,
   ATELIER_ERROR_CODES,
   ATELIER_FORBIDDEN_SCOPES,
   ATELIER_IDEMPOTENCY_KEY,
@@ -22,6 +23,7 @@ import {
   ATELIER_REFUSED_TOOLS,
   ATELIER_TASK_SOURCE_CAPABILITIES,
   ATELIER_TASK_SOURCE_MAP,
+  ATELIER_WRITE_METHODS,
   type AtelierOperation,
   atelierMappedTools,
 } from './atelier-capabilities';
@@ -138,6 +140,18 @@ describe('Atelier capability map', () => {
 });
 
 describe('Atelier capability flags follow the map', () => {
+  test('write methods are exactly those that call a write tool; core methods only read', () => {
+    const maps = { ...ATELIER_TASK_SOURCE_MAP, ...ATELIER_KNOWLEDGE_MAP };
+    for (const [method, op] of Object.entries(maps)) {
+      if (op.support === 'unsupported') continue; // calls nothing
+      const writes = op.tools.some(name => tool(name).risk === 'write');
+      expect(writes, method).toBe((ATELIER_WRITE_METHODS as readonly string[]).includes(method));
+    }
+    for (const method of ATELIER_CORE_METHODS) {
+      expect(ATELIER_TASK_SOURCE_MAP[method].support).not.toBe('unsupported');
+    }
+  });
+
   test('task source flags are a complete set and agree with each method', () => {
     expect(taskSourceCapabilitiesSchema.safeParse(ATELIER_TASK_SOURCE_CAPABILITIES).success).toBe(
       true

@@ -9,3 +9,5 @@ export * from './local-delivery';
 export * from './spec-kit';
 export * from './spec-kit-write';
 export * from './atelier-capabilities';
+export * from './atelier-mcp';
+export * from './atelier-identity';

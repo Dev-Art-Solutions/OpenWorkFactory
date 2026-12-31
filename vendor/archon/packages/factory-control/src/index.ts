@@ -32,3 +32,4 @@ export * from './packs';
 export * from './harness-candidates';
 export * from './harness-evaluation';
 export * from './harness-registry';
+export * from './harness-metrics';

@@ -1076,6 +1076,41 @@ const HARNESS_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * P11-05: outcome metrics per harness version, and the experiment ledger the background
+ * quotas count against.
+ */
+const HARNESS_METRICS_STEP: SchemaStep = {
+  id: '0027_harness_metrics',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_harness_run_metrics (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      harness_version INTEGER NOT NULL CHECK (harness_version >= 1),
+      run_ref TEXT NOT NULL,
+      success INTEGER NOT NULL CHECK (success IN (0, 1)),
+      first_pass_ci INTEGER NOT NULL CHECK (first_pass_ci IN (0, 1)),
+      human_interventions INTEGER NOT NULL CHECK (human_interventions >= 0),
+      accepted_output_ms INTEGER,
+      cost_usd REAL NOT NULL CHECK (cost_usd >= 0),
+      recorded_at TEXT NOT NULL,
+      UNIQUE (workspace_id, run_ref)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_harness_experiments (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      role_id TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      cost_usd REAL NOT NULL DEFAULT 0 CHECK (cost_usd >= 0),
+      outcome TEXT
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -1104,6 +1139,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PUBLICATION_STEP,
   PACK_STEP,
   HARNESS_STEP,
+  HARNESS_METRICS_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -1162,4 +1198,6 @@ export const OWF_TABLES = [
   'owf_harness_candidates',
   'owf_harness_promotions',
   'owf_harness_lessons',
+  'owf_harness_run_metrics',
+  'owf_harness_experiments',
 ] as const;

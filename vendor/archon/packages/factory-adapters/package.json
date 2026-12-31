@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "@archon/factory-contracts": "workspace:*",
-    "@archon/factory-store": "workspace:*"
+    "@archon/factory-store": "workspace:*",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@archon/core": "workspace:*",

@@ -12,3 +12,4 @@ export * from './agent';
 export * from './references';
 export * from './transitions';
 export * from './ports';
+export * from './infra-ports';

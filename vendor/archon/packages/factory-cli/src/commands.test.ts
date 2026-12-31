@@ -627,6 +627,89 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect(out[1]).toBe('install: uv tool install x');
   });
 
+  test('speckit: init without overwriting, check against the revision, manual edit conflict', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    const wt = join(dir, 'wt');
+    mkdirSync(join(wt, '.specify', 'memory'), { recursive: true });
+    writeFileSync(join(wt, '.specify', 'memory', 'constitution.md'), '# Mine\n');
+    const init = [
+      'speckit',
+      'init',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--title',
+      'Albums',
+      '--summary',
+      'Group photos',
+    ];
+    expect((await owf(dir, ...init)).out).toEqual([
+      'created specs/001-albums/spec.md',
+      'created specs/001-albums/checklists/requirements.md',
+      'kept .specify/memory/constitution.md (already there, not touched)',
+    ]);
+    expect((await owf(dir, ...init)).out.every(l => l.startsWith('kept '))).toBe(true);
+    writeFileSync(
+      join(wt, 'specs', '001-albums', 'tasks.md'),
+      '## Phase 1\n\n- [ ] T001 Model\n- [ ] T002 API\n'
+    );
+    const disc = await owf(
+      dir,
+      'speckit',
+      'discover',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--json'
+    );
+    const rev = disc.json().tasks.sha256 as string;
+    const checked = await owf(
+      dir,
+      'speckit',
+      'check',
+      'T001',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--revision',
+      rev
+    );
+    expect(checked.out[0]).toStartWith('checked T001; revision ');
+    const again = await owf(
+      dir,
+      'speckit',
+      'check',
+      'T002',
+      '--worktree',
+      wt,
+      '--feature',
+      'specs/001-albums',
+      '--revision',
+      rev
+    );
+    expect([again.code, again.err.at(-1)?.startsWith('owf: version_conflict')]).toEqual([1, true]);
+    expect(
+      (
+        await owf(
+          dir,
+          'speckit',
+          'check',
+          'X1',
+          '--worktree',
+          wt,
+          '--feature',
+          'specs/001-albums',
+          '--revision',
+          rev
+        )
+      ).code
+    ).toBe(2);
+  });
+
   test('usage errors exit 2 with the usage text', async () => {
     const dir = await home();
     await owf(dir, 'init');

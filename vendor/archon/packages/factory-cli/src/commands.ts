@@ -11,7 +11,10 @@ import {
   discoverSpecKitFeature,
   importLocalTasks,
   importSpecKitFeature,
+  initSpecKitFeature,
   readSpecKitLock,
+  setSpecKitChecks,
+  syncSpecKitStatus,
 } from '@archon/factory-adapters';
 import {
   type DecisionRequest,
@@ -110,6 +113,11 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf speckit import --feature <specs/NNN-name> --project <name> [--worktree <dir>]
                        (only an Approved spec; stable ids; checked tasks are not imported as done)
   owf speckit status [--bin <specify>]                is the pinned CLI installed? (never installs)
+  owf speckit init --feature <specs/NNN-name> --title <t> --summary <s> [--requirement <r>]... [--worktree <dir>]
+                       (creates only missing files; the spec is a PO draft)
+  owf speckit check <T###> --feature <dir> --revision <sha> [--undo] [--worktree <dir>]
+  owf speckit sync --feature <dir> --project <name> --revision <sha> [--worktree <dir>]
+                       (marks [x] for tasks OWF finished; a changed tasks.md is a version_conflict)
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
   owf epic children <epicExternalId>`;
@@ -212,6 +220,10 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         worktree: { type: 'string' },
         feature: { type: 'string' },
         bin: { type: 'string' },
+        summary: { type: 'string' },
+        requirement: { type: 'string', multiple: true },
+        revision: { type: 'string' },
+        undo: { type: 'boolean' },
         category: { type: 'string', multiple: true },
         limit: { type: 'string' },
         all: { type: 'boolean' },
@@ -686,19 +698,70 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         );
         return st.status === 'ok' ? 0 : st.status === 'missing' ? 3 : 4;
       }
-      if (sub !== 'discover' && sub !== 'import')
-        throw new UsageError('speckit discover|import|status');
+      if (!['discover', 'import', 'init', 'check', 'sync'].includes(sub ?? ''))
+        throw new UsageError('speckit discover|import|init|check|sync|status');
       const featurePath = required(values, 'feature');
+      const worktree = resolve((values.worktree as string | undefined) ?? '.');
+      if (sub === 'init') {
+        const report = initSpecKitFeature(worktree, featurePath, {
+          title: required(values, 'title'),
+          summary: required(values, 'summary'),
+          requirements: (values.requirement as string[] | undefined) ?? [],
+          date: now().toISOString().slice(0, 10),
+        });
+        print(
+          [
+            ...report.created.map(f => `created ${f}`),
+            ...report.kept.map(f => `kept ${f} (already there, not touched)`),
+          ],
+          report
+        );
+        return 0;
+      }
+      if (sub === 'check') {
+        const revision = required(values, 'revision');
+        if (!arg || !/^T\d{3,}$/.test(arg)) throw new UsageError('speckit check <T###>');
+        const result = setSpecKitChecks(
+          discoverSpecKitFeature(worktree, featurePath),
+          { [arg]: !values.undo },
+          revision
+        );
+        print(
+          `${result.changed.length ? `${values.undo ? 'unchecked' : 'checked'} ${arg}` : `${arg} unchanged`}; revision ${result.revision}`,
+          result
+        );
+        return 0;
+      }
+      if (sub === 'sync') {
+        const revision = required(values, 'revision');
+        const project = await projectByName(required(values, 'project'));
+        const report = await syncSpecKitStatus(
+          env.db,
+          workspaceId,
+          project.id,
+          worktree,
+          featurePath,
+          revision
+        );
+        print(
+          [
+            `checked ${report.checked.length ? report.checked.join(', ') : 'nothing'}; revision ${report.revision}`,
+            ...report.checkedButNotDone.map(
+              t => `  ${t} is checked in tasks.md but not done in OWF (left as is)`
+            ),
+          ],
+          report
+        );
+        return 0;
+      }
       const projectName = sub === 'import' ? required(values, 'project') : '';
-      const feature = discoverSpecKitFeature(
-        resolve((values.worktree as string | undefined) ?? '.'),
-        featurePath
-      );
+      const feature = discoverSpecKitFeature(worktree, featurePath);
       if (sub === 'discover') {
         print(
           [
             `${feature.feature}\t${feature.spec.title}\tstatus ${feature.spec.status}`,
             `constitution: ${feature.constitution ? 'yes' : 'no'}  plan: ${feature.plan ? 'yes' : 'no'}  tasks: ${feature.tasks ? `${feature.tasks.items.length} (${feature.tasks.items.filter(t => t.done).length} checked)` : 'no'}`,
+            ...(feature.tasks ? [`revision ${feature.tasks.sha256}`] : []),
             ...feature.checklists.map(c => `checklist ${c.path}: ${c.done}/${c.total}`),
             ...(feature.tasks?.items ?? []).map(
               t =>

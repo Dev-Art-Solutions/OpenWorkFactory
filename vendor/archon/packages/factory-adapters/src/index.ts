@@ -7,3 +7,4 @@ export * from './local-import';
 export * from './local-knowledge';
 export * from './local-delivery';
 export * from './spec-kit';
+export * from './spec-kit-write';

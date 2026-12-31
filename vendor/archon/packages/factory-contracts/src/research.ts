@@ -85,3 +85,74 @@ export const factCheckSchema = z.strictObject({
   ),
 });
 export type FactCheck = z.infer<typeof factCheckSchema>;
+
+const paragraphIdSchema = z.string().regex(/^P[0-9]{1,4}$/, 'P1, P2, …');
+const correctionIdSchema = z.string().regex(/^E[0-9]{1,4}$/, 'E1, E2, …');
+
+/** The analyst's output (`analysis`): findings drawn from the checked claims of one version of the notes. */
+export const researchAnalysisSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  notesSha256: sha256Schema,
+  findings: z
+    .array(
+      z.strictObject({
+        id: z.string().regex(/^A[0-9]{1,4}$/, 'A1, A2, …'),
+        text: z.string().min(1).max(2000),
+        claimIds: z.array(claimIdSchema).min(1),
+      })
+    )
+    .min(1),
+});
+export type ResearchAnalysis = z.infer<typeof researchAnalysisSchema>;
+
+/** The writer's report (`draft`, and once approved by the editor `edited-draft`). */
+export const researchReportSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  title: z.string().min(1).max(300),
+  /** The notes the report is written on. */
+  notesSha256: sha256Schema,
+  /** 1 for the first draft; each revision after an editorial review adds one. */
+  version: z.number().int().min(1),
+  sections: z
+    .array(
+      z.strictObject({
+        heading: z.string().min(1).max(300),
+        paragraphs: z
+          .array(
+            z.strictObject({
+              id: paragraphIdSchema,
+              /** A finding states facts and must cite claims; context frames them. */
+              kind: z.enum(['finding', 'context']),
+              text: z.string().min(1).max(5000),
+              cites: z.array(claimIdSchema),
+            })
+          )
+          .min(1),
+      })
+    )
+    .min(1),
+  /** The editorial corrections this version resolves. */
+  resolves: z.array(correctionIdSchema).default([]),
+});
+export type ResearchReport = z.infer<typeof researchReportSchema>;
+
+/** The editor's review of one exact version of the report (`editorial-review`). */
+export const editorialReviewSchema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    reportSha256: sha256Schema,
+    verdict: z.enum(['approve', 'changes']),
+    corrections: z.array(
+      z.strictObject({
+        id: correctionIdSchema,
+        paragraphId: paragraphIdSchema,
+        kind: z.enum(['factual', 'citation', 'clarity', 'style']),
+        issue: z.string().min(1).max(2000),
+      })
+    ),
+  })
+  .refine(r => (r.verdict === 'approve') === (r.corrections.length === 0), {
+    message: 'an approval has no corrections; asking for changes names at least one',
+    path: ['corrections'],
+  });
+export type EditorialReview = z.infer<typeof editorialReviewSchema>;

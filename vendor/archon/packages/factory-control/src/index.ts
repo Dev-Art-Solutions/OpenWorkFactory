@@ -25,3 +25,4 @@ export * from './final-evidence';
 export * from './environment-policy';
 export * from './workflow-definition';
 export * from './research-evidence';
+export * from './research-report';

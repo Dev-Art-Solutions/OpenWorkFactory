@@ -19,3 +19,4 @@ export * from './engineering-graph';
 export * from './engineering-profile';
 export * from './review-sandbox';
 export * from './review-run';
+export * from './repair-loop';

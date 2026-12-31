@@ -34,6 +34,16 @@ check "refusal names the state" has "$(cat "$tmp/err")" "invalid_transition"
 out="$(run task get "$id" --json)"; check "state survives between processes" has "$out" '"status":"CLAIMED"'
 run task create --project web >/dev/null; code=$?
 check "usage error exits 2" test "$code" -eq 2
+cat > "$tmp/backlog.md" <<'MD'
+## DOC-1: Install guide
+status: ready
+
+- [ ] covers Windows
+MD
+out="$(run import "$tmp/backlog.md" --project notes)"; check "markdown import" has "$out" "1 created"
+out="$(run import "$tmp/backlog.md" --project notes)"; check "re-import does not duplicate" has "$out" "0 created, 0 updated, 1 unchanged"
+out="$(run decision request "$id" --question 'Which PSP?' --option stripe=Stripe)"; check "decision asked on the claimed task" has "$out" "open"
+out="$(run decision list --status open)"; check "decision listed in a new process" has "$out" "Which PSP?"
 out="$(bash "$owf" profile)"; check "archon words still reach the profile" has "$out" "OWF_PROFILE=local"
 
 echo "$pass passed, $fail failed"

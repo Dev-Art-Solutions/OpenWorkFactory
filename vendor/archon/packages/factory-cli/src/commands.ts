@@ -1,11 +1,14 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { LocalTaskSource } from '@archon/factory-adapters';
+import { LocalTaskSource, importLocalTasks } from '@archon/factory-adapters';
 import {
+  type DecisionRequest,
   FactoryError,
   type Project,
   type Task,
+  decisionStatusSchema,
+  decisionTypeSchema,
   newId,
   prioritySchema,
   riskSchema,
@@ -14,9 +17,13 @@ import {
 } from '@archon/factory-contracts';
 import {
   type FactoryDb,
+  LocalArtifactStore,
+  artifactRepository,
   claimService,
   createWorkspace,
+  decisionRepository,
   getWorkspace,
+  latestRunId,
   projectRepository,
   taskRepository,
 } from '@archon/factory-store';
@@ -36,7 +43,7 @@ export interface CliEnv {
   clock?: () => Date;
 }
 
-export const FACTORY_COMMANDS = ['init', 'project', 'task', 'epic'] as const;
+export const FACTORY_COMMANDS = ['init', 'project', 'task', 'epic', 'import', 'decision'] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
 
@@ -50,6 +57,13 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf task get <externalId>
   owf task claim <externalId> --owner <worker> [--lease-ms 600000]
   owf task update <externalId> --version <n> [--title <t>] [--priority <p>] [--risk <r>] [--status <S>]
+  owf task attach <externalId> <file> [--type <artifact type>] [--mime <type>]   (needs a run: claim first)
+  owf task artifacts <externalId>
+  owf import <file.yaml|file.md> --project <name>      stable ids; re-import updates, never duplicates
+  owf decision request <externalId> --question <q> [--type clarification] [--option id=label]...
+                       [--recommendation <r>] [--consequence <c>]
+  owf decision list [--task <externalId>] [--status open|answered]
+  owf decision answer <decisionId> --answer <a> --version <n> [--by <who>]
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
   owf epic children <epicExternalId>`;
@@ -83,6 +97,22 @@ function required(values: Record<string, unknown>, flag: string): string {
   const v = values[flag];
   if (typeof v !== 'string' || v.length === 0) throw new UsageError(`--${flag} is required`);
   return v;
+}
+
+const MIME: Record<string, string> = {
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.json': 'application/json',
+  '.yaml': 'application/yaml',
+  '.yml': 'application/yaml',
+  '.html': 'text/html',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.pdf': 'application/pdf',
+};
+
+function mimeOf(file: string): string {
+  return MIME[extname(file).toLowerCase()] ?? 'application/octet-stream';
 }
 
 function taskLine(t: Task, version?: number): string {
@@ -119,6 +149,14 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         owner: { type: 'string' },
         'lease-ms': { type: 'string' },
         version: { type: 'string' },
+        question: { type: 'string' },
+        option: { type: 'string', multiple: true },
+        recommendation: { type: 'string' },
+        consequence: { type: 'string' },
+        task: { type: 'string' },
+        answer: { type: 'string' },
+        by: { type: 'string' },
+        mime: { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -317,7 +355,64 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         });
         return 0;
       }
-      throw new UsageError('task create|list|get|claim|update');
+      if (sub === 'attach') {
+        const file = positionals[3];
+        if (!file) throw new UsageError('task attach <externalId> <file>');
+        const found = await taskByExternal(arg);
+        const runId = await latestRunId(env.db, workspaceId, found.task.id);
+        if (!runId)
+          throw new FactoryError('invalid_transition', `${arg} has no run yet; claim it first`);
+        const bytes = readFileSync(resolve(file));
+        const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+          maxBytes: 100 * 1024 * 1024,
+        });
+        const artifact = await artifactRepository(env.db, store, workspaceId, {
+          clock: env.clock,
+        }).save({
+          projectId: found.task.projectId,
+          taskId: found.task.id,
+          runId,
+          type: (values.type as string | undefined) ?? 'attachment',
+          name: basename(file),
+          mime: (values.mime as string | undefined) ?? mimeOf(file),
+          sensitivity: 'internal',
+          createdBy: 'cli',
+          retentionPolicy: 'forever',
+          bytes,
+        });
+        const ref = await local.attachArtifact(
+          { source: 'local', externalId: found.task.externalId },
+          {
+            artifactId: artifact.id,
+            name: artifact.name,
+            mime: artifact.mime,
+            sha256: artifact.sha256,
+            size: artifact.size,
+          },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        print(
+          `attached ${artifact.name} (${artifact.size} bytes, sha256 ${artifact.sha256}) as ${ref.externalId}`,
+          {
+            ...artifact,
+            ref,
+          }
+        );
+        return 0;
+      }
+      if (sub === 'artifacts') {
+        const found = await taskByExternal(arg);
+        const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+          maxBytes: 100 * 1024 * 1024,
+        });
+        const list = await artifactRepository(env.db, store, workspaceId).listByTask(found.task.id);
+        print(
+          list.map(a => `${a.id}\t${a.type}\t${a.name}\t${a.size}\t${a.sha256}`),
+          list
+        );
+        return 0;
+      }
+      throw new UsageError('task create|list|get|claim|update|attach|artifacts');
     }
 
     if (command === 'epic') {
@@ -361,6 +456,91 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         return 0;
       }
       throw new UsageError('epic create|add|children');
+    }
+
+    if (command === 'import') {
+      const file = sub;
+      if (!file) throw new UsageError('import <file> --project <name>');
+      const projectName = required(values, 'project');
+      const text = readFileSync(resolve(file), 'utf8');
+      const project = await projectByName(projectName);
+      const report = await importLocalTasks(env.db, local, workspaceId, project.id, file, text, {
+        clock: env.clock,
+      });
+      print(
+        [
+          `imported ${file}: ${report.created.length} created, ${report.updated.length} updated, ${report.unchanged.length} unchanged, ${report.skipped.length} skipped`,
+          ...report.skipped.map(s => `  skipped ${s.externalId}: ${s.reason}`),
+        ],
+        report
+      );
+      return 0;
+    }
+
+    if (command === 'decision') {
+      const decisions = decisionRepository(env.db, workspaceId, { clock: env.clock });
+      const line = (d: DecisionRequest) =>
+        `${d.id}\t${d.status}\tv${d.decisionVersion}\t${d.type}\t${d.question}${d.answer !== undefined ? `\t=> ${d.answer}` : ''}`;
+      if (sub === 'request') {
+        const question = required(values, 'question');
+        const type = enumValue(
+          decisionTypeSchema,
+          values.type as string | undefined,
+          'type',
+          'clarification'
+        );
+        const options = ((values.option as string[] | undefined) ?? []).map(o => {
+          const eq = o.indexOf('=');
+          if (eq <= 0 || eq === o.length - 1)
+            throw new UsageError(`--option ${o}: expected id=label`);
+          return { id: o.slice(0, eq), label: o.slice(eq + 1) };
+        });
+        const found = await taskByExternal(arg);
+        await local.requestDecision(
+          { source: 'local', externalId: found.task.externalId },
+          {
+            type,
+            question,
+            options,
+            recommendation: (values.recommendation as string | undefined) ?? '',
+            consequence: (values.consequence as string | undefined) ?? '',
+          },
+          (values.idem as string | undefined) ?? `cli-${newId()}`
+        );
+        const asked = (await decisions.list({ taskId: found.task.id })).at(-1) as DecisionRequest;
+        print(`asked ${line(asked)}`, asked);
+        return 0;
+      }
+      if (sub === 'list') {
+        const status =
+          values.status === undefined
+            ? undefined
+            : enumValue(decisionStatusSchema, values.status as string, 'status', 'open');
+        const taskId = values.task
+          ? (await taskByExternal(values.task as string)).task.id
+          : undefined;
+        const list = await decisions.list({
+          ...(taskId ? { taskId } : {}),
+          ...(status ? { status } : {}),
+        });
+        print(list.map(line), list);
+        return 0;
+      }
+      if (sub === 'answer') {
+        if (!arg) throw new UsageError('decision answer <decisionId> --answer <a> --version <n>');
+        const answer = required(values, 'answer');
+        const version = Number.parseInt(required(values, 'version'), 10);
+        if (!Number.isInteger(version) || version < 1)
+          throw new UsageError('--version must be a positive integer');
+        const answered = await decisions.answer(arg, {
+          answer,
+          resolvedBy: (values.by as string | undefined) ?? 'local-user',
+          expectedVersion: version,
+        });
+        print(`answered ${line(answered)}`, answered);
+        return 0;
+      }
+      throw new UsageError('decision request|list|answer');
     }
     throw new UsageError(`unknown command ${command}`);
   } catch (error) {

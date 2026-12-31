@@ -13,11 +13,13 @@ import {
   type TaskPatch,
   type TaskSourceAdapter,
   type TaskSourceCapabilities,
+  artifactAttachmentSchema,
   newId,
   newTaskInputSchema,
 } from '@archon/factory-contracts';
 import {
   type FactoryDb,
+  decisionRepository,
   projectRepository,
   sqlIdempotencyLedger,
   taskRepository,
@@ -30,7 +32,12 @@ import {
  *
  * Capabilities: `epics` and `writeBack`. It has no `atomicClaim` of its own:
  * per architecture §4.3, OWF then claims locally (`claimService`), which for this
- * source is the only claim there is. Decisions and attachments arrive in P02-02b.
+ * source is the only claim there is.
+ *
+ * Decisions are asked on the task's latest run (a task that never ran has no
+ * one to ask from, `invalid_transition`). Attaching links an artifact that is
+ * already stored for the task (`owf_artifacts`) and checks its digest, name and
+ * size; the bytes themselves stay in the artifact store.
  *
  * Refs are `{source: 'local', externalId, version}` where `version` is the
  * task's storage version. A patch changes either the status (through the state
@@ -41,6 +48,7 @@ export class LocalTaskSource implements TaskSourceAdapter {
   private readonly ledger;
   private readonly tasks;
   private readonly projects;
+  private readonly decisions;
 
   constructor(
     private readonly db: FactoryDb,
@@ -50,6 +58,7 @@ export class LocalTaskSource implements TaskSourceAdapter {
     this.ledger = sqlIdempotencyLedger(db, workspaceId, { clock: options.clock });
     this.tasks = taskRepository(db, workspaceId);
     this.projects = projectRepository(db, workspaceId);
+    this.decisions = decisionRepository(db, workspaceId, { clock: options.clock });
   }
 
   private now(): string {
@@ -84,8 +93,8 @@ export class LocalTaskSource implements TaskSourceAdapter {
     return {
       atomicClaim: false,
       events: false,
-      decisions: false,
-      attachments: false,
+      decisions: true,
+      attachments: true,
       epics: true,
       writeBack: true,
     };
@@ -109,7 +118,13 @@ export class LocalTaskSource implements TaskSourceAdapter {
   /** Create a top-level local task (`owf task create`); `externalId` defaults to `LOCAL-<id>`. */
   async createTask(
     projectId: string,
-    input: NewTaskInput & { externalId?: string; dependencies?: string[]; status?: Task['status'] },
+    input: NewTaskInput & {
+      externalId?: string;
+      externalVersion?: string;
+      dependencies?: string[];
+      parentEpicId?: string;
+      status?: Task['status'];
+    },
     idem: string
   ): Promise<SourceRef> {
     return this.ledger.run(`create:${projectId}`, idem, input, async () => {
@@ -131,7 +146,8 @@ export class LocalTaskSource implements TaskSourceAdapter {
         projectId,
         sourceType: 'local',
         externalId: input.externalId ?? `LOCAL-${id}`,
-        externalVersion: '1',
+        externalVersion: input.externalVersion ?? '1',
+        ...(input.parentEpicId ? { parentEpicId: input.parentEpicId } : {}),
         dependencies: input.dependencies ?? [],
         status: input.status ?? 'DISCOVERED',
         generation: 0,
@@ -236,20 +252,60 @@ export class LocalTaskSource implements TaskSourceAdapter {
     });
   }
 
-  async requestDecision(_ref: SourceRef, _input: DecisionInput, _idem: string): Promise<SourceRef> {
-    throw new FactoryError('missing_capability', 'local decisions are not available yet');
+  async requestDecision(ref: SourceRef, input: DecisionInput, idem: string): Promise<SourceRef> {
+    return this.ledger.run(`decision:${ref.externalId}`, idem, input, async () => {
+      const task = (await this.find(ref)).task;
+      const decision = await this.decisions.request(task.id, input);
+      return { source: this.source, externalId: `${task.externalId}#decision-${decision.id}` };
+    });
   }
 
-  async listDecisions(_ref: SourceRef): Promise<Page<DecisionRequest>> {
-    throw new FactoryError('missing_capability', 'local decisions are not available yet');
+  async listDecisions(ref: SourceRef, cursor?: string): Promise<Page<DecisionRequest>> {
+    const task = (await this.find(ref)).task;
+    return this.page(await this.decisions.list({ taskId: task.id }), cursor);
   }
 
   async attachArtifact(
-    _ref: SourceRef,
-    _artifact: ArtifactAttachment,
-    _idem: string
+    ref: SourceRef,
+    artifact: ArtifactAttachment,
+    idem: string
   ): Promise<SourceRef> {
-    throw new FactoryError('missing_capability', 'local attachments are not available yet');
+    const parsed = artifactAttachmentSchema.parse(artifact);
+    return this.ledger.run(`attach:${ref.externalId}`, idem, parsed, async () => {
+      const task = (await this.find(ref)).task;
+      const { rows } = await this.db.query<{
+        task_id: string;
+        sha256: string;
+        name: string;
+        size: number;
+      }>(
+        'SELECT task_id, sha256, name, size FROM owf_artifacts WHERE workspace_id = $1 AND id = $2',
+        [this.workspaceId, parsed.artifactId]
+      );
+      const row = rows[0];
+      if (!row)
+        throw new FactoryError('not_found', `no artifact ${parsed.artifactId} in this workspace`);
+      if (row.task_id !== task.id) {
+        throw new FactoryError(
+          'cross_scope_reference',
+          `artifact ${parsed.artifactId} belongs to another task`
+        );
+      }
+      if (
+        row.sha256 !== parsed.sha256 ||
+        row.name !== parsed.name ||
+        Number(row.size) !== parsed.size
+      ) {
+        throw new FactoryError(
+          'validation_failed',
+          `artifact ${parsed.artifactId} does not match the stored digest, name or size`
+        );
+      }
+      return {
+        source: this.source,
+        externalId: `${task.externalId}#artifact-${parsed.artifactId}`,
+      };
+    });
   }
 
   /** The children of an epic, by creation order. */

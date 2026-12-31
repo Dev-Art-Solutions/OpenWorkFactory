@@ -39,6 +39,8 @@ export interface ArtifactRepository {
   /** The artifact's bytes, verified against its recorded SHA-256. */
   read(artifactId: string): Promise<Uint8Array>;
   listByRun(runId: string): Promise<Artifact[]>;
+  /** Every artifact of a task, across its runs, oldest first. */
+  listByTask(taskId: string): Promise<Artifact[]>;
   /** Remove metadata and bytes; returns false when this workspace has no such artifact. */
   remove(artifactId: string): Promise<boolean>;
   /** Remove every artifact of this workspace whose retention ended by now; returns their ids. */
@@ -217,6 +219,14 @@ export function artifactRepository(
       const { rows } = await db.query<ArtifactRow>(
         'SELECT * FROM owf_artifacts WHERE workspace_id = $1 AND run_id = $2 ORDER BY created_at, id',
         [workspaceId, runId]
+      );
+      return rows.map(fromRow);
+    },
+
+    async listByTask(taskId) {
+      const { rows } = await db.query<ArtifactRow>(
+        'SELECT * FROM owf_artifacts WHERE workspace_id = $1 AND task_id = $2 ORDER BY created_at, id',
+        [workspaceId, taskId]
       );
       return rows.map(fromRow);
     },

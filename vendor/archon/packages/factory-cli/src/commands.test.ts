@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -191,6 +191,96 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect([move.code, JSON.parse(move.err[0] ?? '{}').code]).toEqual([1, 'lease_lost']);
   });
 
+  test('import twice, decisions and attachments through the CLI', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    const file = join(dir, 'backlog.yaml');
+    writeFileSync(
+      file,
+      'tasks:\n  - id: PAY-1\n    title: Provider account\n    status: ready\n  - id: PAY-2\n    title: Checkout\n    depends_on: [PAY-1]\n'
+    );
+    const first = await owf(dir, 'import', file, '--project', 'web');
+    expect([
+      first.code,
+      first.out[0]?.endsWith('2 created, 0 updated, 0 unchanged, 0 skipped'),
+    ]).toEqual([0, true]);
+    expect((await owf(dir, 'import', file, '--project', 'web', '--json')).json()).toEqual({
+      created: [],
+      updated: [],
+      unchanged: ['PAY-1', 'PAY-2'],
+      skipped: [],
+    });
+    expect((await owf(dir, 'task', 'list', '--project', 'web')).out.length).toBe(2);
+
+    const early = await owf(dir, 'decision', 'request', 'PAY-1', '--question', 'Which PSP?');
+    expect([early.code, early.err[0]?.startsWith('owf: invalid_transition')]).toEqual([1, true]);
+    expect((await owf(dir, 'task', 'claim', 'PAY-1', '--owner', 'me')).code).toBe(0);
+    const asked = (
+      await owf(
+        dir,
+        'decision',
+        'request',
+        'PAY-1',
+        '--question',
+        'Which PSP?',
+        '--option',
+        'stripe=Stripe',
+        '--json'
+      )
+    ).json();
+    expect(asked).toMatchObject({
+      status: 'open',
+      decisionVersion: 1,
+      options: [{ id: 'stripe', label: 'Stripe' }],
+    });
+    expect((await owf(dir, 'decision', 'list', '--status', 'open')).out).toEqual([
+      `${asked.id}\topen\tv1\tclarification\tWhich PSP?`,
+    ]);
+    const wrong = await owf(
+      dir,
+      'decision',
+      'answer',
+      asked.id,
+      '--answer',
+      'paypal',
+      '--version',
+      '1'
+    );
+    expect([wrong.code, wrong.err[0]?.startsWith('owf: validation_failed')]).toEqual([1, true]);
+    expect(
+      (
+        await owf(
+          dir,
+          'decision',
+          'answer',
+          asked.id,
+          '--answer',
+          'stripe',
+          '--version',
+          '1',
+          '--json'
+        )
+      ).json()
+    ).toMatchObject({
+      status: 'answered',
+      answer: 'stripe',
+      resolvedBy: 'local-user',
+      decisionVersion: 2,
+    });
+
+    const spec = join(dir, 'spec.md');
+    writeFileSync(spec, '# spec\n');
+    const attached = (await owf(dir, 'task', 'attach', 'PAY-1', spec, '--json')).json();
+    expect(attached).toMatchObject({ name: 'spec.md', mime: 'text/markdown', size: 7 });
+    expect(attached.ref.externalId).toBe(`PAY-1#artifact-${attached.id}`);
+    expect((await owf(dir, 'task', 'artifacts', 'PAY-1')).out).toEqual([
+      `${attached.id}\tattachment\tspec.md\t7\t${attached.sha256}`,
+    ]);
+    const noRun = await owf(dir, 'task', 'attach', 'PAY-2', spec);
+    expect([noRun.code, noRun.err[0]?.startsWith('owf: invalid_transition')]).toEqual([1, true]);
+  });
+
   test('usage errors exit 2 with the usage text', async () => {
     const dir = await home();
     await owf(dir, 'init');
@@ -199,6 +289,9 @@ describe('owf factory commands on a temporary SQLite home', () => {
       ['task', 'create', '--bogus'],
       ['frobnicate'],
       ['task', 'create', '--project', 'web', '--title', 'x', '--priority', 'urgent'],
+      ['import'],
+      ['decision', 'answer', 'd1', '--answer', 'x', '--version', 'zero'],
+      ['decision', 'request', 'T-1', '--question', 'q', '--option', 'no-label'],
     ]) {
       const r = await owf(dir, ...argv);
       expect([argv.join(' '), r.code]).toEqual([argv.join(' '), 2]);

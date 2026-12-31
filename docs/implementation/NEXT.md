@@ -2,6 +2,9 @@
 
 Task: P00-01
 Card: [Verify the three source snapshots](tasks/P00-01.md)
+Milestone: M00-01 — Verified source baseline
+Branch: owf/m00-01
+PR boundary: P00-03c
 Status: READY (planning only; no implementation claimed)
 
-Read this card only. Advance to its declared next ID/path in the same PR only after PASS; next task is actionable after that PR is merged. If blocked, leave pointer here. Evidence lives in evidence/<ID>.md. See AGENTS.md for branch and PR workflow.
+Read this card only. After PASS, advance to its declared next card and milestone. Continue within this milestone on the same branch without waiting for merge. At the PR boundary, publish one milestone PR and wait for owner merge. If interrupted or blocked, checkpoint the same branch; never skip the first unfinished card. Evidence: evidence/<ID>.md.

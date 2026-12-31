@@ -1,17 +1,19 @@
-## Task
-- ID / card:
+## Milestone
+- Milestone ID / title:
+- Completed task IDs (list):
 - Scope implemented:
 
 ## Evidence
-- Test commands / results:
-- Evidence file: `docs/implementation/evidence/<ID>.md`
+- Per-card evidence files: `docs/implementation/evidence/<ID>.md`
+- Combined checks / results:
 - Live checks pending / blockers:
 
 ## Checklist
-- [ ] One scoped task only; no unrelated refactor
-- [ ] Acceptance tested; actual evidence recorded
-- [ ] NEXT.md advanced only on PASS
+- [ ] All milestone cards passed; no unrelated refactor
+- [ ] Per-card tests and actual evidence recorded
+- [ ] Combined checks / required phase gate passed
+- [ ] NEXT.md points to the first incomplete card (next milestone when ready)
 - [ ] No secrets or unauthorized mutations
 - [ ] No direct main push / self-merge
 
-If incomplete, open as draft and keep NEXT.md unchanged.
+For an incomplete milestone keep this PR draft (if opened); update the same branch/PR until ready. Do not create a PR for each card.

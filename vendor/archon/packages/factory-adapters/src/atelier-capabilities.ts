@@ -107,10 +107,10 @@ export const ATELIER_TASK_SOURCE_MAP = {
     card: 'P05-05a',
   },
   attachArtifact: {
-    support: 'partial',
-    tools: ['atelier_attachments_link'],
+    support: 'emulated',
+    tools: ['atelier_comments_create'],
     notes:
-      'Links an artifact by URL to the task (projects:edit). Uploading bytes needs an admin-scoped tool and downloading is secret-risk, so neither is used.',
+      "A task comment naming the artifact, its size and sha256, and the OWF console link when configured. atelier_attachments_link only links files already in Atelier's File Manager (/uploads/ paths), uploading needs an admin-scoped tool and downloading is secret-risk, so none of them is used and the bytes stay in OWF.",
     card: 'P05-05b',
   },
   releaseClaim: {
@@ -170,14 +170,16 @@ export const ATELIER_OTHER_OPERATIONS = {
   },
   statusSync: {
     support: 'partial',
-    tools: ['atelier_tasks_update', 'atelier_project_activity_list'],
-    notes: 'Same CAS write as updateTask; status names come from the project taskStatuses map.',
+    tools: ['atelier_tasks_update'],
+    notes:
+      "OWF status changes the binding maps (by default review and done) are written through the outbox with the same CAS write as updateTask, against the Atelier version OWF last saw; a person's change in between is a version_conflict kept for an operator, never overwritten.",
     card: 'P05-05b',
   },
   notifications: {
     support: 'partial',
     tools: ['atelier_notifications_list', 'atelier_notifications_mark_read'],
-    notes: 'Only the token owner’s own notifications.',
+    notes:
+      "Only the token owner\u2019s own notifications. A mention of OWF's user on a task is a hint to read that task's questions now; polling stays the source of truth, since the listing has no project and nothing guarantees a mention.",
     card: 'P05-05b',
   },
 } as const satisfies Record<string, AtelierOperation>;

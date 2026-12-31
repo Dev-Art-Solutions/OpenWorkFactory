@@ -19,6 +19,7 @@ import {
   type TaskSourceCapabilities,
   type TaskStatus,
   type TaskType,
+  artifactAttachmentSchema,
   decisionInputSchema,
   taskPatchSchema,
   taskStatusSchema,
@@ -110,6 +111,13 @@ export interface AtelierTaskSourceOptions {
   answerers?: Readonly<Record<string, string>>;
   /** Replays writes by idempotency key; defaults to one in memory. Pass a durable one in production. */
   ledger?: IdempotencyLedger;
+  /**
+   * Where people open an OWF artifact, e.g. `https://owf.example/console`. A link
+   * comment then names `<base>/workspaces/<workspace>/artifacts/<id>`; OWF's
+   * console decides who may open it. Without it the comment names the artifact
+   * by id and hash only.
+   */
+  artifactLinkBase?: string;
 }
 
 /** What this card implements; the session can only turn these off further. */
@@ -117,7 +125,7 @@ const IMPLEMENTED: TaskSourceCapabilities = {
   atomicClaim: false,
   events: false,
   decisions: true,
-  attachments: false,
+  attachments: true,
   epics: false,
   writeBack: true,
 };
@@ -292,6 +300,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
   private passCounter = 0;
   private readonly ledger: IdempotencyLedger;
   private readonly answerers: Readonly<Record<string, string>>;
+  private readonly artifactLinkBase: string | undefined;
   /** Answer comments the last `listDecisions` of each task did not accept, with the reason. */
   readonly ignoredAnswers = new Map<string, { commentId: string; reason: string }[]>();
   /** Tasks the last pass of each project held back, with the reason. */
@@ -304,6 +313,7 @@ export class AtelierTaskSource implements TaskSourceAdapter {
     this.pageSize = Math.max(1, Math.min(500, options.pageSize ?? 50));
     this.ledger = options.ledger ?? new InMemoryIdempotencyLedger();
     this.answerers = options.answerers ?? {};
+    this.artifactLinkBase = artifactLinkBase(options.artifactLinkBase);
     this.bindings = new Map();
     this.byAtelierId = new Map();
     for (const binding of options.projects) {
@@ -714,12 +724,48 @@ export class AtelierTaskSource implements TaskSourceAdapter {
     return { task, binding };
   }
 
-  attachArtifact(
-    _ref: SourceRef,
-    _artifact: ArtifactAttachment,
-    _idem: string
+  /**
+   * Link an OWF artifact to the task as a comment (P05-05b). Atelier's own
+   * attachment link only accepts files already in its File Manager, and uploading
+   * needs an admin tool, so the artifact stays in OWF: the comment names it, its
+   * size and hash, and the console link when one is configured. The bytes never
+   * leave OWF.
+   */
+  async attachArtifact(
+    ref: SourceRef,
+    artifact: ArtifactAttachment,
+    idem: string
   ): Promise<SourceRef> {
-    return this.notYet('attachments');
+    const parsed = artifactAttachmentSchema.parse(artifact);
+    return this.ledger.run(`atelier:artifact:${ref.externalId}`, idem, parsed, async () => {
+      const { task } = await this.scopedTask(ref);
+      const key = createHash('sha256')
+        .update(`${this.workspaceId}\u0000artifact\u0000${idem}\u0000${task._id}`)
+        .digest('hex')
+        .slice(0, 40);
+      const lines = [
+        `OWF artifact: ${oneLine(parsed.name)} (${oneLine(parsed.mime)}, ${parsed.size} bytes)`,
+        `sha256: ${parsed.sha256}`,
+        ...(this.artifactLinkBase
+          ? [
+              `${this.artifactLinkBase}/workspaces/${encodeURIComponent(this.workspaceId)}/artifacts/${encodeURIComponent(parsed.artifactId)}`,
+            ]
+          : []),
+        `[owf-artifact:${oneLine(parsed.artifactId)}]`,
+      ];
+      const created = parse(
+        z.looseObject({ id: z.string() }),
+        await this.client.callTool('atelier_comments_create', {
+          targetType: 'task',
+          targetId: task._id,
+          projectId: task.projectId,
+          body: lines.join('\n'),
+          idempotencyKey: `owf-${key}`,
+        }),
+        'created comment'
+      );
+      return { source: ATELIER_SOURCE, externalId: created.id, version: parsed.sha256 };
+    });
   }
   releaseClaim(_ref: SourceRef, _claim: SourceClaim, _idem: string): Promise<void> {
     return this.notYet('atomicClaim');
@@ -1002,6 +1048,9 @@ export const atelierTaskSourceConfigSchema = z.strictObject({
   pageSize: z.number().int().min(1).max(500).optional(),
   timeoutMs: z.number().int().min(1000).max(300_000).optional(),
   projects: z.array(bindingSchema).min(1),
+  /** Atelier user id → OWF principal id of the people whose `/owf` answers count. */
+  answerers: z.record(z.string().regex(ATELIER_ID_PATTERN), z.string().min(1).max(200)).optional(),
+  artifactLinkBase: z.url().optional(),
 });
 export type AtelierTaskSourceConfig = z.infer<typeof atelierTaskSourceConfigSchema>;
 
@@ -1034,7 +1083,42 @@ export function atelierTaskSourceDefinition(
         workspaceId: config.workspaceId,
         projects: config.projects,
         ...(config.pageSize ? { pageSize: config.pageSize } : {}),
+        ...(config.answerers ? { answerers: config.answerers } : {}),
+        ...(config.artifactLinkBase ? { artifactLinkBase: config.artifactLinkBase } : {}),
       });
     },
   };
+}
+
+/** One line of at most 300 characters, so a name cannot forge further comment lines. */
+function oneLine(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+/** An https base URL (http only for loopback), without query, fragment or credentials. */
+export function artifactLinkBase(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new FactoryError('validation_failed', 'artifactLinkBase is not a URL');
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (
+    !(url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new FactoryError(
+      'validation_failed',
+      'artifactLinkBase must be an https URL without credentials, query or fragment'
+    );
+  }
+  return url.toString().replace(/\/+$/, '');
 }

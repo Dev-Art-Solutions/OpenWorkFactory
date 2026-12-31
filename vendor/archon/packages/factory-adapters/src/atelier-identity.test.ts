@@ -166,19 +166,23 @@ describe('connectAtelier — exclusive-owner mode', () => {
       'atelier_tasks_list',
       'atelier_tasks_get',
       'atelier_tasks_update',
-      'atelier_comments_create',
       'atelier_comments_list',
       'atelier_project_activity_list',
       'atelier_notifications_list',
       'atelier_notifications_mark_read',
     ];
-    // no attachments_link (projects:edit) and no documents feature
+    // no comments_create and no documents feature
     const client = start({ tools: all });
     const session = await connectAtelier(client, { organizationId: ORG, write: true });
-    expect(session.taskSource).toEqual({ ...ATELIER_TASK_SOURCE_CAPABILITIES, attachments: false });
+    expect(session.taskSource).toEqual({
+      ...ATELIER_TASK_SOURCE_CAPABILITIES,
+      decisions: false,
+      attachments: false,
+    });
     expect(session.knowledge).toEqual({ search: false, versions: false, propose: false });
     expect(session.unavailable).toEqual({
-      attachArtifact: ['atelier_attachments_link'],
+      requestDecision: ['atelier_comments_create'],
+      attachArtifact: ['atelier_comments_create'],
       search: ['atelier_documents_list', 'atelier_documents_get'],
       propose: ['atelier_documents_create'],
       get: ['atelier_documents_get'],

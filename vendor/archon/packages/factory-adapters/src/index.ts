@@ -15,3 +15,4 @@ export * from './atelier-task-source';
 export * from './atelier-fake';
 export * from './atelier-knowledge';
 export * from './atelier-decisions';
+export * from './atelier-notifications';

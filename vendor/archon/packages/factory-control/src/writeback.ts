@@ -3,6 +3,7 @@ import {
   type SourceRef,
   type TaskPatch,
   type TaskSourceAdapter,
+  type TaskStatus,
   newId,
   sourceRefSchema,
   taskPatchSchema,
@@ -129,6 +130,77 @@ export function taskSourceWriteHandler(source: TaskSourceAdapter): OutboxHandler
   };
 }
 
+/** OWF statuses written back to a source by default: in review, and done. */
+export const DEFAULT_SYNCED_STATUSES: readonly TaskStatus[] = ['WAITING_USER_REVIEW', 'DONE'];
+
+/**
+ * Delivers `task.status_changed` rows to the task's source (P05-05b): a status
+ * in `statuses` becomes a compare-and-set write of that status, against the
+ * source version OWF last saw (`external_version`), keyed by the event. The
+ * source's binding maps the OWF status to its own (Atelier's `statusMap`); an
+ * unmapped status is a configuration error kept on the row.
+ *
+ * - A task of another source, a status not synced, or a task that has already
+ *   moved to another status (a later event carries it) is a no-op.
+ * - After the write, `external_version` becomes the source's new version, so the
+ *   next poll does not read OWF's own write as a change, and the next sync
+ *   compares against it. The OWF aggregate version does not move: nothing in
+ *   OWF's own state changed.
+ * - A person's change in the source since OWF last read it is a
+ *   `version_conflict`: the row goes dead with the error and nothing is overwritten.
+ */
+export function sourceStatusHandler(
+  db: FactoryDb,
+  source: TaskSourceAdapter,
+  options: { statuses?: readonly TaskStatus[] } = {}
+): OutboxHandler {
+  const statuses = new Set<string>(options.statuses ?? DEFAULT_SYNCED_STATUSES);
+  return async entry => {
+    if (entry.event.kind !== 'task.status_changed') {
+      throw new FactoryError(
+        'validation_failed',
+        `the ${source.source} status sync cannot deliver ${entry.event.kind}`,
+        false
+      );
+    }
+    const to = (entry.event.payload as { to?: unknown } | undefined)?.to;
+    if (typeof to !== 'string') {
+      throw new FactoryError('validation_failed', 'malformed status change payload', false);
+    }
+    if (!statuses.has(to)) return;
+    const { rows } = await db.query<{
+      source_type: string;
+      external_id: string;
+      external_version: string;
+      status: string;
+    }>(
+      `SELECT source_type, external_id, external_version, status FROM owf_tasks
+       WHERE workspace_id = $1 AND id = $2`,
+      [entry.workspaceId, entry.event.aggregateId]
+    );
+    const task = rows[0];
+    if (!task) {
+      throw new FactoryError(
+        'not_found',
+        `task ${entry.event.aggregateId} is not in this workspace`,
+        false
+      );
+    }
+    if (task.source_type !== source.source || task.status !== to) return;
+    const updated = await source.updateTask(
+      { source: source.source, externalId: task.external_id },
+      { status: to as TaskStatus },
+      task.external_version,
+      entry.idempotencyKey
+    );
+    await db.query(
+      `UPDATE owf_tasks SET external_version = $4
+       WHERE workspace_id = $1 AND id = $2 AND external_version = $3`,
+      [entry.workspaceId, entry.event.aggregateId, task.external_version, updated.externalVersion]
+    );
+  };
+}
+
 export interface OutboxDispatchOptions {
   /** Destination → handler. Rows of other destinations are left for their own dispatcher. */
   handlers: Readonly<Record<string, OutboxHandler>>;
@@ -141,6 +213,12 @@ export interface OutboxDispatchOptions {
   retryBaseMs?: number;
   /** Stops before the next row once aborted; the row in flight finishes. */
   signal?: AbortSignal;
+  /**
+   * Values never written to a row's `last_error` (tokens, keys): each is replaced
+   * by `[redacted]`. Adapters redact their own secrets too; this is the backstop
+   * for an error from a library that echoes a credential.
+   */
+  secrets?: readonly string[];
 }
 
 export interface OutboxDispatchReport {
@@ -197,7 +275,7 @@ export async function dispatchOutbox(
       const state = await markFailed(
         db,
         entry.id,
-        `${failure.code}: ${failure.message}`,
+        redact(`${failure.code}: ${failure.message}`, options.secrets ?? []),
         new Date(clock().getTime() + delay).toISOString(),
         failure.retryable ? maxAttempts : 1
       );
@@ -205,4 +283,13 @@ export async function dispatchOutbox(
     }
   }
   return report;
+}
+
+function redact(text: string, secrets: readonly string[]): string {
+  let out = text;
+  // Longest first, so a secret that contains another is removed whole.
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (secret.length >= 4) out = out.split(secret).join('[redacted]');
+  }
+  return out;
 }

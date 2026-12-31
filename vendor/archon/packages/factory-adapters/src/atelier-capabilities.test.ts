@@ -131,7 +131,6 @@ describe('Atelier capability map', () => {
       'dashboard:view',
       'documents:create',
       'documents:view',
-      'projects:edit',
       'projects:view',
       'tasks:edit',
       'tasks:view',

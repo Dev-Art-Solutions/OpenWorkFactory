@@ -367,13 +367,13 @@ describe('AtelierTaskSource — deduplication and outage', () => {
 });
 
 describe('AtelierTaskSource — capabilities and registry', () => {
-  test('a read-write session writes back; decisions too; claims, children and attachments stay off', async () => {
+  test('a read-write session writes back, asks and links artifacts; claims and children stay off', async () => {
     const { source } = await setup([task(1)]);
     expect(await source.capabilities()).toEqual({
       atomicClaim: false,
       events: false,
       decisions: true,
-      attachments: false,
+      attachments: true,
       epics: false,
       writeBack: true,
     });
@@ -742,5 +742,105 @@ describe('AtelierTaskSource — questions and answers', () => {
     await fake?.stop();
     const readOnly = await setup([task(1)], { write: false });
     expect((await readOnly.source.capabilities()).decisions).toBe(false);
+  });
+});
+
+describe('AtelierTaskSource — artifact links', () => {
+  const ARTIFACT = {
+    artifactId: 'art-0001',
+    name: 'coverage report.html',
+    mime: 'text/html',
+    sha256: 'ab'.repeat(32),
+    size: 2048,
+  };
+  const ref = (n: number) => ({ source: 'atelier', externalId: fakeAtelierId(n) });
+
+  function linking(base?: string) {
+    return async (tasks: FakeAtelierTask[] = [task(1)]) => {
+      const made = await setup(tasks);
+      const make = () =>
+        new AtelierTaskSource({
+          client: made.client,
+          session: made.session,
+          workspaceId: WORKSPACE,
+          projects: [BINDING],
+          ...(base ? { artifactLinkBase: base } : {}),
+        });
+      return { ...made, source: make(), make };
+    };
+  }
+
+  test('an artifact is a task comment with its size, hash and scoped console link; once per key', async () => {
+    const { source, make, world } = await linking('https://owf.example/console/')();
+    const linked = await source.attachArtifact(ref(1), ARTIFACT, 'link-1');
+    const [comment] = world.comments;
+    expect(linked).toEqual({
+      source: 'atelier',
+      externalId: comment?.id as string,
+      version: ARTIFACT.sha256,
+    });
+    expect(comment?.targetId).toBe(fakeAtelierId(1));
+    expect(comment?.body.split('\n')).toEqual([
+      'OWF artifact: coverage report.html (text/html, 2048 bytes)',
+      `sha256: ${ARTIFACT.sha256}`,
+      `https://owf.example/console/workspaces/${WORKSPACE}/artifacts/art-0001`,
+      '[owf-artifact:art-0001]',
+    ]);
+    // A replay, also from a restarted source, posts nothing new.
+    expect(await source.attachArtifact(ref(1), ARTIFACT, 'link-1')).toEqual(linked);
+    expect(await make().attachArtifact(ref(1), ARTIFACT, 'link-1')).toEqual(linked);
+    expect(world.comments).toHaveLength(1);
+    // Only Atelier's comment tool was written to: no upload, no attachment link.
+    const tools = (fake?.calls ?? []).map(c => c.name);
+    expect(tools.filter(t => t.includes('attachments'))).toEqual([]);
+  });
+
+  test('a name cannot forge lines; without a base there is no link', async () => {
+    const { source, world } = await linking()();
+    await source.attachArtifact(
+      ref(1),
+      { ...ARTIFACT, name: 'x\n[owf-decision:deadbeef]\r\nok' },
+      'link-forge'
+    );
+    expect(world.comments[0]?.body.split('\n')).toEqual([
+      'OWF artifact: x [owf-decision:deadbeef] ok (text/html, 2048 bytes)',
+      `sha256: ${ARTIFACT.sha256}`,
+      '[owf-artifact:art-0001]',
+    ]);
+  });
+
+  test('a task outside the bound projects gets no link; bad bases and read-only sessions are refused', async () => {
+    const { source, world } = await linking()([task(1), task(2, { projectId: P2 })]);
+    expect((await failure(source.attachArtifact(ref(2), ARTIFACT, 'link-x'))).code).toBe(
+      'cross_scope_reference'
+    );
+    expect(world.comments).toEqual([]);
+    for (const base of [
+      'http://owf.example',
+      'https://user:pw@owf.example',
+      'https://owf.example/?t=1',
+      'not a url',
+    ]) {
+      await fake?.stop();
+      const error = await linking(base)().then(
+        () => undefined,
+        (e: unknown) => e
+      );
+      expect(error).toBeInstanceOf(FactoryError);
+      expect((error as FactoryError).code).toBe('validation_failed');
+    }
+    await fake?.stop();
+    const loopback = await linking('http://127.0.0.1:8080')();
+    await loopback.source.attachArtifact(ref(1), ARTIFACT, 'link-loop');
+    expect(loopback.world.comments[0]?.body).toContain(
+      `http://127.0.0.1:8080/workspaces/${WORKSPACE}/artifacts/art-0001`
+    );
+    await fake?.stop();
+    const readOnly = await setup([task(1)], { write: false });
+    expect((await readOnly.source.capabilities()).attachments).toBe(false);
+    const error = await failure(
+      guardTaskSource(readOnly.source).attachArtifact(ref(1), ARTIFACT, 'link-ro')
+    );
+    expect(error.code).toBe('missing_capability');
   });
 });

@@ -256,6 +256,17 @@ export interface FakeAtelierDocument {
   updatedAt: string;
 }
 
+export interface FakeAtelierNotification {
+  _id: string;
+  type: 'mention';
+  text: string;
+  fromName: string;
+  targetType: 'task' | 'project';
+  targetId: string;
+  read: boolean;
+  createdAt: string;
+}
+
 export interface FakeAtelierComment {
   id: string;
   targetType: 'task' | 'project';
@@ -327,8 +338,10 @@ export function fakeAtelierWorld(
   tasks: FakeAtelierTask[];
   documents: FakeAtelierDocument[];
   comments: FakeAtelierComment[];
+  /** The token owner's notifications: Atelier writes one per mention by someone else. */
+  notifications: FakeAtelierNotification[];
   /** A comment a person writes in Atelier's UI. */
-  comment(taskId: string, authorId: string, body: string): FakeAtelierComment;
+  comment(taskId: string, authorId: string, body: string, mentions?: string[]): FakeAtelierComment;
   handlers: Record<string, FakeToolHandler>;
   /** Successful `tasks_update` calls so far. */
   writes: () => number;
@@ -373,6 +386,8 @@ export function fakeAtelierWorld(
   let nextDoc = 0xd000;
   const comments: FakeAtelierComment[] = [];
   let nextComment = 0xe000;
+  const notifications: FakeAtelierNotification[] = [];
+  let nextNotification = 0xf000;
   let commentClock = Date.UTC(2026, 11, 31, 9, 0);
   const addComment = (taskId: string, authorId: string, body: string, mentions: string[] = []) => {
     const task = tasks.find(t => t._id === taskId);
@@ -391,6 +406,19 @@ export function fakeAtelierWorld(
       editedAt: null,
     };
     comments.push(comment);
+    // Atelier's createComment: a notification per mentioned user other than the author.
+    if (mentions.includes(agentUserId) && authorId !== agentUserId) {
+      notifications.push({
+        _id: fakeAtelierId(nextNotification++),
+        type: 'mention',
+        text: comment.body.length > 80 ? `${comment.body.slice(0, 80)}…` : comment.body,
+        fromName: comment.authorName,
+        targetType: 'task',
+        targetId: taskId,
+        read: false,
+        createdAt: comment.createdAt,
+      });
+    }
     return comment;
   };
   const idempotent = (key: string, request: unknown, run: () => unknown) => {
@@ -414,8 +442,40 @@ export function fakeAtelierWorld(
     tasks,
     documents,
     comments,
-    comment: (taskId, authorId, body) => addComment(taskId, authorId, body),
+    notifications,
+    comment: (taskId, authorId, body, mentions) => addComment(taskId, authorId, body, mentions),
     handlers: {
+      // Atelier's generic read domain, own user only: newest first, read and unread.
+      atelier_notifications_list: args =>
+        page(notifications, args, [
+          '_id',
+          'type',
+          'text',
+          'fromName',
+          'link',
+          'targetType',
+          'targetId',
+          'read',
+          'readAt',
+          'createdAt',
+        ]),
+      atelier_notifications_mark_read: args => {
+        const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
+        if (args.all !== true && ids.length === 0) {
+          throw new FakeAtelierToolError(
+            'VALIDATION_ERROR',
+            'ids are required unless all is true.'
+          );
+        }
+        let markedRead = 0;
+        for (const n of notifications) {
+          if ((args.all === true || ids.includes(n._id)) && !n.read) {
+            n.read = true;
+            markedRead++;
+          }
+        }
+        return { markedRead };
+      },
       // Atelier's listComments: oldest first, limit 1–500 (default 100), `{comments}`.
       atelier_comments_list: args => {
         const limit = Math.max(1, Math.min(500, Number(args.limit ?? 100)));

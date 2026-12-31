@@ -49,7 +49,7 @@ export const PACKAGE_LAYERING: Layering = {
   },
   'factory-control': {
     runtime: ['factory-contracts', 'factory-store'],
-    test: ['core', 'factory-adapters', 'paths'],
+    test: ['core', 'factory-adapters', 'isolation', 'paths'],
   },
   'factory-inference': { runtime: ['factory-contracts'], test: ['paths'] },
   'factory-cli': {

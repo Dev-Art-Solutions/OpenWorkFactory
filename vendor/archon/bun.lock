@@ -179,6 +179,7 @@
       "devDependencies": {
         "@archon/core": "workspace:*",
         "@archon/factory-adapters": "workspace:*",
+        "@archon/isolation": "workspace:*",
         "@archon/paths": "workspace:*",
       },
       "peerDependencies": {

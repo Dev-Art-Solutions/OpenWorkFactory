@@ -62,6 +62,8 @@ export interface Admission {
   /** `<workflow>@<version>` from the task's intake mapping; the run records it. */
   workflowVersion: string;
   slots: SlotHold[];
+  /** Set when the start resumed a paused run after its wait was woken. */
+  resumed?: { waitId: string; checkpointRef?: string };
 }
 
 export interface RunAdmission {
@@ -162,11 +164,25 @@ export function runAdmission(
           );
         }
         const workflowVersion = `${mapping.workflow}@${mapping.version}`;
+        // A woken wait means the task resumes its paused run rather than opening one.
+        const woken = await query<{ id: string; run_id: string; checkpoint_ref: string | null }>(
+          `SELECT id, run_id, checkpoint_ref FROM owf_run_waits
+           WHERE workspace_id = $1 AND task_id = $2 AND state = 'woken'`,
+          [workspaceId, request.taskId]
+        );
+        const resume = woken.rows[0];
         // Claim first: a task that is not READY, stale or blocked says so precisely.
         const claim = await claimService(tx, workspaceId, options).claim({
           ...request,
           workflowVersion,
+          ...(resume ? { resumeRunId: resume.run_id } : {}),
         });
+        if (resume) {
+          await query(
+            `UPDATE owf_run_waits SET state = 'resumed' WHERE workspace_id = $1 AND id = $2 AND state = 'woken'`,
+            [workspaceId, resume.id]
+          );
+        }
 
         const wanted: { key: string; limit: number }[] = [
           ...(maxActiveRuns === undefined ? [] : [{ key: GLOBAL_SLOT_KEY, limit: maxActiveRuns }]),
@@ -217,7 +233,19 @@ export function runAdmission(
             fencingToken: claim.fencingToken,
           });
         }
-        return { claim, workflowVersion, slots };
+        return {
+          claim,
+          workflowVersion,
+          slots,
+          ...(resume
+            ? {
+                resumed: {
+                  waitId: resume.id,
+                  ...(resume.checkpoint_ref ? { checkpointRef: resume.checkpoint_ref } : {}),
+                },
+              }
+            : {}),
+        };
       });
     },
 

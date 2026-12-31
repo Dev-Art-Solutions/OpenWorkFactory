@@ -27,6 +27,11 @@ export interface ClaimRequest {
   leaseMs: number;
   workflowVersion: string;
   contextSnapshotId: string;
+  /**
+   * Resume this paused run of the task (same attempt, same checkpoint) instead of
+   * opening a new one. It must be the task's run for its current generation.
+   */
+  resumeRunId?: string;
 }
 
 export interface Claim {
@@ -192,28 +197,44 @@ export function claimService(
           [leaseKey, workspaceId, request.owner, fencingToken, expiresAt, task.generation, now]
         );
 
-        const attempts = await query<{ next: number }>(
-          `SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM owf_task_runs
-           WHERE workspace_id = $1 AND task_id = $2 AND generation = $3`,
-          [workspaceId, request.taskId, task.generation]
-        );
-        const runId = newId();
-        await query(
-          `INSERT INTO owf_task_runs (id, workspace_id, project_id, task_id, generation, workflow_version, status,
-            attempt, started_at, context_snapshot_id)
-           VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)`,
-          [
-            runId,
-            workspaceId,
-            task.project_id,
-            request.taskId,
-            task.generation,
-            request.workflowVersion,
-            attempts.rows[0]?.next ?? 1,
-            now,
-            request.contextSnapshotId,
-          ]
-        );
+        let runId: string;
+        if (request.resumeRunId) {
+          runId = request.resumeRunId;
+          const resumed = await query(
+            `UPDATE owf_task_runs SET status = 'pending'
+             WHERE workspace_id = $1 AND id = $2 AND task_id = $3 AND generation = $4 AND status = 'paused'`,
+            [workspaceId, runId, request.taskId, task.generation]
+          );
+          if (resumed.rowCount !== 1) {
+            throw new FactoryError(
+              'invalid_transition',
+              `run ${runId} is not a paused run of task ${request.taskId} at generation ${task.generation}`
+            );
+          }
+        } else {
+          const attempts = await query<{ next: number }>(
+            `SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM owf_task_runs
+             WHERE workspace_id = $1 AND task_id = $2 AND generation = $3`,
+            [workspaceId, request.taskId, task.generation]
+          );
+          runId = newId();
+          await query(
+            `INSERT INTO owf_task_runs (id, workspace_id, project_id, task_id, generation, workflow_version, status,
+              attempt, started_at, context_snapshot_id)
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)`,
+            [
+              runId,
+              workspaceId,
+              task.project_id,
+              request.taskId,
+              task.generation,
+              request.workflowVersion,
+              attempts.rows[0]?.next ?? 1,
+              now,
+              request.contextSnapshotId,
+            ]
+          );
+        }
 
         const moved = await query(
           `UPDATE owf_tasks SET status = 'CLAIMED', version = version + 1, updated_at = $4
@@ -243,8 +264,17 @@ export function claimService(
             correlationId: runId,
             kind: 'task.claimed',
             timestamp: now,
-            payload: { runId, owner: request.owner, fencingToken, expiresAt },
-            idempotencyKey: `task.claimed:${runId}`,
+            payload: {
+              runId,
+              owner: request.owner,
+              fencingToken,
+              expiresAt,
+              ...(request.resumeRunId ? { resumed: true } : {}),
+            },
+            // A resumed run is claimed again, so its key also names the new token.
+            idempotencyKey: request.resumeRunId
+              ? `task.claimed:${runId}:${fencingToken}`
+              : `task.claimed:${runId}`,
           },
         });
         return {

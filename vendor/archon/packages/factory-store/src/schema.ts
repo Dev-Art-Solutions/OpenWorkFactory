@@ -454,6 +454,38 @@ export const SCHEDULER_INDEX_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Persisted waits: a run that waits for a clarification, an approval, CI, a
+ * resource or a retry is paused at its checkpoint and gives its lease and slots
+ * back. A wait moves waiting → woken → resumed once each; the partial unique index
+ * allows one open wait per run.
+ */
+export const RUN_WAIT_STEP: SchemaStep = {
+  id: '0010_run_waits',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_run_waits (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('clarification', 'approval', 'ci', 'resource', 'retry')),
+      wake_key TEXT NOT NULL,
+      checkpoint_ref TEXT,
+      not_before TEXT,
+      detail TEXT NOT NULL DEFAULT '{}',
+      state TEXT NOT NULL CHECK (state IN ('waiting', 'woken', 'resumed', 'stale')),
+      woken_by TEXT,
+      created_at TEXT NOT NULL,
+      woken_at TEXT,
+      FOREIGN KEY (workspace_id, project_id, run_id) REFERENCES owf_task_runs(workspace_id, project_id, id)
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS owf_run_waits_open
+      ON owf_run_waits (workspace_id, run_id) WHERE state IN ('waiting', 'woken')`,
+    `CREATE INDEX IF NOT EXISTS owf_run_waits_by_key ON owf_run_waits (workspace_id, kind, wake_key, state)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -465,6 +497,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   INTAKE_STEP,
   RUN_SLOT_STEP,
   SCHEDULER_INDEX_STEP,
+  RUN_WAIT_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -493,4 +526,5 @@ export const OWF_TABLES = [
   'owf_inbox',
   'owf_task_workflows',
   'owf_run_slots',
+  'owf_run_waits',
 ] as const;

@@ -51,6 +51,7 @@ export const PACKAGE_LAYERING: Layering = {
     runtime: ['factory-contracts', 'factory-store'],
     test: ['core', 'factory-adapters', 'paths'],
   },
+  'factory-inference': { runtime: ['factory-contracts'], test: ['paths'] },
   'factory-cli': {
     runtime: [
       'core',

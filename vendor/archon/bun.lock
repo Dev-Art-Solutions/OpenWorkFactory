@@ -185,6 +185,20 @@
         "typescript": "^5.0.0",
       },
     },
+    "packages/factory-inference": {
+      "name": "@archon/factory-inference",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+        "zod": "^4.4.3",
+      },
+      "devDependencies": {
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
     "packages/factory-store": {
       "name": "@archon/factory-store",
       "version": "0.21.2",
@@ -456,6 +470,8 @@
     "@archon/factory-contracts": ["@archon/factory-contracts@workspace:packages/factory-contracts"],
 
     "@archon/factory-control": ["@archon/factory-control@workspace:packages/factory-control"],
+
+    "@archon/factory-inference": ["@archon/factory-inference@workspace:packages/factory-inference"],
 
     "@archon/factory-store": ["@archon/factory-store@workspace:packages/factory-store"],
 
@@ -2374,6 +2390,8 @@
     "@archon/factory-adapters/zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
 
     "@archon/factory-contracts/zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
+
+    "@archon/factory-inference/zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
 
     "@astrojs/internal-helpers/picomatch": ["picomatch@4.0.4", "", {}, "sha512-QP88BAKvMam/3NxH6vj2o21R6MjxZUAd6nlwAS/pnGvN9IVLocLHxGYIzFhg6fUQ+5th6P4dv4eW9jX3DSIj7A=="],
 

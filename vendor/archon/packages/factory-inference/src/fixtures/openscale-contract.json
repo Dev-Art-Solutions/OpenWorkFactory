@@ -1,0 +1,54 @@
+{
+  "fetchedAt": "2026-12-31",
+  "note": "Facts the OWF OpenScale adapter relies on, each from an official openscale.so page. Re-verify when the pages change; no real key was used.",
+  "baseUrl": { "value": "https://api.openscale.so/v1", "source": "https://openscale.so/docs" },
+  "auth": { "header": "Authorization", "scheme": "Bearer", "source": "https://openscale.so/docs" },
+  "models": { "path": "/models", "public": true, "source": "https://openscale.so/docs/models" },
+  "keyKinds": {
+    "plan": {
+      "prefix": "sk-openscale-plan-",
+      "billsBalance": false,
+      "otherModels": { "status": 400, "code": "model_not_in_plan" }
+    },
+    "payg": { "prefix": "sk-openscale-", "billsBalance": true },
+    "source": "https://openscale.so/docs"
+  },
+  "slots": {
+    "defaultWhenFull": "wait",
+    "failFastHeader": {
+      "name": "X-Wait-For-Slot",
+      "value": "false",
+      "appliesTo": "plan keys only"
+    },
+    "busy": { "status": 429, "code": "plan_slots_busy", "retryAfter": "seconds" },
+    "source": "https://openscale.so/docs/rate-limits"
+  },
+  "otherErrors": [
+    { "status": 429, "code": "rate_limit_exceeded" },
+    { "status": 429, "code": "model_at_capacity" },
+    { "status": 502, "code": "model_unavailable" },
+    { "status": 503, "code": "model_unavailable" },
+    { "status": 504, "code": "model_timeout" }
+  ],
+  "errorEnvelope": {
+    "fields": ["message", "type", "param", "code"],
+    "source": "https://openscale.so/docs/errors"
+  },
+  "paidVariants": {
+    "fastModelSuffix": ":fast",
+    "serviceTierPriority": true,
+    "source": "https://openscale.so/docs/models"
+  },
+  "planSlotsReference": {
+    "lite": 2,
+    "plus": 4,
+    "pro": 8,
+    "crew": 16,
+    "source": "https://openscale.so/unlimited"
+  },
+  "terms": {
+    "unlimitedPersonalOnly": true,
+    "noKeySharingOrResale": true,
+    "source": "https://openscale.so/terms (section 5, updated 2026-12-28)"
+  }
+}

@@ -683,6 +683,40 @@ export const APPROVED_ANSWER_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Forge events (P08-01b): every webhook delivery the factory accepted, once per delivery id
+ * and once per body, and the latest known state of each pull request, from events or polls.
+ */
+export const FORGE_EVENT_STEP: SchemaStep = {
+  id: '0018_forge_events',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_forge_deliveries (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      delivery_id TEXT NOT NULL,
+      body_sha256 TEXT NOT NULL CHECK (length(body_sha256) = 64),
+      event TEXT NOT NULL,
+      action TEXT,
+      repo TEXT,
+      subject_number INTEGER,
+      outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'stale', 'ignored')),
+      received_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, delivery_id),
+      UNIQUE (workspace_id, body_sha256)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_forge_pull_requests (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL CHECK (number >= 1),
+      head_sha TEXT NOT NULL CHECK (length(head_sha) = 40),
+      state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+      forge_updated_at TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('event', 'poll')),
+      observed_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, repo, number)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -702,6 +736,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   REFINEMENT_STEP,
   DECOMPOSITION_STEP,
   APPROVED_ANSWER_STEP,
+  FORGE_EVENT_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -741,4 +776,6 @@ export const OWF_TABLES = [
   'owf_decompositions',
   'owf_epic_children',
   'owf_approved_answers',
+  'owf_forge_deliveries',
+  'owf_forge_pull_requests',
 ] as const;

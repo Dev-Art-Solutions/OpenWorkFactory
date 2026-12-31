@@ -26,3 +26,4 @@ export * from './visual-review';
 export * from './docs-check';
 export * from './gate-record';
 export * from './forge-access';
+export * from './github-events';

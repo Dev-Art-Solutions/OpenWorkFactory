@@ -35,7 +35,7 @@ async function setup() {
   await migrateFactoryStore(db);
   const seed = await seedProject(db);
   const time = manualClock();
-  return { s, db, seed, time, claims: claimService(db, seed.ws, time.clock) };
+  return { s, db, seed, time, claims: claimService(db, seed.ws, { clock: time.clock }) };
 }
 
 const request = (taskId: string, owner: string, expectedVersion = 1) => ({
@@ -293,7 +293,7 @@ describe('fencing and expiry', () => {
     ).version;
     await claims.claim(request(t, 'w9', version));
     time.advance(31_000);
-    expect(await claimService(db, other.ws, time.clock).expireLeases()).toEqual([]);
+    expect(await claimService(db, other.ws, { clock: time.clock }).expireLeases()).toEqual([]);
     expect(await claims.expireLeases()).toEqual([t]);
   });
 

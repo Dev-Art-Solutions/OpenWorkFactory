@@ -1,5 +1,6 @@
 import { FactoryError, newId } from '@archon/factory-contracts';
 import type { FactoryDb, FactoryQuery } from './db';
+import { appendEvent } from './events';
 
 /**
  * Atomic task claims guarded by leases with monotonic fencing tokens.
@@ -70,11 +71,22 @@ interface LeaseRow {
 /** The task statuses a lease covers; expiry moves these to RETRY_WAIT. */
 const LEASED_STATUSES = ['CLAIMED', 'EXECUTING'] as const;
 
+export interface ClaimServiceOptions {
+  clock?: () => Date;
+  /**
+   * Outbox destinations for the `task.claimed` and `task.lease_expired` events each
+   * claim and expiry appends in its own transaction. Default: `['audit']`.
+   */
+  eventDestinations?: readonly string[];
+}
+
 export function claimService(
   db: FactoryDb,
   workspaceId: string,
-  clock: () => Date = () => new Date()
+  options: ClaimServiceOptions = {}
 ): ClaimService {
+  const clock = options.clock ?? (() => new Date());
+  const destinations = options.eventDestinations ?? ['audit'];
   const at = (offsetMs = 0): string => new Date(clock().getTime() + offsetMs).toISOString();
 
   /** Throw unless `claim` still holds its task's lease at `now`. */
@@ -224,6 +236,20 @@ export function claimService(
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
           [request.taskId, workspaceId, task.project_id, runId, leaseKey, fencingToken, now]
         );
+        await appendEvent(query, workspaceId, {
+          destinations,
+          event: {
+            schemaVersion: 1,
+            id: newId(),
+            aggregateId: request.taskId,
+            aggregateVersion: request.expectedVersion + 1,
+            correlationId: runId,
+            kind: 'task.claimed',
+            timestamp: now,
+            payload: { runId, owner: request.owner, fencingToken, expiresAt },
+            idempotencyKey: `task.claimed:${runId}`,
+          },
+        });
         return {
           taskId: request.taskId,
           projectId: task.project_id,
@@ -292,6 +318,29 @@ export function claimService(
               [workspaceId, claim.task_id, now]
             );
             await query('DELETE FROM owf_task_claims WHERE task_id = $1', [claim.task_id]);
+            const after = await query<{ version: number; status: string }>(
+              'SELECT version, status FROM owf_tasks WHERE workspace_id = $1 AND id = $2',
+              [workspaceId, claim.task_id]
+            );
+            await appendEvent(query, workspaceId, {
+              destinations,
+              event: {
+                schemaVersion: 1,
+                id: newId(),
+                aggregateId: claim.task_id,
+                aggregateVersion: after.rows[0]?.version ?? 1,
+                correlationId: claim.run_id,
+                kind: 'task.lease_expired',
+                timestamp: now,
+                payload: {
+                  runId: claim.run_id,
+                  owner: lease.owner,
+                  fencingToken: lease.fencing_token,
+                  status: after.rows[0]?.status,
+                },
+                idempotencyKey: `task.lease_expired:${claim.run_id}`,
+              },
+            });
             taskIds.push(claim.task_id);
           }
         }

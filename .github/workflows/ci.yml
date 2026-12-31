@@ -47,6 +47,11 @@ jobs:
         run: bash scripts/tests/factory-pack.test.sh
       - name: Durable workflow smoke (fake provider, pause/resume, shell)
         run: bash scripts/tests/smoke-durable-workflow.test.sh
+      - name: Build Archon web UI (needed by owf serve)
+        working-directory: vendor/archon
+        run: bun run build:web
+      - name: OWF local profile
+        run: bash scripts/tests/owf-profile.test.sh
 
   upstream:
     name: Upstream Archon baseline

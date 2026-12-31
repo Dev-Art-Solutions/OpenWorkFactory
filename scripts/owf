@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# OpenWorkFactory local profile for the pinned Archon CLI.
+#
+# Sets only Archon's existing environment seams, then runs
+# vendor/archon/packages/cli/src/cli.ts with every argument unchanged:
+#
+#   OWF=1                       the OpenWorkFactory flag (marks the profile)
+#   OWF_PROFILE=local           the only profile for now
+#   ARCHON_HOME=$OWF_HOME       default ~/.owf — never the user's ~/.archon
+#   HOST=$OWF_HOST              default 127.0.0.1 (loopback only)
+#   PORT=$OWF_PORT              default 3190, beside Archon's own 3090
+#   ARCHON_TELEMETRY_DISABLED=1 unless already set
+#
+# Usage: scripts/owf profile      print the resolved profile and exit
+#        scripts/owf <archon args>   e.g. scripts/owf serve, scripts/owf workflow list
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cli="$repo_root/vendor/archon/packages/cli/src/cli.ts"
+native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+
+user_home="${HOME:-${USERPROFILE:-}}"
+if [ -z "$user_home" ]; then
+  echo "owf: HOME is not set" >&2
+  exit 2
+fi
+owf_home="${OWF_HOME:-$user_home/.owf}"
+case "$owf_home" in /*|[A-Za-z]:*) ;; *) owf_home="$(pwd)/$owf_home" ;; esac
+owf_home="$(native_path "$owf_home")"
+archon_default="$(native_path "$user_home/.archon")"
+if [ "${owf_home%/}" = "${archon_default%/}" ]; then
+  echo "owf: refusing to use $owf_home: it is Archon's own default home; set OWF_HOME elsewhere" >&2
+  exit 2
+fi
+
+export OWF=1
+export OWF_PROFILE=local
+export ARCHON_HOME="$owf_home"
+export HOST="${OWF_HOST:-127.0.0.1}"
+export PORT="${OWF_PORT:-3190}"
+export ARCHON_TELEMETRY_DISABLED="${ARCHON_TELEMETRY_DISABLED:-1}"
+
+if [ "${1:-}" = "profile" ]; then
+  printf 'OWF=%s\nOWF_PROFILE=%s\nARCHON_HOME=%s\nHOST=%s\nPORT=%s\nARCHON_TELEMETRY_DISABLED=%s\n' \
+    "$OWF" "$OWF_PROFILE" "$ARCHON_HOME" "$HOST" "$PORT" "$ARCHON_TELEMETRY_DISABLED"
+  exit 0
+fi
+
+mkdir -p "$ARCHON_HOME"
+exec bun "$cli" "$@"

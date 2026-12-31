@@ -6,6 +6,35 @@ An open-source, local-first autonomous work factory for independently verified A
 
 Bootstrap only. The imported components are upstream source snapshots, not yet integrated or certified as a working product.
 
+## Local quickstart
+
+Requirements: Git, [Bun](https://bun.sh) 1.4.5 (the version pinned in `vendor/archon/package.json`), and bash (Git Bash on Windows). No API key is needed for the checks below.
+
+```bash
+git clone https://github.com/Dev-Art-Solutions/OpenWorkFactory.git
+cd OpenWorkFactory
+bash scripts/verify-upstreams.sh            # pinned source snapshots match upstreams.lock.json
+bash scripts/bootstrap-archon.sh            # frozen-lockfile install of the pinned Archon
+(cd vendor/archon && bun run build:web)     # web UI used by `serve`
+bash scripts/owf profile                    # show the OWF local profile
+bash scripts/owf serve                      # Archon server on http://127.0.0.1:3190
+```
+
+`scripts/owf` runs the pinned Archon CLI with the OpenWorkFactory local profile: `OWF=1`, its own home `~/.owf` (never Archon's `~/.archon`), loopback `127.0.0.1`, port `3190` and telemetry off. Override with `OWF_HOME`, `OWF_HOST` and `OWF_PORT`. Every other argument goes to Archon unchanged, for example `bash scripts/owf workflow list`.
+
+Checks used by CI (`.github/workflows/ci.yml`):
+
+```bash
+bash scripts/tests/verify-upstreams.test.sh
+bash scripts/tests/check-spec-kit.test.sh
+bash scripts/tests/factory-pack.test.sh           # loads the vendored factory pack
+bash scripts/tests/smoke-durable-workflow.test.sh # fake provider, pause/resume, shell
+bash scripts/tests/owf-profile.test.sh
+bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt
+```
+
+Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
+
 ## Source layout
 
 - `vendor/archon/` — general-purpose workflow engine
@@ -14,6 +43,12 @@ Bootstrap only. The imported components are upstream source snapshots, not yet i
 - `upstreams.lock.json` — exact source pins and verified tree hashes
 - `IMPLEMENTATION_PLAN.md` — indexed implementation roadmap and individual task links
 - `THIRD_PARTY_NOTICES.md` — attribution and license pointers
+- `integrations/spec-kit/` — pinned Spec Kit CLI (external dependency, not copied source)
+- `scripts/` — verification, bootstrap, smoke and profile scripts, with tests in `scripts/tests/`
+
+## Attribution
+
+OpenWorkFactory builds on [Archon](https://github.com/coleam00/Archon) by Cole Medin (MIT), the [Archon Software Factory](https://github.com/dynamous-community/archon-software-factory) by Rasmus Widing (MIT), [Harness²](https://github.com/google-research/harness2) by Google LLC (Apache-2.0) and [Spec Kit](https://github.com/github/spec-kit) by GitHub (MIT). Each imported tree keeps its own license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Start implementing
 

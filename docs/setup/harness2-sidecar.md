@@ -78,7 +78,46 @@ harness experiment will be a background task:
 The sidecar is a separate process behind the P11-02 protocol, and it is off
 unless the workspace enables it.
 
-Planned contract (P11-02 makes it a versioned manifest):
+## Protocol (P11-02)
+
+The contract is in `factory-contracts/src/harness.ts` and the client in
+`factory-adapters/src/harness-sidecar.ts`. A sidecar implements three loopback
+endpoints:
+
+| Endpoint | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/health` | none | `{"protocolVersion": 1}` |
+| `POST /v1/experiments` | `harnessManifestSchema` | `harnessResultSchema`, or `{"error": {"code", "message"}}` with a non-200 status |
+| `POST /v1/experiments/<id>/cancel` | none | any signed 200 |
+
+Authentication uses a shared secret of at least 32 characters, in both
+directions. Each request carries `x-owf-nonce`, `x-owf-timestamp` and
+`x-owf-signature`, where the signature is
+`hex(HMAC-SHA256(secret, METHOD\nPATH\nnonce\ntimestamp\nbody))`. Each answer
+carries `x-owf-signature = hex(HMAC-SHA256(secret, response\nnonce\nstatus\nbody))`.
+
+The client refuses:
+
+- an endpoint that is not loopback `http://host:port`;
+- an unsigned answer, an answer signed with another key, or an answer bound to an
+  old nonce.
+
+Error codes (`HARNESS_ERROR_CODES`, each mapped to a FactoryError code):
+
+| Code | When |
+| --- | --- |
+| `disabled` | The sidecar is not enabled (the default) |
+| `unauthorized` | Authentication failed in either direction |
+| `timeout` | `caps.timeoutMs` passed; retryable; the client also calls cancel |
+| `cancelled` | The caller's signal aborted; the client also calls cancel |
+| `malformed_result` | The answer is not JSON, fails the schema, has the wrong experiment, names an unknown candidate or has an invalid recommendation |
+| `version_unsupported` | The sidecar speaks another protocol version |
+| `scope_violation` | A candidate uses an edit category the manifest did not permit, or has a parent that is not the manifest's role version |
+| `budget_exceeded` | Over the manifest's cost cap, or over 4k rollouts |
+| `unavailable` | The sidecar cannot be reached, or answers with a 5xx; retryable |
+| `sidecar_failed` | Any other failure |
+
+Contract summary:
 
 - **Input:** role version; a sanitised task and context snapshot; baseline run
   evidence; candidate scope and the permitted edit categories; caps for cost,

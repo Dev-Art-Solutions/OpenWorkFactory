@@ -38,3 +38,4 @@ export * from './deployment-control';
 export * from './post-deploy';
 export * from './restricted-publish';
 export * from './pack-file';
+export * from './harness-sidecar';

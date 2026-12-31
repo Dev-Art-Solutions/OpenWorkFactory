@@ -6,6 +6,7 @@ import {
   type EngineeringEvidence,
   type EngineeringGate,
   FactoryError,
+  GATE_ROW_STATUS,
   type GateVerdict,
   buildPolicySchema,
   canonicalJson,
@@ -95,14 +96,6 @@ export function inheritedEnv(parent: Record<string, string | undefined>): Record
 }
 
 const LOG_LIMIT = 5 * 1024 * 1024;
-
-const GATE_ROW_STATUS: Record<GateVerdict, string> = {
-  PASS: 'passed',
-  FAIL: 'failed',
-  BLOCKED: 'error',
-  SKIPPED_BY_POLICY: 'skipped',
-  NOT_RUN: 'pending',
-};
 
 const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const quote = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg));

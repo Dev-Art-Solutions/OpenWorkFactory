@@ -545,3 +545,48 @@ export const designGuidanceSchema = z
     });
   });
 export type DesignGuidance = z.infer<typeof designGuidanceSchema>;
+
+/**
+ * The final evidence policy (roles §6.2 step 7, gates §8): which trusted checks a change needs
+ * before it leaves the factory, by gate row id (`G2:build`, `G3:review`, `G6:docs`...), and
+ * which executors are trusted to have run them. A skip satisfies a check only where the
+ * policy says so.
+ */
+export const finalEvidencePolicySchema = z
+  .strictObject({
+    id: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+    version: z.number().int().min(1),
+    /** `name@version` of each executor whose rows count. */
+    trustedExecutors: z.array(z.string().min(1).max(200)).min(1).max(50),
+    required: z
+      .array(
+        z.strictObject({
+          gateId: z.string().regex(/^G(?:[0-9]|1[01]):[A-Za-z0-9._-]{1,100}$/),
+          allowSkip: z.boolean().optional(),
+        })
+      )
+      .min(1)
+      .max(100),
+  })
+  .superRefine((policy, ctx) => {
+    const seen = new Set<string>();
+    policy.required.forEach((r, i) => {
+      if (seen.has(r.gateId))
+        ctx.addIssue({
+          code: 'custom',
+          message: `${r.gateId} is listed twice`,
+          path: ['required', i],
+        });
+      seen.add(r.gateId);
+    });
+  });
+export type FinalEvidencePolicy = z.infer<typeof finalEvidencePolicySchema>;
+
+/** How a gate verdict is stored in `owf_gate_results.status`. */
+export const GATE_ROW_STATUS = {
+  PASS: 'passed',
+  FAIL: 'failed',
+  BLOCKED: 'error',
+  SKIPPED_BY_POLICY: 'skipped',
+  NOT_RUN: 'pending',
+} as const satisfies Record<GateVerdict, string>;

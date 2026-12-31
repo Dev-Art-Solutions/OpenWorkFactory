@@ -8,6 +8,7 @@ This guide describes the engineering-team checks that exist in the code today (m
 | G4 QA | The full regression suite and the browser tests pass on that head | [qa-regression.ts](../../vendor/archon/packages/factory-adapters/src/qa-regression.ts), [qa-web.ts](../../vendor/archon/packages/factory-adapters/src/qa-web.ts) |
 | G5 design | The running UI meets the approved design guidance | [visual-review.ts](../../vendor/archon/packages/factory-adapters/src/visual-review.ts), [design-guidance.ts](../../vendor/archon/packages/factory-control/src/design-guidance.ts) |
 | G6 documentation | The docs follow the change, and their links and examples hold | [docs-check.ts](../../vendor/archon/packages/factory-adapters/src/docs-check.ts) |
+| Final evidence | Every required check above has trusted, intact evidence about the exact head | [final-evidence.ts](../../vendor/archon/packages/factory-control/src/final-evidence.ts) |
 
 Every result names the commit it is about. A result about any other commit is refused.
 
@@ -82,6 +83,25 @@ A docs policy maps source areas to the docs that describe them. The check runs o
 - a `json` code block does not parse.
 
 External links are listed, not fetched. The result includes a manifest of every doc at the commit (path and sha256) and a hash bound to the commit.
+
+## Final evidence
+
+Each check leaves a row in the run's gate results. The build runner writes rows for G2 and G4, and the visual review writes one for G5. Review and documentation results are recorded by [gate-record.ts](../../vendor/archon/packages/factory-adapters/src/gate-record.ts), together with a record that binds each result to its commit.
+
+The approved final evidence policy names two things:
+
+- the rows a change needs, such as `G2:build`, `G3:review` and `G6:docs`;
+- the executors whose rows count.
+
+For each required row, the gate takes the latest result about the exact head. The result is BLOCKED when a check is missing, only ran on an earlier commit, or has not finished, because these can still be run. It is FAIL when:
+
+- a check failed, or was skipped without the policy allowing it;
+- a check was run by an executor the policy does not trust;
+- a check has no evidence, or none that binds it to the head;
+- an artifact is gone, belongs to another run, or no longer matches its digest;
+- a record contradicts its row: another commit, gate, status or executor, or a build log that is not the one its evidence recorded.
+
+On PASS, the gate saves a manifest of the head. It lists each check with its artifacts and their digests, the known gaps, and the privacy flags (the highest sensitivity, and the confidential or restricted artifacts).
 
 ## Known limits
 

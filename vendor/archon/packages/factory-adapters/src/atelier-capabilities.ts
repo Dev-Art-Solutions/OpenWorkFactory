@@ -1,0 +1,248 @@
+import type {
+  FactoryErrorCode,
+  KnowledgeCapabilities,
+  KnowledgeProvider,
+  TaskSourceAdapter,
+  TaskSourceCapabilities,
+} from '@archon/factory-contracts';
+
+/**
+ * How OWF's task-source and knowledge ports map onto Atelier's MCP tools (P05-01).
+ *
+ * Every tool named here exists in `test/fixtures/atelier-mcp-contract.json`, which
+ * records the Atelier commit it was read from. Nothing here was verified against a
+ * live server: `ATELIER_LIVE_VERIFICATION` stays `pending` until P05-06.
+ */
+
+export const ATELIER_SOURCE = 'atelier';
+export const ATELIER_LIVE_VERIFICATION = 'pending' as const;
+
+/** The OAuth scopes OWF asks for. Everything else is refused at configuration time. */
+export const ATELIER_ALLOWED_SCOPES = ['mcp:read', 'mcp:write'] as const;
+/** Scopes OWF never requests: admin, secrets, spend, connections and platform reach. */
+export const ATELIER_FORBIDDEN_SCOPES = [
+  'mcp:admin',
+  'mcp:secrets',
+  'mcp:spend',
+  'mcp:connections',
+  'mcp:platform',
+] as const;
+/** Tool risks OWF may call. `destructive`, `secret` and `spend` are never called. */
+export const ATELIER_ALLOWED_RISKS = ['read', 'write'] as const;
+
+/**
+ * - `supported`: one tool call does what the port method promises.
+ * - `partial`: the tool does it with a documented gap (filtering, field loss, limits).
+ * - `emulated`: no native feature; OWF builds it from other tools, decided in the card named.
+ * - `unsupported`: no tool can do it; the capability flag is off.
+ */
+export type AtelierSupport = 'supported' | 'partial' | 'emulated' | 'unsupported';
+
+export interface AtelierOperation {
+  support: AtelierSupport;
+  /** Atelier MCP tools the operation calls, in call order. Empty when unsupported. */
+  tools: readonly string[];
+  notes: string;
+  /** The card that implements or decides it. */
+  card: string;
+}
+
+type TaskSourceMethod = Exclude<keyof TaskSourceAdapter, 'source' | 'capabilities'>;
+type KnowledgeMethod = Exclude<keyof KnowledgeProvider, 'source' | 'capabilities'>;
+
+export const ATELIER_TASK_SOURCE_MAP = {
+  listProjects: {
+    support: 'supported',
+    tools: ['atelier_projects_list'],
+    notes:
+      'limit ≤ 100 with an opaque cursor; newest first by id; no updated-since filter, so a sync pages to the last known id.',
+    card: 'P05-03a',
+  },
+  listTasks: {
+    support: 'partial',
+    tools: ['atelier_tasks_list', 'atelier_tasks_get'],
+    notes:
+      'tasks_list pages the whole organization (no projectId filter) and its projection omits blockedByTaskIds, tags and milestone; the adapter filters by project and reads each task in full with tasks_get. tasks_workload_get filters by project but has no cursor.',
+    card: 'P05-03a',
+  },
+  getTask: {
+    support: 'supported',
+    tools: ['atelier_tasks_get'],
+    notes: 'Full document. SourceRef.version is the task updatedAt timestamp.',
+    card: 'P05-03a',
+  },
+  claimTask: {
+    support: 'emulated',
+    tools: ['atelier_tasks_get', 'atelier_tasks_update', 'atelier_comments_create'],
+    notes:
+      'Atelier tasks have no claim or lease field. A claim is a CAS write (expectedUpdatedAt) plus a claim comment carrying run id, fence and expiry; a lost CAS race is a 409 CONFLICT.',
+    card: 'P05-03b',
+  },
+  updateTask: {
+    support: 'partial',
+    tools: ['atelier_tasks_update'],
+    notes:
+      'expectedUpdatedAt is a real compare-and-set (409 CONFLICT on mismatch). status must be a key of the project taskStatuses map; priority maps p0→urgent, p1→high, p2→medium, p3→low; risk and acceptanceCriteria have no Atelier field. Titles over 300 and descriptions over 20 000 characters do not fit.',
+    card: 'P05-03b',
+  },
+  createChildTask: {
+    support: 'unsupported',
+    tools: [],
+    notes:
+      'tasks_create has no parent or epic link; blockedByTaskIds expresses order, not containment. The epics capability is off.',
+    card: 'P05-03b',
+  },
+  requestDecision: {
+    support: 'emulated',
+    tools: ['atelier_comments_create'],
+    notes:
+      'A decision is a structured task comment; mentions notify the people asked. No native question or approval object exists.',
+    card: 'P05-05a',
+  },
+  listDecisions: {
+    support: 'emulated',
+    tools: ['atelier_comments_list'],
+    notes:
+      'comments_list returns at most 500 comments oldest first with no cursor; answers are matched to the decision comment by marker. Past 500 comments the oldest decisions are unreachable.',
+    card: 'P05-05a',
+  },
+  attachArtifact: {
+    support: 'partial',
+    tools: ['atelier_attachments_link'],
+    notes:
+      'Links an artifact by URL to the task (projects:edit). Uploading bytes needs an admin-scoped tool and downloading is secret-risk, so neither is used.',
+    card: 'P05-05b',
+  },
+  releaseClaim: {
+    support: 'emulated',
+    tools: ['atelier_tasks_get', 'atelier_tasks_update', 'atelier_comments_create'],
+    notes: 'The inverse of claimTask: a CAS write plus a release comment for the same fence.',
+    card: 'P05-03b',
+  },
+} as const satisfies Record<TaskSourceMethod, AtelierOperation>;
+
+export const ATELIER_KNOWLEDGE_MAP = {
+  search: {
+    support: 'unsupported',
+    tools: [],
+    notes:
+      'documents_list takes only limit and cursor; there is no text search. The search capability is off; get and propose work.',
+    card: 'P05-04',
+  },
+  get: {
+    support: 'supported',
+    tools: ['atelier_documents_get', 'atelier_document_versions_list'],
+    notes:
+      'A named version comes from document_versions_list. Atelier documents carry no approval status, so provenance.approval is "none" and approvedOnly filters exclude them.',
+    card: 'P05-04',
+  },
+  propose: {
+    support: 'partial',
+    tools: ['atelier_documents_create'],
+    notes:
+      'Creates a private richtext document for a person to review; approval stays outside Atelier.',
+    card: 'P05-04',
+  },
+} as const satisfies Record<KnowledgeMethod, AtelierOperation>;
+
+/** Operations outside the two ports that M05 still has to decide. */
+export const ATELIER_OTHER_OPERATIONS = {
+  identity: {
+    support: 'supported',
+    tools: ['atelier_capabilities_get', 'atelier_me_get'],
+    notes:
+      'Returns the user, the one organization the token is bound to, its role, the OAuth client and granted scopes, and the callable tools.',
+    card: 'P05-02',
+  },
+  registration: {
+    support: 'unsupported',
+    tools: [],
+    notes:
+      'Atelier has no agent or integration registration API. OWF runs in exclusive-owner mode with a token an administrator issues; it never mints its own tokens.',
+    card: 'P05-02',
+  },
+  events: {
+    support: 'unsupported',
+    tools: [],
+    notes:
+      'No webhook or event stream for tasks. Changes are found by polling project_activity_list and notifications_list (the token owner only).',
+    card: 'P05-05b',
+  },
+  statusSync: {
+    support: 'partial',
+    tools: ['atelier_tasks_update', 'atelier_project_activity_list'],
+    notes: 'Same CAS write as updateTask; status names come from the project taskStatuses map.',
+    card: 'P05-05b',
+  },
+  notifications: {
+    support: 'partial',
+    tools: ['atelier_notifications_list', 'atelier_notifications_mark_read'],
+    notes: 'Only the token owner’s own notifications.',
+    card: 'P05-05b',
+  },
+} as const satisfies Record<string, AtelierOperation>;
+
+/**
+ * Tools OWF must never call, with the reason. They are in the fixture so the
+ * conformance test can prove none of them slipped into a mapping.
+ */
+export const ATELIER_REFUSED_TOOLS = {
+  atelier_organizations_list: 'needs mcp:admin',
+  atelier_tasks_delete: 'destructive',
+  atelier_tasks_reorder: 'writes without compare-and-set',
+  atelier_comments_delete: 'destructive',
+  atelier_comments_update: 'rewrites a human-visible record',
+  atelier_attachments_unlink: 'destructive',
+  atelier_attachments_download: 'secret risk; needs mcp:secrets',
+  atelier_me_tokens_create: 'OWF never mints credentials',
+  atelier_me_tokens_revoke: 'destructive',
+} as const;
+
+/** The flags the adapter reports. They follow the maps above; the test enforces it. */
+export const ATELIER_TASK_SOURCE_CAPABILITIES: TaskSourceCapabilities = {
+  atomicClaim: false,
+  events: false,
+  decisions: true,
+  attachments: true,
+  epics: false,
+  writeBack: true,
+};
+
+export const ATELIER_KNOWLEDGE_CAPABILITIES: KnowledgeCapabilities = {
+  search: false,
+  versions: true,
+  propose: true,
+};
+
+/** Atelier `structuredContent.error.code` → OWF error code. */
+export const ATELIER_ERROR_CODES = {
+  NOT_FOUND: 'not_found',
+  VALIDATION_ERROR: 'validation_failed',
+  CONFLICT: 'version_conflict',
+  FORBIDDEN: 'forbidden',
+  INSUFFICIENT_SCOPE: 'forbidden',
+  UNAUTHENTICATED: 'forbidden',
+  CONFIRMATION_REQUIRED: 'policy_denied',
+  IDEMPOTENCY_CONFLICT: 'conflict',
+  IDEMPOTENCY_IN_PROGRESS: 'retryable',
+  IDEMPOTENCY_RESULT_UNAVAILABLE: 'internal',
+  RATE_LIMITED: 'retryable',
+  INTERNAL_ERROR: 'internal',
+  NOT_IMPLEMENTED: 'missing_capability',
+  UPSTREAM_ERROR: 'source_unavailable',
+} as const satisfies Record<string, FactoryErrorCode>;
+
+/** Atelier ids are 24-hex document ids; idempotency keys are 8–200 characters. */
+export const ATELIER_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+export const ATELIER_IDEMPOTENCY_KEY = { min: 8, max: 200 } as const;
+export const ATELIER_PRIORITY = { p0: 'urgent', p1: 'high', p2: 'medium', p3: 'low' } as const;
+
+/** Every tool any mapping calls. */
+export function atelierMappedTools(): string[] {
+  const all = [
+    ...Object.values(ATELIER_TASK_SOURCE_MAP),
+    ...Object.values(ATELIER_KNOWLEDGE_MAP),
+    ...Object.values(ATELIER_OTHER_OPERATIONS),
+  ].flatMap(op => [...op.tools]);
+  return [...new Set(all)].sort();
+}

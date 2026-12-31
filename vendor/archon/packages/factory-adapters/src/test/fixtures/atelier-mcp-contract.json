@@ -1,0 +1,1322 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "system": "Atelier",
+    "surface": "MCP server (Streamable HTTP, JSON-RPC tools/list)",
+    "commit": "dd2d321b6c42248aa376014a10842428488b6e2f",
+    "extractedAt": "2026-12-31",
+    "method": "Tool definitions read from the Atelier tool registry at the commit above; no live server was contacted and nothing was mutated.",
+    "toolsInRegistry": 315,
+    "toolsInFixture": 36,
+    "selection": "Tools an OWF task source or knowledge provider could use, plus the destructive, secret and admin neighbours it must refuse.",
+    "liveVerification": "pending"
+  },
+  "errorCodes": [
+    "NOT_FOUND",
+    "VALIDATION_ERROR",
+    "CONFLICT",
+    "FORBIDDEN",
+    "INSUFFICIENT_SCOPE",
+    "UNAUTHENTICATED",
+    "CONFIRMATION_REQUIRED",
+    "IDEMPOTENCY_CONFLICT",
+    "IDEMPOTENCY_IN_PROGRESS",
+    "IDEMPOTENCY_RESULT_UNAVAILABLE",
+    "RATE_LIMITED",
+    "INTERNAL_ERROR",
+    "NOT_IMPLEMENTED",
+    "UPSTREAM_ERROR"
+  ],
+  "transportErrors": [
+    {
+      "status": 429,
+      "body": {
+        "error": "rate_limited"
+      },
+      "when": "request-level limit (address, client, user or organization)"
+    },
+    {
+      "status": 429,
+      "jsonRpcCode": -32029,
+      "when": "per-tool call limit"
+    }
+  ],
+  "tools": [
+    {
+      "name": "atelier_capabilities_get",
+      "title": "Get Atelier capabilities",
+      "risk": "read",
+      "permission": null,
+      "oauthScopes": ["mcp:read"],
+      "featureKey": null,
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_me_get",
+      "title": "Get current Atelier identity",
+      "risk": "read",
+      "permission": null,
+      "oauthScopes": ["mcp:read"],
+      "featureKey": null,
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_organizations_list",
+      "title": "List visible organizations",
+      "risk": "read",
+      "permission": "orgs:view",
+      "oauthScopes": ["mcp:admin"],
+      "featureKey": null,
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_directory_list",
+      "title": "List project directory",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_projects_list",
+      "title": "List projects",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 25
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_projects_get",
+      "title": "Get project",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_project_activity_list",
+      "title": "List project activity",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": ["projectId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_list",
+      "title": "List project tasks",
+      "risk": "read",
+      "permission": "tasks:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 25
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_get",
+      "title": "Get task",
+      "risk": "read",
+      "permission": "tasks:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_workload_get",
+      "title": "Get user tasks and workload",
+      "risk": "read",
+      "permission": "tasks:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "userId": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "priority": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "urgent"]
+          },
+          "overdueOnly": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 500
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_create",
+      "title": "Create task",
+      "risk": "write",
+      "permission": "tasks:create",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 20000
+          },
+          "assigneeId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "startDate": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dueDate": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "priority": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "urgent"]
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "milestoneId": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "checklist": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "completed": {
+                  "type": "boolean"
+                }
+              },
+              "required": ["title"],
+              "additionalProperties": false
+            }
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "estimatedHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "blockedByTaskIds": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["projectId", "title", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_update",
+      "title": "Update task",
+      "risk": "write",
+      "permission": "tasks:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "expectedUpdatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "patch": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": ["id", "expectedUpdatedAt", "patch"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_checklist_update",
+      "title": "Update task checklist",
+      "risk": "write",
+      "permission": "tasks:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "action": {
+            "type": "string",
+            "enum": ["toggle", "add", "remove", "set_all"]
+          },
+          "itemId": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "completed": {
+                  "type": "boolean"
+                }
+              },
+              "required": ["title"],
+              "additionalProperties": false
+            }
+          },
+          "expectedUpdatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": ["id", "action"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_reorder",
+      "title": "Reorder task column",
+      "risk": "write",
+      "permission": "tasks:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "status": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "taskIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          }
+        },
+        "required": ["projectId", "status", "taskIds"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_tasks_delete",
+      "title": "Delete task",
+      "risk": "destructive",
+      "permission": "tasks:delete",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "confirmationToken": {
+            "type": "string",
+            "minLength": 16
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_comments_list",
+      "title": "List project comments",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetType": {
+            "type": "string",
+            "enum": ["project", "task"]
+          },
+          "targetId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          }
+        },
+        "required": ["targetType", "targetId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_comments_create",
+      "title": "Create project comment",
+      "risk": "write",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetType": {
+            "type": "string",
+            "enum": ["project", "task"]
+          },
+          "targetId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "mentions": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["targetType", "targetId", "body", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_comments_update",
+      "title": "Update project comment",
+      "risk": "write",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          }
+        },
+        "required": ["id", "body"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_comments_delete",
+      "title": "Delete project comment",
+      "risk": "destructive",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "confirmationToken": {
+            "type": "string",
+            "minLength": 16
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_attachments_list",
+      "title": "List project attachments",
+      "risk": "read",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetType": {
+            "type": "string",
+            "enum": ["project", "task"]
+          },
+          "targetId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          }
+        },
+        "required": ["targetType", "targetId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_attachments_link",
+      "title": "Link project attachment",
+      "risk": "write",
+      "permission": "projects:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetType": {
+            "type": "string",
+            "enum": ["project", "task"]
+          },
+          "targetId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["targetType", "targetId", "name", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_attachments_unlink",
+      "title": "Unlink project attachment",
+      "risk": "destructive",
+      "permission": "projects:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "projects",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "confirmationToken": {
+            "type": "string",
+            "minLength": 16
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_attachments_download",
+      "title": "Download project attachment",
+      "risk": "secret",
+      "permission": "projects:view",
+      "oauthScopes": ["mcp:read", "mcp:secrets"],
+      "featureKey": "projects",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "confirmationToken": {
+            "type": "string",
+            "minLength": 16
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_documents_list",
+      "title": "List documents",
+      "risk": "read",
+      "permission": "documents:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "documents",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_documents_get",
+      "title": "Get document",
+      "risk": "read",
+      "permission": "documents:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "documents",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_documents_create",
+      "title": "Create document",
+      "risk": "write",
+      "permission": "documents:create",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "documents",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "type": {
+            "type": "string",
+            "enum": ["richtext", "sheet"]
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["private", "team", "org"]
+          },
+          "teamIds": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          },
+          "sharedUserIds": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "content": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["title", "type", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_documents_update",
+      "title": "Update document",
+      "risk": "write",
+      "permission": "documents:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "documents",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "expectedUpdatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "patch": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "visibility": {
+                "type": "string",
+                "enum": ["private", "team", "org"]
+              },
+              "teamIds": {
+                "type": "array",
+                "maxItems": 200,
+                "items": {
+                  "type": "string",
+                  "minLength": 24,
+                  "maxLength": 24,
+                  "pattern": "^[a-fA-F0-9]{24}$"
+                }
+              },
+              "sharedUserIds": {
+                "type": "array",
+                "maxItems": 200,
+                "items": {
+                  "type": "string",
+                  "minLength": 24,
+                  "maxLength": 24,
+                  "pattern": "^[a-fA-F0-9]{24}$"
+                }
+              },
+              "projectId": {
+                "type": "string",
+                "minLength": 24,
+                "maxLength": 24,
+                "pattern": "^[a-fA-F0-9]{24}$"
+              },
+              "content": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "expectedUpdatedAt", "patch"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_document_versions_list",
+      "title": "List document versions",
+      "risk": "read",
+      "permission": "documents:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "documents",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": ["documentId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_document_versions_create",
+      "title": "Snapshot document version",
+      "risk": "write",
+      "permission": "documents:edit",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "documents",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["documentId", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_document_comments_list",
+      "title": "List document comments",
+      "risk": "read",
+      "permission": "documents:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "documents",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          }
+        },
+        "required": ["documentId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_document_comments_create",
+      "title": "Create document comment",
+      "risk": "write",
+      "permission": "documents:comment",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "documents",
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["documentId", "body", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_notifications_list",
+      "title": "List my notifications",
+      "risk": "read",
+      "permission": "dashboard:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": "notifications",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 25
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_notifications_mark_read",
+      "title": "Mark notifications read",
+      "risk": "write",
+      "permission": "dashboard:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": "notifications",
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 500,
+            "items": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$"
+            }
+          },
+          "all": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_me_tokens_list",
+      "title": "List my MCP personal access tokens",
+      "risk": "read",
+      "permission": "dashboard:view",
+      "oauthScopes": ["mcp:read"],
+      "featureKey": null,
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_me_tokens_create",
+      "title": "Create personal MCP access token",
+      "risk": "write",
+      "permission": "dashboard:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": null,
+      "idempotent": false,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "expiresInDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          },
+          "scopes": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "maxLength": 50
+            }
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200
+          }
+        },
+        "required": ["name", "idempotencyKey"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "atelier_me_tokens_revoke",
+      "title": "Revoke personal MCP access token",
+      "risk": "destructive",
+      "permission": "dashboard:view",
+      "oauthScopes": ["mcp:write"],
+      "featureKey": null,
+      "idempotent": true,
+      "superAdminOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "pattern": "^[a-fA-F0-9]{24}$"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "confirmationToken": {
+            "type": "string",
+            "minLength": 16
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

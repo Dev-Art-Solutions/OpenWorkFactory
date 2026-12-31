@@ -375,3 +375,25 @@ export const buildPolicySchema = z
     path: ['steps'],
   });
 export type BuildPolicy = z.infer<typeof buildPolicySchema>;
+
+/** One finding as a reviewer states it; the factory binds and fingerprints it. */
+export const reviewerFindingSchema = z.strictObject({
+  severity: findingSeveritySchema,
+  file: z.string().min(1).optional(),
+  line: z.number().int().min(1).optional(),
+  evidence: z.string().min(1).max(8000),
+  requirement: z.string().min(1).max(2000),
+  rationale: z.string().min(1).max(4000),
+  suggestion: z.string().max(4000),
+  verification: z.string().min(1).max(2000),
+  uncertain: z.boolean(),
+});
+
+/** What a reviewer returns. Identity, binding and counts are the factory's to fill. */
+export const reviewerOutputSchema = z.strictObject({
+  findings: z.array(reviewerFindingSchema).max(500),
+  decision: z.enum(['approve', 'return', 'replan', 'ask']),
+  summary: z.string().min(1).max(4000),
+});
+export type ReviewerFinding = z.infer<typeof reviewerFindingSchema>;
+export type ReviewerOutput = z.infer<typeof reviewerOutputSchema>;

@@ -4,9 +4,12 @@ import { assertToolAllowed, type ResolvedRole } from './roles';
 /** What a review run reads: one exact commit, and nothing it can write. */
 export interface ReadOnlyTree {
   readonly headSha: string;
+  readonly baseSha: string | undefined;
   list(): string[];
   read(path: string): Buffer;
   diff(): Promise<string>;
+  /** What on disk differs from the commit, when the tree can tell. */
+  verify?(): { intact: boolean };
 }
 
 /**

@@ -108,6 +108,55 @@ function packageDir(from: string, name: string): string | undefined {
   }
 }
 
+/**
+ * A run's isolation on this host: a fresh home and temp folder outside the worktree, and a
+ * free loopback port. The variables are for the executor to set; empty when a check fails.
+ */
+export async function isolatedRun(input: { worktree: string; scratchRoot: string }): Promise<{
+  checks: QaCheck[];
+  env: Record<string, string>;
+  scratch: string;
+}> {
+  const checks: QaCheck[] = [];
+  const scratch = join(input.scratchRoot, `qa-${newId()}`);
+  const rel = relative(realpathSync(input.worktree), input.scratchRoot);
+  const outside = rel.startsWith('..') || isAbsolute(rel);
+  if (outside) {
+    mkdirSync(join(scratch, 'home'), { recursive: true });
+    mkdirSync(join(scratch, 'tmp'), { recursive: true });
+    checks.push({ name: 'scratch', ok: true, detail: 'fresh home and temp folder' });
+  } else {
+    checks.push({
+      name: 'scratch',
+      ok: false,
+      detail: 'the scratch folder is inside the worktree',
+    });
+  }
+  const port = await freePort();
+  checks.push({
+    name: 'port',
+    ok: port > 0,
+    detail: port > 0 ? `127.0.0.1:${port}` : 'no free port',
+  });
+  const home = join(scratch, 'home');
+  const tmp = join(scratch, 'tmp');
+  return {
+    checks,
+    scratch,
+    env: checks.every(c => c.ok)
+      ? {
+          HOME: home,
+          USERPROFILE: home,
+          TMP: tmp,
+          TEMP: tmp,
+          TMPDIR: tmp,
+          OWF_QA_PORT: String(port),
+          CI: '1',
+        }
+      : {},
+  };
+}
+
 export async function qaPreflight(input: {
   worktree: string;
   /** A folder for this run's scratch home and temp; must be outside the worktree. */
@@ -165,47 +214,13 @@ export async function qaPreflight(input: {
     checks.push({ name: 'browser', ok: false, detail: 'no runner to name a browser build' });
   }
 
-  // A fresh home and temp folder, outside the worktree.
-  const scratch = join(input.scratchRoot, `qa-${newId()}`);
-  const rel = relative(realpathSync(input.worktree), input.scratchRoot);
-  const outside = rel.startsWith('..') || isAbsolute(rel);
-  if (outside) {
-    mkdirSync(join(scratch, 'home'), { recursive: true });
-    mkdirSync(join(scratch, 'tmp'), { recursive: true });
-    checks.push({ name: 'scratch', ok: true, detail: 'fresh home and temp folder' });
-  } else {
-    checks.push({
-      name: 'scratch',
-      ok: false,
-      detail: 'the scratch folder is inside the worktree',
-    });
-  }
-
-  const port = await freePort();
-  checks.push({
-    name: 'port',
-    ok: port > 0,
-    detail: port > 0 ? `127.0.0.1:${port}` : 'no free port',
-  });
-
+  const isolated = await isolatedRun(input);
+  checks.push(...isolated.checks);
   const ok = checks.every(c => c.ok);
-  const home = join(scratch, 'home');
-  const tmp = join(scratch, 'tmp');
   return {
     status: ok ? 'PASS' : 'BLOCKED',
     checks,
-    env: ok
-      ? {
-          HOME: home,
-          USERPROFILE: home,
-          TMP: tmp,
-          TEMP: tmp,
-          TMPDIR: tmp,
-          PLAYWRIGHT_BROWSERS_PATH: result.browser?.path ?? '',
-          OWF_QA_PORT: String(port),
-          CI: '1',
-        }
-      : {},
+    env: ok ? { ...isolated.env, PLAYWRIGHT_BROWSERS_PATH: result.browser?.path ?? '' } : {},
     ...result,
   };
 }

@@ -21,3 +21,4 @@ export * from './task-worktrees';
 export * from './review-snapshot';
 export * from './build-runner';
 export * from './qa-web';
+export * from './qa-regression';

@@ -194,6 +194,15 @@ export function recordOutcome(
       result: outcome.headSha,
       head: state.headSha,
     });
+  // QA and design check what an independent review passed on this head (roles §6.2: fix,
+  // then review, then QA or design again).
+  if (outcome.stage !== 'review' && state.gates.G3 !== 'PASS')
+    throw new FactoryError(
+      'dependency_not_ready',
+      `${outcome.stage} waits for an independent review of this head`,
+      false,
+      { head: state.headSha, stage: outcome.stage }
+    );
   const gates = { ...state.gates, [outcome.gate]: outcome.status };
   const problems = { ...state.problems };
   const blocking = new Set(outcome.items.filter(i => i.blocking).map(i => i.fingerprint));

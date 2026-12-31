@@ -181,7 +181,8 @@ describe('a repeated defect', () => {
   });
 
   test('blocking items come first, then by severity', () => {
-    const r = recordOutcome(start(), {
+    const reviewed = recordOutcome(start(), review(head(1), [])).state;
+    const r = recordOutcome(reviewed, {
       stage: 'design',
       gate: 'G5',
       headSha: head(1),

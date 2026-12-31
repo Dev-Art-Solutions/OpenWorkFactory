@@ -397,3 +397,77 @@ export const reviewerOutputSchema = z.strictObject({
 });
 export type ReviewerFinding = z.infer<typeof reviewerFindingSchema>;
 export type ReviewerOutput = z.infer<typeof reviewerOutputSchema>;
+
+/** What a project's tests cover (roles §6.1 QA: the product capability and test inventory). */
+export const QA_TEST_KINDS = [
+  'normal',
+  'error',
+  'permission',
+  'isolation',
+  'accessibility',
+  'mobile',
+] as const;
+export type QaTestKind = (typeof QA_TEST_KINDS)[number];
+
+const inventoryIdSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/, 'lowercase id');
+
+export const qaInventorySchema = z
+  .strictObject({
+    schemaVersion: schemaVersionSchema,
+    projectId: idSchema,
+    version: z.number().int().min(1),
+    /** The configured regression: each suite is one step of the project's QA policy. */
+    suites: z
+      .array(
+        z.strictObject({
+          id: inventoryIdSchema,
+          kind: z.enum(['unit', 'api', 'db', 'browser', 'other']),
+          /** The QA policy step that runs it. */
+          step: z.string().min(1).max(100),
+          /** Its JUnit report, relative to the repository. */
+          report: repoPathSchema,
+        })
+      )
+      .min(1)
+      .max(50),
+    capabilities: z
+      .array(
+        z.strictObject({
+          id: inventoryIdSchema,
+          description: z.string().min(1).max(1000),
+          risk: z.enum(['low', 'medium', 'high']),
+          /** The kinds of test this capability needs. */
+          needs: z.array(z.enum(QA_TEST_KINDS)).min(1),
+          tests: z
+            .array(
+              z.strictObject({
+                suite: inventoryIdSchema,
+                /** The test's name as its report gives it. */
+                name: z.string().min(1).max(500),
+                kind: z.enum(QA_TEST_KINDS),
+              })
+            )
+            .max(500),
+        })
+      )
+      .min(1)
+      .max(500),
+  })
+  .superRefine((inv, ctx) => {
+    const suites = new Set(inv.suites.map(s => s.id));
+    if (suites.size !== inv.suites.length)
+      ctx.addIssue({ code: 'custom', message: 'suite ids repeat', path: ['suites'] });
+    const caps = new Set(inv.capabilities.map(c => c.id));
+    if (caps.size !== inv.capabilities.length)
+      ctx.addIssue({ code: 'custom', message: 'capability ids repeat', path: ['capabilities'] });
+    inv.capabilities.forEach((cap, i) => {
+      for (const test of cap.tests)
+        if (!suites.has(test.suite))
+          ctx.addIssue({
+            code: 'custom',
+            message: `test ${test.name} names an unknown suite ${test.suite}`,
+            path: ['capabilities', i, 'tests'],
+          });
+    });
+  });
+export type QaInventory = z.infer<typeof qaInventorySchema>;

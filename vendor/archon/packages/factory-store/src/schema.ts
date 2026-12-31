@@ -717,6 +717,36 @@ export const FORGE_EVENT_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Pull request delivery (P08-02): one pull request per task, the head and evidence it was
+ * opened or last updated for, and the forge operation in flight, so a lost answer is
+ * recovered by reading the forge rather than by creating again.
+ */
+export const PR_DELIVERY_STEP: SchemaStep = {
+  id: '0019_pr_deliveries',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_pr_deliveries (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      repo TEXT NOT NULL,
+      head_branch TEXT NOT NULL,
+      base_branch TEXT NOT NULL,
+      head_sha TEXT NOT NULL CHECK (length(head_sha) = 40),
+      manifest_hash TEXT NOT NULL CHECK (length(manifest_hash) = 64),
+      draft INTEGER NOT NULL CHECK (draft IN (0, 1)),
+      status TEXT NOT NULL CHECK (status IN ('creating', 'open')),
+      operation_id TEXT NOT NULL,
+      number INTEGER CHECK (number IS NULL OR number >= 1),
+      url TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -737,6 +767,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   DECOMPOSITION_STEP,
   APPROVED_ANSWER_STEP,
   FORGE_EVENT_STEP,
+  PR_DELIVERY_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -778,4 +809,5 @@ export const OWF_TABLES = [
   'owf_approved_answers',
   'owf_forge_deliveries',
   'owf_forge_pull_requests',
+  'owf_pr_deliveries',
 ] as const;

@@ -28,7 +28,8 @@ import type { SecretResolver } from './registry';
  *    reference resolved here, and nowhere stored;
  *  - the provider's preflight must pass;
  *  - one deployment at a time per project environment: a lock held by another task makes
- *    the request wait.
+ *    the request wait;
+ *  - an environment paused by an incident takes no new deployment until it is resumed.
  * Then the deployment row (`starting`) and the lock are written in one transaction, and
  * the task moves to DEPLOY_PENDING, before the provider is called with a key derived from task, environment,
  * commit and digest. A lost answer leaves the row `starting`: the retry reconciles first,
@@ -262,6 +263,10 @@ export function deploymentControl(
 
   return {
     policy,
+    /** The policy's environment by name; refused like a request would be. */
+    environment: environmentOf,
+    /** The configured provider of an environment, with its credential resolved now. */
+    providerFor: async (name: string) => provider(environmentOf(name)),
 
     /**
      * Record a human approval of deploying the task's exact merge commit and `artifactDigest`
@@ -344,6 +349,18 @@ export function deploymentControl(
       }
 
       const task = await taskRow(input.taskId);
+      const paused = (
+        await db.query<{ incident_id: string }>(
+          `SELECT incident_id FROM owf_environment_pauses
+            WHERE workspace_id = $1 AND project_id = $2 AND environment = $3`,
+          [workspaceId, task.project_id, env.name]
+        )
+      ).rows[0];
+      if (paused)
+        throw deny(`${env.name} is paused by incident ${paused.incident_id}`, {
+          environment: env.name,
+          incident: paused.incident_id,
+        });
       if (task.status !== 'MERGED')
         throw new FactoryError(
           'invalid_transition',

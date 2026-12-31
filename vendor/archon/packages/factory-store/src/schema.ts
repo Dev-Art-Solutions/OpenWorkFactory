@@ -887,6 +887,58 @@ export const DEPLOYMENT_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Post-deploy verification (P09-04): the verdict on each deployment (the running version
+ * and the safe smoke checks); incidents opened by a failed one, with the rollback they
+ * propose and how it went; and the environments an incident paused until an approver
+ * resumes them.
+ */
+export const POST_DEPLOY_STEP: SchemaStep = {
+  id: '0023_post_deploy',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_deploy_verifications (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pass', 'fail')),
+      observed_commit TEXT,
+      observed_digest TEXT,
+      checks TEXT NOT NULL,
+      verified_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id, environment)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_incidents (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+      rollback_ref TEXT,
+      rollback_commit TEXT,
+      rollback_digest TEXT,
+      rollback_operation_id TEXT,
+      rollback_status TEXT CHECK (rollback_status IN ('proposed', 'starting', 'pending', 'running', 'succeeded', 'failed')),
+      rollback_approver TEXT,
+      resolved_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id),
+      UNIQUE (workspace_id, task_id, environment),
+      FOREIGN KEY (workspace_id, project_id, task_id) REFERENCES owf_tasks(workspace_id, project_id, id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_environment_pauses (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      project_id TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      incident_id TEXT NOT NULL,
+      paused_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, project_id, environment)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -911,6 +963,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PR_FEEDBACK_STEP,
   MERGE_QUEUE_STEP,
   DEPLOYMENT_STEP,
+  POST_DEPLOY_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -959,4 +1012,7 @@ export const OWF_TABLES = [
   'owf_deployments',
   'owf_deploy_locks',
   'owf_deploy_approvals',
+  'owf_deploy_verifications',
+  'owf_incidents',
+  'owf_environment_pauses',
 ] as const;

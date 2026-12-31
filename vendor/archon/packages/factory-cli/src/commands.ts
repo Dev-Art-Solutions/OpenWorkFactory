@@ -26,10 +26,13 @@ import {
   dispatch,
   dispatchRefinement,
   installRoleDefaults,
+  operationsBoard,
   packRegistry,
   projectControls,
   reconcile,
   recordWorkflowMappings,
+  renderBoard,
+  renderTaskDetail,
   retryTask,
   roleRegistry,
   setTaskPriority,
@@ -95,6 +98,7 @@ export const FACTORY_COMMANDS = [
   'scheduler',
   'inbox',
   'workpack',
+  'board',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -153,6 +157,8 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf scheduler dispatch [--slots <n>] [--owner <worker>] [--lease-ms 600000]
   owf scheduler refine [--max-refining <n>]
   owf scheduler reconcile [--max-attempts 3]
+  owf board [--project <name>] [--all]               projects and tasks by stage (--all adds done)
+  owf board task <externalId>                         runs, blockers and the controls that apply now
   owf inbox list [--project <name>]
   owf inbox answer <groupId> --answer <a> --revision <n>    (answered as the local OS user)
   owf workpack templates                                  starter packs (research-report, content, data, custom)
@@ -1196,6 +1202,25 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
       throw new UsageError(
         'scheduler map|status|pause|drain|stop|resume|settle|dispatch|refine|reconcile'
       );
+    }
+
+    if (command === 'board') {
+      const board = operationsBoard(env.db, workspaceId, { clock: env.clock });
+      if (sub === 'task') {
+        const found = await taskByExternal(arg);
+        const detail = await board.detail(found.task.id);
+        print(renderTaskDetail(detail), detail);
+        return 0;
+      }
+      if (sub !== undefined)
+        throw new UsageError('board [--project <name>] [--all] | board task <externalId>');
+      const p = values.project ? await projectByName(values.project as string) : undefined;
+      const view = await board.board({
+        ...(p ? { projectId: p.id } : {}),
+        includeDone: values.all === true,
+      });
+      print(renderBoard(view), view);
+      return 0;
     }
 
     if (command === 'inbox') {

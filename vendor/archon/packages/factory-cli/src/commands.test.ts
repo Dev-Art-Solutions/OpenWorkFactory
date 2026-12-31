@@ -802,6 +802,72 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect([bad.code, bad.err[0]]).toEqual([1, 'owf: not_found: decision group nope not found']);
   });
 
+  test('board: stage board, task detail with blockers and controls; pause and cancel reflected', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    await owf(dir, 'task', 'create', '--project', 'web', '--title', 'Schema', '--ready');
+    const created = (await owf(dir, 'task', 'list', '--project', 'web', '--json')).json() as {
+      externalId: string;
+    }[];
+    const first = created[0]?.externalId as string;
+    await owf(
+      dir,
+      'task',
+      'create',
+      '--project',
+      'web',
+      '--title',
+      'API',
+      '--ready',
+      '--depends-on',
+      first
+    );
+    const board = await owf(dir, 'board');
+    expect(board.code).toBe(0);
+    expect(board.out[0]).toBe('Project web: active; in flight 0, ready 2, waiting 0');
+    expect(board.out).toContain('Stage ready: 2 tasks');
+    expect(
+      board.out
+        .filter(l => l.startsWith('  Task '))
+        .map(l => l.replace(/^  Task \S+ /, ''))
+        .sort()
+    ).toEqual([
+      'in web: API; status READY; priority p2; blockers 1',
+      'in web: Schema; status READY; priority p2; blockers 0',
+    ]);
+    const api = (await owf(dir, 'task', 'list', '--project', 'web', '--json'))
+      .json()
+      .find((t: { title: string }) => t.title === 'API').externalId;
+    const detail = await owf(dir, 'board', 'task', api);
+    expect(detail.out).toContain(`  Blocker (dependency): depends on ${first}, which is READY`);
+    expect(detail.out).toContain(`  cancel: owf task cancel ${api} --reason <why> --policy <id>`);
+
+    await owf(dir, 'scheduler', 'pause', '--project', 'web', '--reason', 'freeze');
+    expect((await owf(dir, 'board')).out[0]).toBe(
+      'Project web: paused (freeze); in flight 0, ready 2, waiting 0'
+    );
+    expect((await owf(dir, 'board', 'task', api)).out).toContain(
+      '  resume project: owf scheduler resume --project web'
+    );
+    await owf(
+      dir,
+      'task',
+      'cancel',
+      first,
+      '--reason',
+      'obsolete',
+      '--policy',
+      'policy://cancel/v1'
+    );
+    const all = await owf(dir, 'board', '--all', '--json');
+    expect(all.json().columns.done.map((c: { externalId: string }) => c.externalId)).toEqual([
+      first,
+    ]);
+    expect((await owf(dir, 'board', 'nope')).code).toBe(2);
+    expect((await owf(dir, 'board', '--project', 'missing')).code).toBe(1);
+  });
+
   test('pack templates, import (JSON and YAML), export, list, scoped tools; forbidden tool and invalid graph', async () => {
     const dir = await home();
     await owf(dir, 'init', '--name', 'acme');

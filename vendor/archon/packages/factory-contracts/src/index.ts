@@ -7,3 +7,6 @@ export * from './run';
 export * from './decision';
 export * from './event';
 export * from './error';
+export * from './evidence';
+export * from './agent';
+export * from './references';

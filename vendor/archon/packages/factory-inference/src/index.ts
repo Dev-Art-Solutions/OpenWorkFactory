@@ -10,5 +10,6 @@ export * from './openscale';
 export * from './opencode';
 export * from './opencode-process';
 export * from './profile';
+export * from './routing';
 export * from './slots';
 export * from './sse';

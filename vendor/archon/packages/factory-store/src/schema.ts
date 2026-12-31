@@ -311,12 +311,36 @@ export const IDEMPOTENCY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Human decisions on knowledge (approve / reject), bound to the exact content
+ * they were made on: a decision applies only while the document's sha256 still
+ * matches, so an edit after approval needs a new approval.
+ */
+export const KNOWLEDGE_APPROVAL_STEP: SchemaStep = {
+  id: '0005_knowledge_approvals',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_knowledge_approvals (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      knowledge_id TEXT NOT NULL,
+      version TEXT NOT NULL,
+      content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+      decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
+      decided_by TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      decided_at TEXT NOT NULL,
+      UNIQUE (workspace_id, knowledge_id, version, content_hash)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
   RUN_LEASE_STEP,
   DECISION_EVIDENCE_STEP,
   IDEMPOTENCY_STEP,
+  KNOWLEDGE_APPROVAL_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -337,4 +361,5 @@ export const OWF_TABLES = [
   'owf_events',
   'owf_outbox',
   'owf_idempotency',
+  'owf_knowledge_approvals',
 ] as const;

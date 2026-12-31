@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -9,6 +10,7 @@ import {
 import {
   type DecisionRequest,
   FactoryError,
+  type KnowledgeDocument,
   type Project,
   type Task,
   decisionStatusSchema,
@@ -27,6 +29,7 @@ import {
   createWorkspace,
   decisionRepository,
   getWorkspace,
+  knowledgeApprovalRepository,
   latestRunId,
   projectRepository,
   taskRepository,
@@ -79,6 +82,11 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf knowledge search <query> --project <name> [--category <c>]... [--limit 10] [--all] [--dir <folder>]
   owf knowledge get <id> --project <name> [--version <v>] [--dir <folder>]
   owf knowledge versions <id> --project <name> [--dir <folder>]
+  owf knowledge propose --project <name> --category <c> --title <t> (--body <text> | --file <path>)
+                       --author <who> [--source-ref <ref>]          (lands as proposed, never approved)
+  owf knowledge approve <id> --version <v> --by <who> --project <name> [--reason <r>]
+  owf knowledge reject <id> --version <v> --by <who> --reason <r> --project <name>
+  owf knowledge policies --project <name>     mandatory policies, in full (refuses if one cannot load)
                        (knowledge folder defaults to <OWF home>/knowledge; --all includes unapproved)
   owf epic create --project <name> --title <t> [...task create options]
   owf epic add <epicExternalId> --title <t> [--type feature] [--priority p2] [--risk low]
@@ -173,6 +181,10 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         answer: { type: 'string' },
         by: { type: 'string' },
         mime: { type: 'string' },
+        body: { type: 'string' },
+        file: { type: 'string' },
+        author: { type: 'string' },
+        reason: { type: 'string' },
         category: { type: 'string', multiple: true },
         limit: { type: 'string' },
         all: { type: 'boolean' },
@@ -498,18 +510,39 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
     }
 
     if (command === 'knowledge') {
-      if (sub !== 'search' && sub !== 'get' && sub !== 'versions')
-        throw new UsageError('knowledge search|get|versions');
-      if (!arg)
+      const KNOWLEDGE_SUBS = [
+        'search',
+        'get',
+        'versions',
+        'propose',
+        'approve',
+        'reject',
+        'policies',
+      ];
+      if (!KNOWLEDGE_SUBS.includes(sub ?? ''))
+        throw new UsageError(`knowledge ${KNOWLEDGE_SUBS.join('|')}`);
+      if (!arg && sub !== 'propose' && sub !== 'policies')
         throw new UsageError(`knowledge ${sub} needs ${sub === 'search' ? 'a query' : 'an id'}`);
+      const decidedBy = sub === 'approve' || sub === 'reject' ? required(values, 'by') : '';
+      const decidedVersion =
+        sub === 'approve' || sub === 'reject' ? required(values, 'version') : '';
+      const reason =
+        sub === 'reject' ? required(values, 'reason') : (values.reason as string | undefined);
       const limit = values.limit === undefined ? 10 : Number.parseInt(values.limit as string, 10);
       if (!Number.isInteger(limit) || limit < 1 || limit > 100)
         throw new UsageError('--limit must be 1..100');
       const project = await projectByName(required(values, 'project'));
       const knowledge = new LocalKnowledgeProvider(
         resolve((values.dir as string | undefined) ?? join(env.home, 'knowledge')),
-        { workspaceId, projects: await projects.list(), clock: env.clock }
+        {
+          workspaceId,
+          projects: await projects.list(),
+          clock: env.clock,
+          approvals: knowledgeApprovalRepository(env.db, workspaceId, { clock: env.clock }),
+        }
       );
+      const docLine = (d: KnowledgeDocument) =>
+        `${d.id}@${d.version}\t${d.status}\t${d.category}\t${d.title}\t${d.sourceRef}`;
       const scope = { workspaceId, projectId: project.id };
       const warn = () => {
         for (const p of knowledge.problems()) env.err(`owf: skipped ${p}`);
@@ -543,7 +576,56 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         );
         return 0;
       }
-      const versions = await knowledge.versions(scope, arg);
+      if (sub === 'propose') {
+        const categories = (values.category as string[] | undefined) ?? [];
+        if (categories.length !== 1) throw new UsageError('knowledge propose needs one --category');
+        const body =
+          values.file !== undefined
+            ? readFileSync(resolve(values.file as string), 'utf8')
+            : required(values, 'body');
+        const candidate = {
+          category: categories[0] as string,
+          title: required(values, 'title'),
+          body,
+          sourceRef: (values['source-ref'] as string | undefined) ?? 'cli',
+          author: required(values, 'author'),
+        };
+        // Without --idem the same proposal maps to the same key, so a repeat never duplicates.
+        const idem =
+          (values.idem as string | undefined) ??
+          `cli-${createHash('sha256').update(JSON.stringify(candidate)).digest('hex').slice(0, 32)}`;
+        const ref = await knowledge.propose(scope, candidate, idem);
+        const doc = await knowledge.get(scope, ref.externalId, ref.version);
+        warn();
+        print(`proposed ${docLine(doc)}`, doc);
+        return 0;
+      }
+      if (sub === 'approve' || sub === 'reject') {
+        const id = arg as string;
+        const doc =
+          sub === 'approve'
+            ? await knowledge.approve(scope, id, decidedVersion, {
+                decidedBy,
+                ...(reason ? { reason } : {}),
+              })
+            : await knowledge.reject(scope, id, decidedVersion, {
+                decidedBy,
+                reason: reason ?? '',
+              });
+        warn();
+        print(`${sub === 'approve' ? 'approved' : 'rejected'} ${docLine(doc)}`, doc);
+        return 0;
+      }
+      if (sub === 'policies') {
+        const list = await knowledge.mandatoryPolicies(scope);
+        warn();
+        print(
+          list.flatMap(d => [`== ${d.id}@${d.version} ${d.title} (${d.sourceRef})`, d.body, '']),
+          list
+        );
+        return 0;
+      }
+      const versions = await knowledge.versions(scope, arg as string);
       warn();
       if (versions.length === 0)
         throw new FactoryError('not_found', `no knowledge ${arg} in this scope`);

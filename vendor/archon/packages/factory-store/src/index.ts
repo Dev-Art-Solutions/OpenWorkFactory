@@ -9,3 +9,4 @@ export * from './artifact-store';
 export * from './artifacts';
 export * from './idempotency';
 export * from './decisions';
+export * from './knowledge-approvals';

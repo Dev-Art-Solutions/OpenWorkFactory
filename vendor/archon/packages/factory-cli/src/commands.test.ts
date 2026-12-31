@@ -361,6 +361,112 @@ describe('owf factory commands on a temporary SQLite home', () => {
     ).toBe(2);
   });
 
+  test('knowledge propose, approve, reject and mandatory policies', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    mkdirSync(join(dir, 'knowledge', 'policies'), { recursive: true });
+    writeFileSync(
+      join(dir, 'knowledge', 'policies', 'security.md'),
+      '---\nid: P-SEC\nscope: workspace\ncategory: policy\nversion: 1\nstatus: approved\n---\n# Security\nNo secrets in git.\n'
+    );
+    const propose = [
+      'knowledge',
+      'propose',
+      '--project',
+      'web',
+      '--category',
+      'lessons',
+      '--title',
+      'Retry by order id',
+      '--body',
+      'Payment retries reuse the order id.',
+      '--author',
+      'developer',
+      '--json',
+    ];
+    const proposed = (await owf(dir, ...propose)).json();
+    expect(proposed).toMatchObject({
+      status: 'proposed',
+      provenance: { author: 'developer', approval: 'none' },
+    });
+    expect((await owf(dir, ...propose)).json().id).toBe(proposed.id);
+    expect((await owf(dir, 'knowledge', 'search', 'retries', '--project', 'web')).out).toEqual([]);
+
+    const self = await owf(
+      dir,
+      'knowledge',
+      'approve',
+      proposed.id,
+      '--version',
+      '1',
+      '--by',
+      'developer',
+      '--project',
+      'web'
+    );
+    expect([self.code, self.err.at(-1)?.startsWith('owf: policy_denied')]).toEqual([1, true]);
+    const approved = await owf(
+      dir,
+      'knowledge',
+      'approve',
+      proposed.id,
+      '--version',
+      '1',
+      '--by',
+      'owner',
+      '--project',
+      'web'
+    );
+    expect(approved.out[0]).toStartWith(`approved ${proposed.id}@1\tapproved\tlessons`);
+    expect((await owf(dir, 'knowledge', 'search', 'retries', '--project', 'web')).out.length).toBe(
+      1
+    );
+    const flip = await owf(
+      dir,
+      'knowledge',
+      'reject',
+      proposed.id,
+      '--version',
+      '1',
+      '--by',
+      'lead',
+      '--reason',
+      'no',
+      '--project',
+      'web'
+    );
+    expect([flip.code, flip.err.at(-1)?.startsWith('owf: conflict')]).toEqual([1, true]);
+    expect(
+      (
+        await owf(
+          dir,
+          'knowledge',
+          'reject',
+          proposed.id,
+          '--version',
+          '1',
+          '--by',
+          'lead',
+          '--project',
+          'web'
+        )
+      ).code
+    ).toBe(2);
+
+    expect((await owf(dir, 'knowledge', 'policies', '--project', 'web')).out).toEqual([
+      '== P-SEC@1 Security (file:policies/security.md)',
+      '# Security\nNo secrets in git.',
+      '',
+    ]);
+    writeFileSync(join(dir, 'knowledge', 'policies', 'broken.md'), 'oops\n');
+    const blocked = await owf(dir, 'knowledge', 'policies', '--project', 'web');
+    expect([blocked.code, blocked.err.at(-1)?.startsWith('owf: source_unavailable')]).toEqual([
+      1,
+      true,
+    ]);
+  });
+
   test('usage errors exit 2 with the usage text', async () => {
     const dir = await home();
     await owf(dir, 'init');

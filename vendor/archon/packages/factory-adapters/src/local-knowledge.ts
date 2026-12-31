@@ -16,6 +16,7 @@ import {
   type KnowledgeDocument,
   type KnowledgeFilters,
   type KnowledgeHit,
+  type KnowledgeProvenance,
   type KnowledgeProvider,
   type Scope,
   type SourceRef,
@@ -23,6 +24,7 @@ import {
   knowledgeCandidateSchema,
   knowledgeFiltersSchema,
 } from '@archon/factory-contracts';
+import type { KnowledgeApprovalLedger, KnowledgeDecision } from '@archon/factory-store';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 /**
@@ -49,12 +51,29 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
  *
  * Files that cannot be read are skipped and listed in `problems()`; they never
  * fail the whole folder.
+ *
+ * Approval (P02-03b): a document's effective status comes from, in order,
+ *  1. a human decision recorded in the approval ledger for this exact content
+ *     (`contentHash`, over scope, category, title, policy flags, expiry and
+ *     body): an edit after approval drops back to the file's own status;
+ *  2. the file's front matter, which is the owner's authoritative statement,
+ *     except under `proposals/`, where everything is `proposed` until a human
+ *     approves it (`approve`), so a proposal can never approve itself;
+ *  3. expiry, which turns an approved document past `expires` into `expired`.
+ * The author of a document cannot approve or reject it (`policy_denied`).
+ *
+ * Mandatory policies (`mandatory: true`, or any file under `policies/`) are
+ * read in full by `mandatoryPolicies`. If a policy file cannot be read, or the
+ * newest approved version of a policy has expired, it refuses with
+ * `source_unavailable` instead of building a context without the policy.
  */
 
 export interface LocalKnowledgeOptions {
   workspaceId: string;
   /** Projects of the workspace, so `project:<name>` scopes resolve. */
   projects?: { id: string; name: string }[];
+  /** Human approve / reject decisions; without it, `approve` and `reject` are unavailable. */
+  approvals?: KnowledgeApprovalLedger;
   clock?: () => Date;
 }
 
@@ -63,6 +82,8 @@ interface Entry {
   /** The project id, or undefined for workspace-wide knowledge. */
   projectId?: string;
   expires?: string;
+  author?: string;
+  mandatory: boolean;
 }
 
 const STATUSES = ['proposed', 'approved', 'rejected', 'expired'] as const;
@@ -84,6 +105,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
   readonly source = 'local-knowledge';
   private readonly root: string;
   private issues: string[] = [];
+  private policyIssues: string[] = [];
 
   constructor(
     root: string,
@@ -132,7 +154,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
     return out;
   }
 
-  private entry(raw: Record<string, unknown>, body: string, sourceRef: string): Entry {
+  private entry(raw: Record<string, unknown>, body: string, sourceRef: string, rel: string): Entry {
     const fail = (message: string): never => {
       throw new Error(message);
     };
@@ -146,9 +168,16 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
       raw.version === undefined || raw.version === null
         ? fail('version is required')
         : String(raw.version);
-    const status = String(raw.status ?? 'approved');
-    if (!(STATUSES as readonly string[]).includes(status))
+    const declared = String(raw.status ?? 'approved');
+    if (!(STATUSES as readonly string[]).includes(declared))
       fail(`status must be one of ${STATUSES.join(', ')}`);
+    // A proposal cannot approve itself by its own front matter.
+    const status = rel.startsWith('proposals/') ? 'proposed' : declared;
+    if (raw.mandatory !== undefined && typeof raw.mandatory !== 'boolean')
+      fail('mandatory must be true or false');
+    const mandatory = raw.mandatory === true || rel.startsWith('policies/');
+    const author =
+      typeof raw.author === 'string' && raw.author.trim() ? raw.author.trim() : undefined;
     const scopeText = typeof raw.scope === 'string' ? raw.scope.trim() : fail('scope is required');
     let projectId: string | undefined;
     if (scopeText === 'workspace') projectId = undefined;
@@ -177,21 +206,38 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
         body: body.trim(),
         sourceRef,
         status: status as KnowledgeDocument['status'],
-        contentHash: createHash('sha256').update(body.trim()).digest('hex'),
+        // Everything an approval vouches for: scope, category, title, policy
+        // flags and the body. Changing any of it needs a new approval.
+        contentHash: createHash('sha256')
+          .update(
+            canonicalJson({
+              scope: scopeText === 'workspace' ? 'workspace' : `project:${projectId}`,
+              category,
+              title,
+              mandatory,
+              expires: expires ?? null,
+              body: body.trim(),
+            })
+          )
+          .digest('hex'),
       },
       ...(projectId ? { projectId } : {}),
       ...(expires ? { expires } : {}),
+      ...(author ? { author } : {}),
+      mandatory,
     };
   }
 
   private load(): Entry[] {
     this.issues = [];
+    this.policyIssues = [];
     const entries: Entry[] = [];
     const seen = new Map<string, string>();
     for (const file of this.files()) {
       const rel = relative(this.root, file).split(sep).join('/');
+      let text = '';
       try {
-        const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+        text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
         const found: Entry[] = [];
         if (/\.json$/i.test(file)) {
           const parsed = JSON.parse(text) as unknown;
@@ -204,7 +250,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
               throw new Error(`document ${i} is not an object`);
             const raw = item as Record<string, unknown>;
             found.push(
-              this.entry(raw, typeof raw.body === 'string' ? raw.body : '', `file:${rel}#${i}`)
+              this.entry(raw, typeof raw.body === 'string' ? raw.body : '', `file:${rel}#${i}`, rel)
             );
           });
         } else {
@@ -214,7 +260,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
           if (!meta || typeof meta !== 'object' || Array.isArray(meta))
             throw new Error('front matter is not a mapping');
           found.push(
-            this.entry(meta as Record<string, unknown>, match[2] as string, `file:${rel}`)
+            this.entry(meta as Record<string, unknown>, match[2] as string, `file:${rel}`, rel)
           );
         }
         for (const e of found) {
@@ -228,20 +274,47 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
           entries.push(e);
         }
       } catch (error) {
-        this.issues.push(`${rel}: ${(error as Error).message.split('\n')[0]}`);
+        const problem = `${rel}: ${(error as Error).message.split('\n')[0]}`;
+        this.issues.push(problem);
+        if (rel.startsWith('policies/') || /^\s*"?mandatory"?\s*:\s*true/m.test(text))
+          this.policyIssues.push(problem);
       }
-    }
-    const now = this.now().getTime();
-    for (const e of entries) {
-      if (e.expires && Date.parse(e.expires) <= now && e.doc.status === 'approved')
-        e.doc.status = 'expired';
     }
     return entries;
   }
 
-  private visible(scope: Scope): Entry[] {
+  /** The entries `scope` may see, with approvals, expiry and provenance applied. */
+  private async visible(scope: Scope): Promise<Entry[]> {
     if (scope.workspaceId !== this.options.workspaceId) return [];
-    return this.load().filter(e => e.projectId === undefined || e.projectId === scope.projectId);
+    const entries = this.load().filter(
+      e => e.projectId === undefined || e.projectId === scope.projectId
+    );
+    const decisions = new Map<string, KnowledgeDecision>();
+    for (const d of (await this.options.approvals?.list()) ?? []) {
+      decisions.set(`${d.knowledgeId}@${d.version}@${d.contentHash}`, d);
+    }
+    const now = this.now().getTime();
+    for (const e of entries) {
+      const decision = decisions.get(`${e.doc.id}@${e.doc.version}@${e.doc.contentHash}`);
+      const provenance: KnowledgeProvenance = {
+        ...(e.author ? { author: e.author } : {}),
+        approval: decision ? 'recorded' : e.doc.status === 'approved' ? 'source' : 'none',
+        ...(decision
+          ? {
+              decidedBy: decision.decidedBy,
+              decidedAt: decision.decidedAt,
+              ...(decision.reason ? { reason: decision.reason } : {}),
+            }
+          : {}),
+        ...(e.expires ? { expires: e.expires } : {}),
+        mandatory: e.mandatory,
+      };
+      if (decision) e.doc.status = decision.decision;
+      if (e.expires && Date.parse(e.expires) <= now && e.doc.status === 'approved')
+        e.doc.status = 'expired';
+      e.doc.provenance = provenance;
+    }
+    return entries;
   }
 
   async search(
@@ -253,7 +326,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
     const terms = [...new Set(knowledgeTokens(query))];
     if (terms.length === 0)
       throw new FactoryError('validation_failed', 'the query has no words to search for');
-    const candidates = this.visible(scope)
+    const candidates = (await this.visible(scope))
       .filter(e => !f.approvedOnly || e.doc.status === 'approved')
       .filter(e => !f.categories || f.categories.includes(e.doc.category));
     // The newest version of each id among those that pass the filters.
@@ -299,7 +372,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
   }
 
   async get(scope: Scope, id: string, version?: string): Promise<KnowledgeDocument> {
-    const versions = this.visible(scope)
+    const versions = (await this.visible(scope))
       .filter(e => e.doc.id === id)
       .sort((a, b) => compareVersions(b.doc.version, a.doc.version));
     const pick =
@@ -316,9 +389,115 @@ export class LocalKnowledgeProvider implements KnowledgeProvider {
 
   /** All versions of a document visible in `scope`, newest first. */
   async versions(scope: Scope, id: string): Promise<KnowledgeDocument[]> {
-    return this.visible(scope)
+    return (await this.visible(scope))
       .filter(e => e.doc.id === id)
       .sort((a, b) => compareVersions(b.doc.version, a.doc.version))
+      .map(e => structuredClone(e.doc));
+  }
+
+  /** Record a human approval of exactly this version's current content. */
+  approve(
+    scope: Scope,
+    id: string,
+    version: string,
+    by: { decidedBy: string; reason?: string }
+  ): Promise<KnowledgeDocument> {
+    return this.decide(scope, id, version, 'approved', by);
+  }
+
+  /** Record a human rejection (a reason is required). */
+  reject(
+    scope: Scope,
+    id: string,
+    version: string,
+    by: { decidedBy: string; reason: string }
+  ): Promise<KnowledgeDocument> {
+    return this.decide(scope, id, version, 'rejected', by);
+  }
+
+  private async decide(
+    scope: Scope,
+    id: string,
+    version: string,
+    decision: 'approved' | 'rejected',
+    by: { decidedBy: string; reason?: string }
+  ): Promise<KnowledgeDocument> {
+    const ledger = this.options.approvals;
+    if (!ledger) {
+      throw new FactoryError(
+        'missing_capability',
+        'knowledge approval needs the approval ledger (the OWF store)',
+        false,
+        { capability: 'approve', source: this.source }
+      );
+    }
+    const entry = (await this.visible(scope)).find(
+      e => e.doc.id === id && e.doc.version === version
+    );
+    if (!entry) throw new FactoryError('not_found', `no knowledge ${id}@${version} in this scope`);
+    if (entry.author && entry.author.toLowerCase() === by.decidedBy.trim().toLowerCase()) {
+      throw new FactoryError(
+        'policy_denied',
+        `${by.decidedBy} wrote ${id}@${version} and cannot ${decision === 'approved' ? 'approve' : 'reject'} it`
+      );
+    }
+    if (entry.doc.status === 'expired') {
+      throw new FactoryError(
+        'invalid_transition',
+        `${id}@${version} has expired; publish a new version instead`
+      );
+    }
+    await ledger.record({
+      knowledgeId: id,
+      version,
+      contentHash: entry.doc.contentHash,
+      decision,
+      decidedBy: by.decidedBy,
+      ...(by.reason ? { reason: by.reason } : {}),
+    });
+    return this.get(scope, id, version);
+  }
+
+  /**
+   * Every mandatory policy `scope` must follow: the newest approved version of
+   * each, workspace policies first, then the project's, by id. Unapproved
+   * policies are not policy yet and are left out. Refuses with
+   * `source_unavailable` when a policy file cannot be read or a policy's newest
+   * approved version has expired, so no context is built without it.
+   */
+  async mandatoryPolicies(scope: Scope): Promise<KnowledgeDocument[]> {
+    const entries = (await this.visible(scope)).filter(e => e.mandatory);
+    if (this.policyIssues.length > 0) {
+      throw new FactoryError(
+        'source_unavailable',
+        `a mandatory policy cannot be read: ${this.policyIssues.join('; ')}`,
+        false,
+        { problems: [...this.policyIssues] }
+      );
+    }
+    const byId = new Map<string, Entry[]>();
+    for (const e of entries) byId.set(e.doc.id, [...(byId.get(e.doc.id) ?? []), e]);
+    const out: Entry[] = [];
+    for (const [id, versions] of byId) {
+      versions.sort((a, b) => compareVersions(b.doc.version, a.doc.version));
+      const current = versions.find(e => e.doc.status === 'approved' || e.doc.status === 'expired');
+      if (!current) continue;
+      if (current.doc.status === 'expired') {
+        throw new FactoryError(
+          'source_unavailable',
+          `mandatory policy ${id}@${current.doc.version} expired on ${current.expires}; approve a current version`,
+          false,
+          { policy: id, version: current.doc.version }
+        );
+      }
+      out.push(current);
+    }
+    return out
+      .sort(
+        (a, b) =>
+          Number(a.projectId !== undefined) - Number(b.projectId !== undefined) ||
+          a.doc.id.localeCompare(b.doc.id)
+      )
       .map(e => structuredClone(e.doc));
   }
 

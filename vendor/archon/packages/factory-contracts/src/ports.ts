@@ -157,6 +157,23 @@ export const knowledgeFiltersSchema = z.strictObject({
 });
 export type KnowledgeFilters = z.input<typeof knowledgeFiltersSchema>;
 
+/** Where a knowledge document came from and who stands behind it. */
+export interface KnowledgeProvenance {
+  author?: string;
+  /**
+   * How the status was established: `recorded` (a human decision recorded
+   * against this exact content), `source` (the authoritative source itself says
+   * so, e.g. an owner-curated file) or `none` (no approval at all).
+   */
+  approval: 'recorded' | 'source' | 'none';
+  decidedBy?: string;
+  decidedAt?: string;
+  reason?: string;
+  expires?: string;
+  /** Mandatory policy: read in full, verbatim, into every context. */
+  mandatory: boolean;
+}
+
 export interface KnowledgeDocument {
   id: string;
   version: string;
@@ -167,6 +184,7 @@ export interface KnowledgeDocument {
   sourceRef: string;
   status: 'proposed' | 'approved' | 'rejected' | 'expired';
   contentHash: string;
+  provenance?: KnowledgeProvenance;
 }
 
 export interface KnowledgeHit {

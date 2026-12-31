@@ -23,3 +23,4 @@ export * from './repair-loop';
 export * from './design-guidance';
 export * from './final-evidence';
 export * from './environment-policy';
+export * from './workflow-definition';

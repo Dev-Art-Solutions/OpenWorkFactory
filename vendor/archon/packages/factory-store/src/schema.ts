@@ -445,6 +445,15 @@ export const RUN_SLOT_STEP: SchemaStep = {
   ],
 };
 
+/** The fair queue counts each project's recent run starts. */
+export const SCHEDULER_INDEX_STEP: SchemaStep = {
+  id: '0009_scheduler_indexes',
+  statements: [
+    `CREATE INDEX IF NOT EXISTS owf_task_runs_by_project_start
+      ON owf_task_runs (workspace_id, project_id, started_at)`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -455,6 +464,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   DELIVERY_STEP,
   INTAKE_STEP,
   RUN_SLOT_STEP,
+  SCHEDULER_INDEX_STEP,
 ];
 
 export const OWF_TABLES = [

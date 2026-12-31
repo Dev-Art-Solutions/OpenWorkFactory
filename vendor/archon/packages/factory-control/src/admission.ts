@@ -37,6 +37,8 @@ export interface ConflictPolicy {
 
 export interface AdmissionOptions extends ClaimServiceOptions {
   conflicts?: ConflictPolicy;
+  /** Active runs across the whole workspace (slot key `global`). Default: no limit. */
+  maxActiveRuns?: number;
 }
 
 export interface StartRequest {
@@ -70,6 +72,7 @@ export interface RunAdmission {
   activeSlots(slotKey?: string): Promise<SlotHold[]>;
 }
 
+export const GLOBAL_SLOT_KEY = 'global';
 export const projectSlotKey = (projectId: string): string => `project:${projectId}`;
 export const repoConflictKey = (repositoryRef: string): string => `repo:${repositoryRef}`;
 
@@ -100,6 +103,10 @@ export function runAdmission(
   for (const [key, limit] of Object.entries(policy.limits ?? {})) {
     positiveLimit(limit, `conflicts.limits["${key}"]`);
   }
+  const maxActiveRuns =
+    options.maxActiveRuns === undefined
+      ? undefined
+      : positiveLimit(options.maxActiveRuns, 'maxActiveRuns');
   const keysOf = policy.keys ?? ((project: Project) => project.repositoryRefs.map(repoConflictKey));
   const limitOf = (key: string): number =>
     policy.limits && Object.hasOwn(policy.limits, key)
@@ -162,6 +169,7 @@ export function runAdmission(
         });
 
         const wanted: { key: string; limit: number }[] = [
+          ...(maxActiveRuns === undefined ? [] : [{ key: GLOBAL_SLOT_KEY, limit: maxActiveRuns }]),
           { key: projectSlotKey(project.id), limit: project.maxActiveTasks },
           ...[...new Set(keysOf(project, current.task))].map(key => ({ key, limit: limitOf(key) })),
         ];

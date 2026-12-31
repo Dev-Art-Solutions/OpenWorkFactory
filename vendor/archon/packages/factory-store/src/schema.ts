@@ -378,6 +378,48 @@ export const DELIVERY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Durable intake: one cursor per source and scope, committed in the same
+ * transaction as the rows of the page it follows; an inbox row per source event so
+ * a page read again changes nothing; and the workflow each ingested task maps to.
+ */
+export const INTAKE_STEP: SchemaStep = {
+  id: '0007_intake',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_intake_cursors (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      source TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      cursor TEXT,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, source, scope_key)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_inbox (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      source TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      task_id TEXT,
+      outcome TEXT NOT NULL CHECK (outcome IN ('created', 'updated', 'unchanged', 'deferred', 'rejected')),
+      detail TEXT NOT NULL DEFAULT '{}',
+      received_at TEXT NOT NULL,
+      UNIQUE (workspace_id, source, event_key)
+    )`,
+    `CREATE INDEX IF NOT EXISTS owf_inbox_by_outcome ON owf_inbox (workspace_id, outcome)`,
+    `CREATE TABLE IF NOT EXISTS owf_task_workflows (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      task_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      workflow TEXT NOT NULL,
+      workflow_version TEXT NOT NULL,
+      mapped_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, task_id)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -386,6 +428,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   IDEMPOTENCY_STEP,
   KNOWLEDGE_APPROVAL_STEP,
   DELIVERY_STEP,
+  INTAKE_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -410,4 +453,7 @@ export const OWF_TABLES = [
   'owf_delivery_approvals',
   'owf_deliveries',
   'owf_notifications',
+  'owf_intake_cursors',
+  'owf_inbox',
+  'owf_task_workflows',
 ] as const;

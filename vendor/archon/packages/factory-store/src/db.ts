@@ -15,3 +15,13 @@ export interface FactoryDb {
   withTransaction<T>(fn: (query: FactoryQuery) => Promise<T>): Promise<T>;
   readonly dialect: 'postgres' | 'sqlite';
 }
+
+/**
+ * A `FactoryDb` bound to an open transaction's `query`, so repositories can run
+ * inside a caller's transaction: their reads see its writes, and their own
+ * `withTransaction` joins it instead of opening another. There are no savepoints:
+ * a throw that escapes rolls back the caller's whole transaction.
+ */
+export function transactionDb(query: FactoryQuery, dialect: FactoryDb['dialect']): FactoryDb {
+  return { query, dialect, withTransaction: fn => fn(query) };
+}

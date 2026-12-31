@@ -26,3 +26,4 @@ export * from './environment-policy';
 export * from './workflow-definition';
 export * from './research-evidence';
 export * from './research-report';
+export * from './content-workflow';

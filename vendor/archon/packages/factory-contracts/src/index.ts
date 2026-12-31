@@ -20,3 +20,4 @@ export * from './infra-ports';
 export * from './deployment';
 export * from './workflow';
 export * from './research';
+export * from './content';

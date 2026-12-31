@@ -36,3 +36,4 @@ export * from './merge-queue';
 export * from './deployment';
 export * from './deployment-control';
 export * from './post-deploy';
+export * from './restricted-publish';

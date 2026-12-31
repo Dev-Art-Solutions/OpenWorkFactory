@@ -939,6 +939,51 @@ export const POST_DEPLOY_STEP: SchemaStep = {
   ],
 };
 
+/**
+ * Restricted external publishing (P10-03): an approver's approval of exact content (its
+ * sha256) for one channel and target under one publish policy version, and each
+ * publication, written `starting` before the channel is called so a lost answer is retried
+ * under the same key and never published twice.
+ */
+export const PUBLICATION_STEP: SchemaStep = {
+  id: '0024_publications',
+  statements: [
+    `CREATE TABLE IF NOT EXISTS owf_publish_approvals (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      target TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      digest TEXT NOT NULL CHECK (length(digest) = 64),
+      policy_id TEXT NOT NULL,
+      policy_version INTEGER NOT NULL,
+      approver TEXT NOT NULL,
+      approved_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id),
+      UNIQUE (workspace_id, task_id, channel, target, digest)
+    )`,
+    `CREATE TABLE IF NOT EXISTS owf_publications (
+      workspace_id TEXT NOT NULL REFERENCES owf_workspaces(id),
+      id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      target TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      digest TEXT NOT NULL CHECK (length(digest) = 64),
+      approval_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('starting', 'published')),
+      external_id TEXT,
+      location TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, id),
+      UNIQUE (workspace_id, idempotency_key)
+    )`,
+  ],
+};
+
 /** Every step, in order. Append only. */
 export const SCHEMA_STEPS: readonly SchemaStep[] = [
   PROJECT_TASK_STEP,
@@ -964,6 +1009,7 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   MERGE_QUEUE_STEP,
   DEPLOYMENT_STEP,
   POST_DEPLOY_STEP,
+  PUBLICATION_STEP,
 ];
 
 export const OWF_TABLES = [
@@ -1015,4 +1061,6 @@ export const OWF_TABLES = [
   'owf_deploy_verifications',
   'owf_incidents',
   'owf_environment_pauses',
+  'owf_publish_approvals',
+  'owf_publications',
 ] as const;

@@ -3,6 +3,7 @@ import {
   type EditorialReview,
   FactoryError,
   type ResearchReport,
+  type ResearchSource,
   canonicalJson,
   editorialReviewSchema,
   researchAnalysisSchema,
@@ -264,6 +265,12 @@ export function checkCorrections(
   return problems;
 }
 
+/** One numbered entry of a Sources list: locator, dates and the snapshot read. */
+export function sourceLine(n: number, s: ResearchSource): string {
+  const date = s.publishedAt ? `published ${s.publishedAt}` : 'undated';
+  return `${n}. ${s.title}: ${s.locator} (${date}; retrieved ${s.retrievedAt.slice(0, 10)}; snapshot sha256 ${s.snapshotSha256.slice(0, 12)})`;
+}
+
 /**
  * The delivered document: the approved report as Markdown, with numbered citations to its
  * sources (by first use), each source's dates and snapshot, and the uncertainty and
@@ -325,11 +332,7 @@ export function renderCitedReport(reportInput: unknown, notesInput: unknown): st
   lines.push('## Sources', '');
   for (const [sourceId, n] of [...numbers].sort((a, b) => a[1] - b[1])) {
     const s = sources.get(sourceId);
-    if (!s) continue;
-    const date = s.publishedAt ? `published ${s.publishedAt}` : 'undated';
-    lines.push(
-      `${n}. ${s.title}: ${s.locator} (${date}; retrieved ${s.retrievedAt.slice(0, 10)}; snapshot sha256 ${s.snapshotSha256.slice(0, 12)})`
-    );
+    if (s) lines.push(sourceLine(n, s));
   }
   lines.push(
     '',

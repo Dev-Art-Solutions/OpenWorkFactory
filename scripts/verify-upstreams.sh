@@ -148,7 +148,8 @@ while IFS=$'\t' read -r id path tree_sha license; do
   fi
 
   # --- current checkout --------------------------------------------------
-  tracked="$(git -C "$repo_root" ls-tree -r --name-only "$current_commit" -- "$path" | head -n1)"
+  # No `| head` here: under pipefail git would die of SIGPIPE (exit 141) on Linux.
+  tracked="$(git -C "$repo_root" ls-tree --name-only "$current_commit:$path" 2>/dev/null || true)"
   if [ -z "$tracked" ]; then
     fail "$id" "no tracked files under $path at $current"
     continue

@@ -10,6 +10,7 @@ export * from './error';
 export * from './evidence';
 export * from './agent';
 export * from './role';
+export * from './retrieval';
 export * from './references';
 export * from './transitions';
 export * from './ports';

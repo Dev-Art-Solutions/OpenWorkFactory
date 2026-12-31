@@ -4,6 +4,7 @@ import {
   FactoryError,
   type KnowledgeDocument,
   type KnowledgeProvider,
+  type RetrievalRanker,
   type Scope,
   canonicalJson,
   newId,
@@ -13,6 +14,7 @@ import {
   type StoredContextSnapshot,
   saveContextSnapshot,
 } from '@archon/factory-store';
+import { type RetrievalBudget, rankTexts, roleQueries } from './retrieval';
 import type { ResolvedRole } from './roles';
 
 /**
@@ -79,6 +81,16 @@ export interface ContextBundle {
   tokensUsed: number;
   sections: ContextSection[];
   omitted: OmittedItem[];
+  /** How knowledge was found and ordered (P06-02b); absent without a knowledge provider. */
+  retrieval?: {
+    queries: string[];
+    /** Admitted, non-mandatory documents the ranker ordered. */
+    candidates: number;
+    /** `lexical`, or the ranker whose order was used. */
+    ranker: string;
+    /** Why an offered ranker was not used. */
+    fallback?: string;
+  };
 }
 
 export interface ContextRequest {
@@ -100,7 +112,16 @@ export interface ContextRequest {
     };
     /** What to look for; defaults to the task title. */
     query?: string;
+    /** Candidates per query; lowers the role's `retrieval.maxCandidates`, never raises it. */
     limit?: number;
+    /** Lowers the role's `retrieval.maxQueries`. */
+    maxQueries?: RetrievalBudget['maxQueries'];
+    /**
+     * Optional: orders the admitted documents (InferHub rerank or embeddings).
+     * Without one, or when it fails, the lexical baseline orders them.
+     */
+    ranker?: RetrievalRanker;
+    rankerTimeoutMs?: number;
   };
   repository?: { sha: string; files: readonly { path: string; content: string }[] };
   tokenBudget: number;
@@ -156,6 +177,7 @@ export async function buildContextSnapshot(
   const sections: ContextSection[] = [];
   const optional: { section: ContextSection; rank: number }[] = [];
   const omitted: OmittedItem[] = [];
+  let retrieval: ContextBundle['retrieval'];
   const knowledgeVersions: ContextSnapshot['knowledgeVersions'] = [];
   const provenance: ContextSnapshot['provenance'] = [];
   const section = (s: Omit<ContextSection, 'sha256' | 'tokens'>): ContextSection => ({
@@ -189,19 +211,20 @@ export async function buildContextSnapshot(
     const { provider } = request.knowledge;
     const reads = new Set(request.role.role.knowledgeScopes);
     const seen = new Set<string>();
-    const take = (document: KnowledgeDocument, score: number, mandatory: boolean) => {
+    /** Records why a document cannot enter, if it cannot; true when it may. */
+    const admit = (document: KnowledgeDocument, mandatory: boolean): boolean => {
       const ref = `${provider.source}:${document.id}@${document.version}`;
-      if (seen.has(ref)) return;
+      if (seen.has(ref)) return false;
       seen.add(ref);
       const kind = scopeKind(document.scope, scope);
       if (!kind) {
         omitted.push({ ref, reason: 'cross_scope', detail: document.scope });
-        return;
+        return false;
       }
       const reason = refuse(document, now);
       if (reason) {
         omitted.push({ ref, reason });
-        return;
+        return false;
       }
       // Mandatory policy binds every role; otherwise the role must read this scope.
       if (!mandatory && !reads.has(kind)) {
@@ -210,8 +233,14 @@ export async function buildContextSnapshot(
           reason: 'role_scope',
           detail: `role ${request.role.role.id} does not read ${kind} knowledge`,
         });
-        return;
+        return false;
       }
+      return true;
+    };
+    /** Adds an admitted document: mandatory ones always, the rest by their ranked position. */
+    const place = (document: KnowledgeDocument, position: number, mandatory: boolean) => {
+      const ref = `${provider.source}:${document.id}@${document.version}`;
+      const kind = scopeKind(document.scope, scope);
       const s = section({
         kind: mandatory || kind === 'company' ? 'company' : 'project_knowledge',
         ref,
@@ -228,21 +257,50 @@ export async function buildContextSnapshot(
       });
       provenance.push({ ref, source: provider.source, fetchedAt: now });
       if (mandatory) sections.push(s);
-      else optional.push({ section: s, rank: (s.kind === 'company' ? 2 : 3) * 1000 - score });
+      else optional.push({ section: s, rank: (s.kind === 'company' ? 2 : 3) * 1000 + position });
     };
     for (const document of (await provider.mandatoryPolicies?.(scope)) ?? []) {
-      take(document, 0, true);
+      if (admit(document, true)) place(document, 0, true);
     }
-    const query = request.knowledge.query ?? task.title;
-    const hits = await provider
-      .search(scope, query, { approvedOnly: true, limit: request.knowledge.limit ?? 20 })
-      .catch((error: unknown) => {
-        // A query with no searchable words finds nothing; anything else is a real failure.
-        if (error instanceof FactoryError && error.code === 'validation_failed') return [];
-        throw error;
-      });
-    for (const { document, score } of hits)
-      take(document, score, document.provenance?.mandatory === true);
+    // Budgeted role queries: the role's own budget, lowered by the request if it asks.
+    const plan = roleQueries(request.role.role, request.knowledge.query ?? task.title, {
+      maxQueries: request.knowledge.maxQueries,
+      maxCandidates: request.knowledge.limit,
+    });
+    const candidates: KnowledgeDocument[] = [];
+    for (const query of plan.queries) {
+      const hits = await provider
+        .search(scope, query, { approvedOnly: true, limit: plan.maxCandidates })
+        .catch((error: unknown) => {
+          // A query with no searchable words finds nothing; anything else is a real failure.
+          if (error instanceof FactoryError && error.code === 'validation_failed') return [];
+          throw error;
+        });
+      for (const { document } of hits) {
+        const mandatory = document.provenance?.mandatory === true;
+        if (!admit(document, mandatory)) continue;
+        if (mandatory) place(document, 0, true);
+        else candidates.push(document);
+      }
+    }
+    // Only admitted documents reach a ranker; it reorders them and cannot add any.
+    const ranked = await rankTexts(
+      plan.rankQuery,
+      candidates.map(d => `${d.title}\n${d.body}`),
+      request.knowledge.ranker,
+      request.knowledge.rankerTimeoutMs === undefined
+        ? {}
+        : { timeoutMs: request.knowledge.rankerTimeoutMs }
+    );
+    ranked.order.forEach((index, position) => {
+      place(candidates[index] as KnowledgeDocument, position, false);
+    });
+    retrieval = {
+      queries: plan.queries,
+      candidates: candidates.length,
+      ranker: ranked.ranker,
+      ...(ranked.fallback ? { fallback: ranked.fallback } : {}),
+    };
   }
 
   // 4. Repository files at the pinned SHA.
@@ -389,6 +447,7 @@ export async function buildContextSnapshot(
     tokensUsed: used,
     sections,
     omitted,
+    ...(retrieval ? { retrieval } : {}),
   };
   const included = new Set(sections.map(s => s.ref));
   const snapshot: ContextSnapshot = {

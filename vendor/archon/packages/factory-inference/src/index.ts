@@ -3,6 +3,7 @@ export * from './deadline';
 export * from './executor';
 export * from './gateway';
 export * from './inferhub';
+export * from './inferhub-retrieval';
 export * from './ollama';
 export * from './openai-client';
 export * from './openai-provider';

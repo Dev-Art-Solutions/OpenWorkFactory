@@ -76,6 +76,11 @@ describe('role registry', () => {
     await bad({ id: 'Developer!' });
     await bad({ maxInstances: 0 });
     await bad({ allowEverything: true }); // unknown fields are not ignored
+    // A retrieval budget is bounded: no zero queries, no unbounded candidates, no unknown keys.
+    await bad({ retrieval: { maxQueries: 0, maxCandidates: 10, focus: [] } });
+    await bad({ retrieval: { maxQueries: 2, maxCandidates: 1000, focus: [] } });
+    await bad({ retrieval: { maxQueries: 2, maxCandidates: 10, focus: [''] } });
+    await bad({ retrieval: { maxQueries: 2, maxCandidates: 10, focus: [], sources: ['web'] } });
     const unknownSkill = await bad({ skills: [{ id: 'implementation', version: 7 }] });
     expect(unknownSkill.message).toContain('implementation v7, which is not published');
     // A skill needing a tool the role's policies take away.

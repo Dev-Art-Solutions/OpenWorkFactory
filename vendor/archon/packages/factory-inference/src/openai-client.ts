@@ -87,6 +87,8 @@ export interface OpenAiCompatibleClient {
   listModels(signal?: AbortSignal): Promise<DiscoveredModel[]>;
   streamChat(request: ChatRequest): AsyncGenerator<ChatChunk>;
   chat(request: ChatRequest): Promise<ChatResult>;
+  /** A JSON POST under the endpoint (`/embeddings`, `/rerank`) with the profile's auth, limits and redaction. */
+  postJson(path: string, body: unknown, signal?: AbortSignal): Promise<unknown>;
 }
 
 /** `Retry-After` as milliseconds: delta-seconds or an HTTP date. */
@@ -405,6 +407,18 @@ export function openAiCompatibleClient(
                 : {}),
             },
           ];
+        });
+      } finally {
+        clear();
+      }
+    },
+    async postJson(path, body, signal) {
+      const { response, clear } = await send('POST', path, body, signal);
+      try {
+        return await response.json();
+      } catch {
+        throw new FactoryError('source_unavailable', `${id}: ${path} returned no JSON`, true, {
+          profile: id,
         });
       } finally {
         clear();

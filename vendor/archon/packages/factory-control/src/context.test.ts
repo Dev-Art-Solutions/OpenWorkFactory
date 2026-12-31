@@ -466,3 +466,186 @@ describe('context snapshots', () => {
     );
   });
 });
+
+const RETRY_FILES = {
+  ...FILES,
+  'web/retry-backoff.md': doc(
+    {
+      id: 'K-RETRY',
+      scope: 'project:web',
+      category: 'architecture',
+      version: 1,
+      status: 'approved',
+      title: 'Retry backoff',
+    },
+    'Failed payments retry with exponential backoff, at most three attempts.'
+  ),
+  'web/testing.md': doc(
+    {
+      id: 'K-TEST',
+      scope: 'project:web',
+      category: 'test',
+      version: 1,
+      status: 'approved',
+      title: 'Testing',
+    },
+    'Every regression gets a test; acceptance tests run on every merge request.'
+  ),
+};
+
+/** The provider's own hits plus documents it should never have returned. */
+function leaking(knowledge: KnowledgeProvider, extras: KnowledgeDocument[]): KnowledgeProvider {
+  return {
+    source: knowledge.source,
+    capabilities: () => knowledge.capabilities(),
+    search: async (scope, query, options) => [
+      ...(await knowledge.search(scope, query, options)),
+      ...extras.map(document => ({ score: 99, document })),
+    ],
+    get: (...args) => knowledge.get(...args),
+    propose: (...args) => knowledge.propose(...args),
+  };
+}
+
+const projectOrder = (bundle: ContextBundle) =>
+  bundle.sections.filter(s => s.kind === 'project_knowledge').map(s => s.ref);
+
+describe('context retrieval', () => {
+  test('a ranker reorders admitted knowledge only: other scopes and drafts never reach it', async () => {
+    const { shop, web, knowledge, build } = await setup(RETRY_FILES);
+    const lexical = await build();
+    expect(lexical.bundle.retrieval).toMatchObject({ ranker: 'lexical' });
+    expect(lexical.bundle.retrieval?.fallback).toBeUndefined();
+    const leakyDocs: KnowledgeDocument[] = [
+      {
+        id: 'K-SHOP',
+        version: '1',
+        scope: `project:${shop.id}`,
+        category: 'architecture',
+        title: 'Shop',
+        body: 'SHOP-ONLY credentials.',
+        sourceRef: 'x',
+        status: 'approved',
+        contentHash: 'c'.repeat(64),
+      },
+      {
+        id: 'K-DRAFT',
+        version: '1',
+        scope: `project:${web.id}`,
+        category: 'architecture',
+        title: 'Draft',
+        body: 'DRAFT-ONLY idea.',
+        sourceRef: 'x',
+        status: 'proposed',
+        contentHash: 'd'.repeat(64),
+      },
+    ];
+    const sent: string[] = [];
+    const prefer = (word: string) => ({
+      name: `prefers-${word}`,
+      verify: async () => ({ available: true as const }),
+      score: async (_query: string, texts: readonly string[]) => {
+        sent.push(...texts);
+        return texts.map(t => (t.includes(word) ? 1 : 0));
+      },
+    });
+    const provider = leaking(knowledge, leakyDocs);
+    const byBackoff = await build({ knowledge: { provider, ranker: prefer('backoff') } });
+    const byIdempotent = await build({ knowledge: { provider, ranker: prefer('idempotent') } });
+    expect(byBackoff.bundle.retrieval?.ranker).toBe('prefers-backoff');
+    expect(projectOrder(byBackoff.bundle)[0]).toBe('local-knowledge:K-RETRY@1');
+    expect(projectOrder(byIdempotent.bundle)[0]).toBe('local-knowledge:K-PAY@2');
+    // The same documents either way: a ranker changes the order, not the set.
+    expect([...projectOrder(byBackoff.bundle)].sort()).toEqual(
+      [...projectOrder(byIdempotent.bundle)].sort()
+    );
+    expect(sent.length).toBeGreaterThan(0);
+    for (const text of sent) {
+      expect(text).not.toContain('SHOP-ONLY');
+      expect(text).not.toContain('DRAFT-ONLY');
+      // Mandatory policy is never ranked: it is always in, verbatim.
+      expect(text).not.toContain('Secrets never enter the repository');
+    }
+    expect(byBackoff.bundle.omitted.map(o => o.reason)).toEqual(
+      expect.arrayContaining(['cross_scope', 'not_approved'])
+    );
+  });
+
+  test('local fallback: with the ranker down, failing or slow the context is the lexical one', async () => {
+    const { knowledge, build } = await setup(RETRY_FILES);
+    const lexical = await build();
+    const down = (reason: string) => ({
+      name: 'inferhub-rerank:bge',
+      verify: async () => ({ available: false as const, reason }),
+      score: async () => {
+        throw new Error('must not be called');
+      },
+    });
+    const slow = {
+      name: 'inferhub-rerank:bge',
+      verify: async () => ({ available: true as const }),
+      score: () => new Promise<number[]>(() => {}),
+    };
+    const wrong = {
+      name: 'inferhub-rerank:bge',
+      verify: async () => ({ available: true as const }),
+      score: async () => [1],
+    };
+    for (const [ranker, fallback] of [
+      [down('capability_missing'), 'inferhub-rerank:bge: capability_missing'],
+      [down('community_only'), 'inferhub-rerank:bge: community_only'],
+      [slow, 'inferhub-rerank:bge: timeout'],
+      [wrong, 'inferhub-rerank:bge: invalid_scores'],
+    ] as const) {
+      const built = await build({
+        knowledge: { provider: knowledge, ranker, rankerTimeoutMs: 50 },
+      });
+      expect(built.bundle.retrieval).toMatchObject({ ranker: 'lexical', fallback });
+      expect(refs(built.bundle)).toEqual(refs(lexical.bundle));
+    }
+  });
+
+  test('budgeted role queries: the role sets how many and how wide, a request only narrows', async () => {
+    const { registry, knowledge, build } = await setup(RETRY_FILES);
+    const calls: { query: string; limit?: number }[] = [];
+    const counting: KnowledgeProvider = {
+      ...leaking(knowledge, []),
+      search: (scope, query, options) => {
+        calls.push({ query, ...(options?.limit === undefined ? {} : { limit: options.limit }) });
+        return knowledge.search(scope, query, options);
+      },
+    };
+    const run = async (
+      extra: { maxQueries?: number; limit?: number },
+      role?: Awaited<ReturnType<typeof registry.resolve>>
+    ) => {
+      calls.length = 0;
+      const built = await build({
+        ...(role ? { role } : {}),
+        knowledge: { provider: counting, ...extra },
+      });
+      return { calls: [...calls], built };
+    };
+    const developer = await run({});
+    expect(developer.calls).toEqual([
+      { query: 'Retry failed payments', limit: 20 },
+      { query: 'Retry failed payments architecture conventions', limit: 20 },
+    ]);
+    expect(developer.built.bundle.retrieval?.queries).toEqual(developer.calls.map(c => c.query));
+    expect((await run({ maxQueries: 1, limit: 5 })).calls).toEqual([
+      { query: 'Retry failed payments', limit: 5 },
+    ]);
+    expect((await run({ maxQueries: 9, limit: 500 })).calls).toHaveLength(2);
+    expect((await run({ maxQueries: 9, limit: 500 })).calls[0]?.limit).toBe(20);
+    // QA looks for tests on its own: its focus query finds the testing notes.
+    const qa = await run({}, await registry.resolve('qa'));
+    expect(qa.calls.map(c => c.query)).toEqual([
+      'Retry failed payments',
+      'Retry failed payments tests regression acceptance',
+      'tests regression acceptance',
+    ]);
+    expect(qa.calls.every(c => c.limit === 15)).toBe(true);
+    expect(refs(qa.built.bundle)).toContain('local-knowledge:K-TEST@1');
+    expect(refs(developer.built.bundle)).not.toContain('local-knowledge:K-TEST@1');
+  });
+});

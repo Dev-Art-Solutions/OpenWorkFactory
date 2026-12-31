@@ -106,11 +106,31 @@ const BASE = {
 type RoleInput = Partial<RoleDefinition> &
   Pick<RoleDefinition, 'id' | 'name' | 'domain' | 'description' | 'allowedTools' | 'modelPolicy'>;
 
+/**
+ * Each default role's retrieval budget (P06-02b): queries per context,
+ * candidates per query, and the words it adds to the task's own query.
+ */
+const RETRIEVAL: Record<string, NonNullable<RoleDefinition['retrieval']>> = {
+  po: { maxQueries: 3, maxCandidates: 20, focus: ['requirements', 'acceptance', 'scope'] },
+  developer: { maxQueries: 2, maxCandidates: 20, focus: ['architecture', 'conventions'] },
+  pr_reviewer: { maxQueries: 2, maxCandidates: 15, focus: ['conventions', 'review', 'security'] },
+  qa: { maxQueries: 3, maxCandidates: 15, focus: ['tests', 'regression', 'acceptance'] },
+  designer: { maxQueries: 2, maxCandidates: 10, focus: ['design', 'accessibility', 'ux'] },
+  documentation: { maxQueries: 2, maxCandidates: 10, focus: ['documentation', 'glossary'] },
+  devops: { maxQueries: 2, maxCandidates: 10, focus: ['deployment', 'pipeline', 'infrastructure'] },
+  researcher: { maxQueries: 3, maxCandidates: 20, focus: ['sources', 'findings'] },
+  fact_checker: { maxQueries: 2, maxCandidates: 20, focus: ['sources', 'claims', 'evidence'] },
+  writer: { maxQueries: 2, maxCandidates: 10, focus: ['style', 'audience'] },
+  editor: { maxQueries: 2, maxCandidates: 10, focus: ['style', 'glossary'] },
+  analyst: { maxQueries: 2, maxCandidates: 15, focus: ['data', 'metrics'] },
+};
+
 const role = (input: RoleInput): RoleDefinition => ({
   ...BASE,
   instructionsRef: `pack:owf-roles/${input.domain}/${input.id}.md`,
   knowledgeScopes: ['project', 'company'],
   outputSchema: `schema:owf-roles/${input.id}.json`,
+  ...(RETRIEVAL[input.id] ? { retrieval: RETRIEVAL[input.id] } : {}),
   ...input,
 });
 

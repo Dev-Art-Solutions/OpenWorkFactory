@@ -130,6 +130,19 @@ export const roleDefinitionSchema = z
     /** Roles that must be different instances on the same task (a reviewer is not the developer). */
     independencePolicy: z.strictObject({ distinctFrom: z.array(definitionIdSchema) }),
     harnessRef: refSchema.optional(),
+    /**
+     * The role's retrieval budget (P06-02b): how many knowledge queries it may
+     * run per context, how many candidates each may return, and the words it
+     * adds to the task's own query (a QA role looks for tests and regressions).
+     * A request may lower these, never raise them. Absent: one query, 20 candidates.
+     */
+    retrieval: z
+      .strictObject({
+        maxQueries: z.number().int().min(1).max(5),
+        maxCandidates: z.number().int().min(1).max(100),
+        focus: z.array(z.string().trim().min(1).max(40)).max(8),
+      })
+      .optional(),
   })
   .superRefine((role, ctx) => {
     const issue = (message: string, path: (string | number)[]) =>

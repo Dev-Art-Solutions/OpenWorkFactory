@@ -44,7 +44,14 @@ export type Priority = z.infer<typeof prioritySchema>;
 export const taskTypeSchema = z.enum(['feature', 'bug', 'chore', 'research', 'content', 'epic']);
 export type TaskType = z.infer<typeof taskTypeSchema>;
 
-export const taskSourceTypeSchema = z.enum(['github', 'local', 'linear', 'jira', 'manual']);
+export const taskSourceTypeSchema = z.enum([
+  'github',
+  'local',
+  'linear',
+  'jira',
+  'manual',
+  'atelier',
+]);
 export type TaskSourceType = z.infer<typeof taskSourceTypeSchema>;
 
 export const taskSchema = z.strictObject({

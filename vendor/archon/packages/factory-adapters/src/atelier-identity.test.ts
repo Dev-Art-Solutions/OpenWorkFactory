@@ -8,7 +8,7 @@ import {
   type FakeAtelierOptions,
   FakeAtelierToolError,
   startFakeAtelier,
-} from './test/atelier-fake';
+} from './atelier-fake';
 
 const TOKEN = 'atp_test_secret_value_0123456789';
 const ORG = 'a'.repeat(24);
@@ -130,7 +130,8 @@ describe('connectAtelier — exclusive-owner mode', () => {
     });
     const error = await failure(connectAtelier(client, { organizationId: ORG, write: false }));
     expect(error.code).toBe('forbidden');
-    expect(error.details).toMatchObject({ missingScopes: ['mcp:read'] });
+    // Atelier itself refuses atelier_capabilities_get without mcp:read
+    expect(error.details).toMatchObject({ atelierCode: 'INSUFFICIENT_SCOPE' });
   });
 
   test('a token with admin, secrets or spend reach is refused rather than used', async () => {
@@ -339,11 +340,33 @@ describe('AtelierMcpClient', () => {
     expect(invalid.details).toMatchObject({ atelierCode: 'VALIDATION_ERROR' });
   });
 
-  test('a tool the token cannot see is a JSON-RPC error, not a success', async () => {
+  test('a tool the role cannot reach is forbidden, and a missing scope too', async () => {
     const client = start({ tools: ['atelier_capabilities_get'] });
     const error = await failure(client.callTool('atelier_tasks_get', { id: ORG }));
-    expect(error.code).toBe('source_unavailable');
-    expect(error.details).toMatchObject({ rpcCode: -32602 });
+    expect(error.code).toBe('forbidden');
+    expect(error.details).toMatchObject({
+      atelierCode: 'FORBIDDEN',
+      requestId: expect.any(String),
+    });
+    await fake?.stop();
+    const readOnly = start({
+      identity: {
+        userId: USER,
+        organizationId: ORG,
+        roleSlug: 'viewer',
+        clientId: 'owf',
+        scopes: ['mcp:read'],
+      },
+    });
+    const scope = await failure(
+      readOnly.callTool('atelier_tasks_update', {
+        id: ORG,
+        expectedUpdatedAt: '2026-01-01T00:00:00Z',
+        patch: {},
+      })
+    );
+    expect(scope.code).toBe('forbidden');
+    expect(scope.details).toMatchObject({ atelierCode: 'INSUFFICIENT_SCOPE' });
   });
 
   test('an unreachable endpoint is source_unavailable and retryable', async () => {

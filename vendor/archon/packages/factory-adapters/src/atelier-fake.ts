@@ -2,12 +2,13 @@
  * An in-process stand-in for Atelier's MCP server, built from the contract
  * fixture. It answers stateless JSON-RPC `tools/call` POSTs the way Atelier's
  * server does: bearer auth (401 `unauthorized` / `invalid_token`), tool results
- * as `structuredContent`, tool errors as `isError` with `structuredContent.error`,
- * a tool missing from the fixture as a JSON-RPC error, and required arguments
- * checked against the fixture's input schema. It is a fixture, not Atelier:
+ * as `structuredContent`, tool errors as `isError` with `structuredContent.error`
+ * (INSUFFICIENT_SCOPE, then FORBIDDEN for a tool the role cannot reach), a tool
+ * missing from the fixture as a JSON-RPC error, and required arguments checked
+ * against the fixture's input schema. It is a fixture, not Atelier:
  * behaviour beyond the recorded contract belongs to the handlers a test passes.
  */
-import contract from './fixtures/atelier-mcp-contract.json';
+import contract from './test/fixtures/atelier-mcp-contract.json';
 
 export interface FakeAtelierIdentity {
   userId: string;
@@ -59,6 +60,8 @@ export interface FakeAtelier {
   /** Next N requests answer 429 with Retry-After. */
   rateLimit(count: number, retryAfterSeconds?: number): void;
   setToken(token: string): void;
+  /** While true, every request fails at the connection (the socket is closed). */
+  setOffline(offline: boolean): void;
   setIdentity(identity: Partial<FakeAtelierIdentity>): void;
   stop(): Promise<void>;
 }
@@ -68,6 +71,7 @@ export function startFakeAtelier(options: FakeAtelierOptions): FakeAtelier {
   const identity = { ...options.identity };
   const calls: FakeAtelierCall[] = [];
   let limited = 0;
+  let offline = false;
   let retryAfter = 60;
 
   const reachable = () =>
@@ -103,6 +107,7 @@ export function startFakeAtelier(options: FakeAtelierOptions): FakeAtelier {
     port: 0,
     hostname: '127.0.0.1',
     async fetch(request) {
+      if (offline) return new Response(null, { status: 503 });
       if (limited > 0) {
         limited--;
         return json(429, { error: 'rate_limited' }, { 'retry-after': String(retryAfter) });
@@ -129,7 +134,7 @@ export function startFakeAtelier(options: FakeAtelierOptions): FakeAtelier {
       calls.push({ name, args, authorization });
 
       const tool = FIXTURE.get(name);
-      if (!tool || !reachable().includes(name)) {
+      if (!tool) {
         return json(200, {
           jsonrpc: '2.0',
           id,
@@ -143,9 +148,22 @@ export function startFakeAtelier(options: FakeAtelierOptions): FakeAtelier {
           result: {
             isError: true,
             content: [{ type: 'text', text: `${code}: ${text}` }],
-            structuredContent: { error: { code, message: text } },
+            structuredContent: { error: { code, message: text, requestId: `req-${calls.length}` } },
           },
         });
+      // Atelier checks scopes, then whether the role, plan and features reach the tool.
+      if (!tool.oauthScopes.every(scope => identity.scopes.includes(scope))) {
+        return toolError(
+          'INSUFFICIENT_SCOPE',
+          `This action requires: ${tool.oauthScopes.join(' ')}.`
+        );
+      }
+      if (!reachable().includes(name)) {
+        return toolError(
+          'FORBIDDEN',
+          'This capability is not available to the current role, plan, feature set or resource policy.'
+        );
+      }
       for (const field of tool.inputSchema.required ?? []) {
         if (args[field] === undefined)
           return toolError('VALIDATION_ERROR', `${field} is required.`);
@@ -190,11 +208,126 @@ export function startFakeAtelier(options: FakeAtelierOptions): FakeAtelier {
     setToken(value) {
       token = value;
     },
+    setOffline(value) {
+      offline = value;
+    },
     setIdentity(patch) {
       Object.assign(identity, patch);
     },
     async stop() {
       await server.stop(true);
+    },
+  };
+}
+
+// ------------------------------------------------------------------ data model
+
+export interface FakeAtelierProject {
+  _id: string;
+  name: string;
+  orgId: string;
+  taskStatuses: { key: string; label: string; order: number }[];
+}
+
+export interface FakeAtelierTask {
+  _id: string;
+  orgId: string;
+  projectId: string;
+  title: string;
+  description?: string;
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  status: string;
+  blockedByTaskIds?: string[];
+  checklist?: { id: string; title: string; completed: boolean }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A 24-hex id that sorts with `n`, like a document id created n-th. */
+export function fakeAtelierId(n: number): string {
+  return n.toString(16).padStart(24, '0');
+}
+
+export const FAKE_ATELIER_STATUSES = [
+  { key: 'todo', label: 'To do', order: 0 },
+  { key: 'in_progress', label: 'In progress', order: 1 },
+  { key: 'review', label: 'Review', order: 2 },
+  { key: 'shipped', label: 'Shipped', order: 3 },
+];
+
+/** Task fields `tasks_list` returns (Atelier's read-domain projection, fixture commit). */
+const TASK_LIST_FIELDS = [
+  '_id',
+  'projectId',
+  'title',
+  'description',
+  'assigneeId',
+  'dueDate',
+  'priority',
+  'status',
+  'order',
+  'orgId',
+  'createdAt',
+  'updatedAt',
+] as const;
+const PROJECT_LIST_FIELDS = [
+  '_id',
+  'name',
+  'orgId',
+  'taskStatuses',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+function pick<T extends object>(value: T, fields: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => fields.includes(key))
+  ) as Record<string, unknown>;
+}
+
+/**
+ * Projects and tasks served the way Atelier's read domains serve them: newest
+ * first by id, `limit` 1–100 (default 25), the cursor is the last id of a page,
+ * `nextCursor` only when more remain, list items carry only the projected fields.
+ */
+export function fakeAtelierWorld(
+  projects: FakeAtelierProject[],
+  tasks: FakeAtelierTask[]
+): {
+  projects: FakeAtelierProject[];
+  tasks: FakeAtelierTask[];
+  handlers: Record<string, FakeToolHandler>;
+} {
+  const page = <T extends { _id: string }>(
+    rows: T[],
+    args: Record<string, unknown>,
+    fields: readonly string[]
+  ) => {
+    const limit = Math.max(1, Math.min(100, Number(args.limit ?? 25)));
+    const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+    if (cursor !== undefined && !/^[a-f0-9]{24}$/.test(cursor)) {
+      throw new FakeAtelierToolError('VALIDATION_ERROR', 'Invalid cursor.');
+    }
+    const sorted = [...rows]
+      .filter(row => cursor === undefined || row._id < cursor)
+      .sort((a, b) => (a._id < b._id ? 1 : -1));
+    const items = sorted.slice(0, limit);
+    return {
+      items: items.map(row => pick(row, fields)),
+      ...(sorted.length > limit ? { nextCursor: items.at(-1)?._id } : {}),
+    };
+  };
+  return {
+    projects,
+    tasks,
+    handlers: {
+      atelier_projects_list: args => page(projects, args, PROJECT_LIST_FIELDS),
+      atelier_tasks_list: args => page(tasks, args, TASK_LIST_FIELDS),
+      atelier_tasks_get: args => {
+        const task = tasks.find(t => t._id === args.id);
+        if (!task) throw new FakeAtelierToolError('NOT_FOUND', 'Task not found.');
+        return structuredClone(task);
+      },
     },
   };
 }

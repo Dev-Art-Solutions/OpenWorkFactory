@@ -1,0 +1,90 @@
+name: ci
+
+# Baseline CI: pinned Bun, frozen Archon install, OpenWorkFactory checks and the
+# upstream Archon checks. No secrets, read-only token, no deploy.
+on:
+  push:
+    branches: [main, 'owf/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCHON_TELEMETRY_DISABLED: '1'
+
+jobs:
+  owf:
+    name: OpenWorkFactory checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # verify-upstreams reads the import baseline commit
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Git identity for test fixtures
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+      - name: Verify pinned upstream snapshots
+        run: bash scripts/verify-upstreams.sh
+      - name: verify-upstreams tests
+        run: bash scripts/tests/verify-upstreams.test.sh
+      - name: Spec Kit pin check tests
+        run: bash scripts/tests/check-spec-kit.test.sh
+      - name: Install pinned Archon dependencies (frozen lockfile)
+        run: bash scripts/bootstrap-archon.sh
+      - name: Factory pack loads
+        run: bash scripts/tests/factory-pack.test.sh
+      - name: Durable workflow smoke (fake provider, pause/resume, shell)
+        run: bash scripts/tests/smoke-durable-workflow.test.sh
+
+  upstream:
+    name: Upstream Archon baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Git identity for test fixtures
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+      - name: Install pinned Archon dependencies (frozen lockfile)
+        run: bash scripts/bootstrap-archon.sh
+      - name: Archon checks, one step at a time
+        # Fails only on a failure not listed in the known-failures file; every
+        # known failure is still printed and listed in the job summary.
+        run: |
+          set -o pipefail
+          bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt \
+            vendor/archon "$RUNNER_TEMP/archon-baseline" | tee "$RUNNER_TEMP/baseline.txt"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Upstream Archon baseline'
+            echo '```'
+            cat "$RUNNER_TEMP/baseline.txt" 2>/dev/null || echo 'baseline did not run'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload step logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archon-baseline-logs
+          path: ${{ runner.temp }}/archon-baseline
+          retention-days: 7

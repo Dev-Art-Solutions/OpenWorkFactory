@@ -547,6 +547,47 @@ describe('owf factory commands on a temporary SQLite home', () => {
     expect((await owf(dir, 'delivery', 'deliver', id, '--digest', digest)).code).toBe(2);
   });
 
+  test('board evidence: current approval enables deliver, a changed artifact disables it; width wraps', async () => {
+    const dir = await home();
+    await owf(dir, 'init');
+    await owf(dir, 'project', 'create', '--name', 'web');
+    await owf(dir, 'task', 'create', '--project', 'web', '--title', 'Docs', '--ready');
+    const id = (await owf(dir, 'task', 'list', '--project', 'web', '--json')).json()[0]
+      .externalId as string;
+    const none = await owf(dir, 'board', 'evidence', id);
+    expect(none.out).toContain('  deliver: disabled; no approval yet');
+    expect(none.out).toContain(
+      'Inference: 0 steps; 0 input tokens; 0 output tokens; cost not reported'
+    );
+
+    await owf(dir, 'task', 'claim', id, '--owner', 'me');
+    const spec = join(dir, 'spec.md');
+    writeFileSync(spec, '# spec\n');
+    await owf(dir, 'task', 'attach', id, spec);
+    const { digest } = (await owf(dir, 'delivery', 'manifest', id, '--json')).json();
+    await owf(dir, 'delivery', 'approve', id, '--digest', digest, '--by', 'owner');
+    const current = await owf(dir, 'board', 'evidence', id, '--width', '200');
+    expect(current.code).toBe(0);
+    expect(
+      current.out.some(l => l.startsWith(`  Approval (delivery): current; revision ${digest}`))
+    ).toBe(true);
+    expect(current.out).toContain(
+      `  deliver: enabled; approved on ${digest.slice(0, 12)} by owner`
+    );
+
+    writeFileSync(spec, '# spec v2\n');
+    await owf(dir, 'task', 'attach', id, spec);
+    const stale = await owf(dir, 'board', 'evidence', id, '--json');
+    const deliver = stale.json().actions.find((a: { action: string }) => a.action === 'deliver');
+    expect(deliver.enabled).toBe(false);
+    expect(deliver.reason).toStartWith('disabled: the approval is stale');
+    const narrow = await owf(dir, 'board', 'evidence', id, '--width', '40');
+    expect(narrow.out.every(l => l.length <= 40)).toBe(true);
+    expect(narrow.out.some(l => l.startsWith('    '))).toBe(true);
+    expect((await owf(dir, 'board', 'evidence', id, '--width', '0')).code).toBe(2);
+    expect((await owf(dir, 'board', 'evidence', 'nope')).code).toBe(1);
+  });
+
   test('speckit: discover, import twice, draft refused, CLI status without the CLI', async () => {
     const dir = await home();
     await owf(dir, 'init');

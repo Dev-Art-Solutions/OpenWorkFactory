@@ -25,6 +25,7 @@ import {
   decisionInbox,
   dispatch,
   dispatchRefinement,
+  evidenceView,
   installRoleDefaults,
   operationsBoard,
   packRegistry,
@@ -32,6 +33,7 @@ import {
   reconcile,
   recordWorkflowMappings,
   renderBoard,
+  renderEvidence,
   renderTaskDetail,
   retryTask,
   roleRegistry,
@@ -159,6 +161,8 @@ const USAGE = `Usage: owf <command> [options] [--json]
   owf scheduler reconcile [--max-attempts 3]
   owf board [--project <name>] [--all]               projects and tasks by stage (--all adds done)
   owf board task <externalId>                         runs, blockers and the controls that apply now
+  owf board evidence <externalId> [--width <cols>]    approvals on exact revisions (stale ones disable the action),
+                       gates, inference and cost, deployments, knowledge and harness versions
   owf inbox list [--project <name>]
   owf inbox answer <groupId> --answer <a> --revision <n>    (answered as the local OS user)
   owf workpack templates                                  starter packs (research-report, content, data, custom)
@@ -313,6 +317,7 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         capability: { type: 'string', multiple: true },
         out: { type: 'string' },
         role: { type: 'string' },
+        width: { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -1212,8 +1217,38 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         print(renderTaskDetail(detail), detail);
         return 0;
       }
+      if (sub === 'evidence') {
+        const found = await taskByExternal(arg);
+        let deliveryDigest: string | undefined;
+        try {
+          const store = await LocalArtifactStore.open(join(env.home, 'artifacts'), {
+            maxBytes: 100 * 1024 * 1024,
+          });
+          const adapter = new LocalDeliveryAdapter(env.db, workspaceId, {
+            store,
+            notifier: new LocalNotificationAdapter(env.db, workspaceId, { clock: env.clock }),
+            clock: env.clock,
+          });
+          deliveryDigest = (await adapter.manifest(found.task.id)).digest;
+        } catch (error) {
+          // Nothing deliverable yet: there is no current digest to compare approvals with.
+          if (!(error instanceof FactoryError)) throw error;
+        }
+        const view = await evidenceView(env.db, workspaceId).forTask(
+          found.task.id,
+          deliveryDigest ? { deliveryDigest } : {}
+        );
+        const width =
+          values.width !== undefined
+            ? positiveInt(values, 'width')
+            : (process.stdout.columns ?? 100);
+        print(renderEvidence(view, { width }), view);
+        return 0;
+      }
       if (sub !== undefined)
-        throw new UsageError('board [--project <name>] [--all] | board task <externalId>');
+        throw new UsageError(
+          'board [--project <name>] [--all] | board task <externalId> | board evidence <externalId>'
+        );
       const p = values.project ? await projectByName(values.project as string) : undefined;
       const view = await board.board({
         ...(p ? { projectId: p.id } : {}),

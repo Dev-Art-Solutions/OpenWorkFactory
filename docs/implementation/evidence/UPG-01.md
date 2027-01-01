@@ -1,6 +1,6 @@
 # UPG-01 — execution evidence: Archon pinned to `dev` 8e8441f, Bun 1.5.0
 
-- **Status:** PASS (CI result below).
+- **Status:** PASS. Local checks, and CI run 53208809593 with both jobs green.
 - **Why:** owner order 2027-01-01: "обнови upstream-а, за да изчистим уязвимостите", and after being told that the fix exists only on Archon `dev`, which is unreleased, and needs Bun 1.5.0: "да, закрепи dev и мини на Bun 1.5.0". The plan prefers a released commit (`reference/02-upstreams.md`). This pin is an owner exception to that rule. Move it to the next Archon release.
 - **Branch / tested commit SHA:** integration branch `owf/archon-dev-8e8441f`, fast-forwarded to `main`.
 - **Changed behavior:**
@@ -75,7 +75,11 @@ Before the fix, the trial clone showed two extra failures: P07-GATE and the fixt
 
 The local `bun run test --plan scripts` passes, 997 pass and 0 fail, because the Linux-only cases skip on Windows.
 
-**Second run:** recorded below, after the fixes.
+**Second run: 53208809593, on `f18da0b`, after the fixes.** OpenWorkFactory checks: success. Upstream Archon baseline: success.
+
+- `validate:postgres-tests` ran against the Postgres service: 246 s, exit 0.
+- The remaining failures are the 5 known steps listed above. `test:scripts` now fails only on the two tests that need Caddy/Compose and `psql`.
+- No failure outside the known list.
 
 ## Remaining
 

@@ -1,5 +1,5 @@
 import { FactoryError, LEASED_TASK_STATUSES, newId } from '@archon/factory-contracts';
-import type { FactoryDb, FactoryQuery } from './db';
+import { type FactoryDb, type FactoryQuery, isUniqueViolation } from './db';
 import { appendEvent } from './events';
 
 /**
@@ -66,6 +66,21 @@ export interface ClaimService {
 
 export const taskLeaseKey = (taskId: string): string => `task:${taskId}`;
 
+/**
+ * Run `work`; a unique-key violation from a concurrent writer becomes a retryable
+ * `conflict` naming `what`. Only for writes whose keys are the arbiter of the race.
+ */
+export async function concurrentConflict<T>(what: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    throw new FactoryError('conflict', `a concurrent worker took ${what} first; try again`, true, {
+      concurrent: true,
+    });
+  }
+}
+
 export interface LeaseRow {
   lease_key: string;
   owner: string | null;
@@ -126,168 +141,175 @@ export function claimService(
       if (!Number.isInteger(request.leaseMs) || request.leaseMs <= 0) {
         throw new FactoryError('validation_failed', 'leaseMs must be a positive integer');
       }
-      return db.withTransaction(async query => {
-        const now = at();
-        const { rows } = await query<{
-          project_id: string;
-          status: string;
-          version: number;
-          generation: number;
-        }>(
-          'SELECT project_id, status, version, generation FROM owf_tasks WHERE workspace_id = $1 AND id = $2',
-          [workspaceId, request.taskId]
-        );
-        const task = rows[0];
-        if (!task) {
-          throw new FactoryError('not_found', `task ${request.taskId} not found in this workspace`);
-        }
-        if (task.status !== 'READY') {
-          throw new FactoryError(
-            'invalid_transition',
-            `task ${request.taskId} is ${task.status}, not READY`,
-            false,
-            {
-              status: task.status,
-            }
+      // Another worker claiming the same task at the same moment inserts the same lease
+      // key: the key decides, and the loser gets a retryable conflict, not a driver error.
+      return concurrentConflict(`task ${request.taskId}`, () =>
+        db.withTransaction(async query => {
+          const now = at();
+          const { rows } = await query<{
+            project_id: string;
+            status: string;
+            version: number;
+            generation: number;
+          }>(
+            'SELECT project_id, status, version, generation FROM owf_tasks WHERE workspace_id = $1 AND id = $2',
+            [workspaceId, request.taskId]
           );
-        }
-        if (task.version !== request.expectedVersion) {
-          throw new FactoryError(
-            'version_conflict',
-            `task ${request.taskId} is at version ${task.version}, not ${request.expectedVersion}`,
-            true,
-            { currentVersion: task.version, expectedVersion: request.expectedVersion }
-          );
-        }
-        const blocking = await query<{ id: string; status: string }>(
-          `SELECT t.id, t.status FROM owf_task_dependencies d
+          const task = rows[0];
+          if (!task) {
+            throw new FactoryError(
+              'not_found',
+              `task ${request.taskId} not found in this workspace`
+            );
+          }
+          if (task.status !== 'READY') {
+            throw new FactoryError(
+              'invalid_transition',
+              `task ${request.taskId} is ${task.status}, not READY`,
+              false,
+              {
+                status: task.status,
+              }
+            );
+          }
+          if (task.version !== request.expectedVersion) {
+            throw new FactoryError(
+              'version_conflict',
+              `task ${request.taskId} is at version ${task.version}, not ${request.expectedVersion}`,
+              true,
+              { currentVersion: task.version, expectedVersion: request.expectedVersion }
+            );
+          }
+          const blocking = await query<{ id: string; status: string }>(
+            `SELECT t.id, t.status FROM owf_task_dependencies d
            JOIN owf_tasks t ON t.workspace_id = d.workspace_id AND t.id = d.depends_on_task_id
            WHERE d.workspace_id = $1 AND d.task_id = $2 AND t.status <> 'DONE'
            ORDER BY t.id`,
-          [workspaceId, request.taskId]
-        );
-        if (blocking.rows.length > 0) {
-          throw new FactoryError(
-            'dependency_not_ready',
-            `task ${request.taskId} waits on ${blocking.rows.length} unfinished dependencies`,
-            true,
-            { dependencies: blocking.rows.map(r => ({ id: r.id, status: r.status })) }
+            [workspaceId, request.taskId]
           );
-        }
+          if (blocking.rows.length > 0) {
+            throw new FactoryError(
+              'dependency_not_ready',
+              `task ${request.taskId} waits on ${blocking.rows.length} unfinished dependencies`,
+              true,
+              { dependencies: blocking.rows.map(r => ({ id: r.id, status: r.status })) }
+            );
+          }
 
-        const leaseKey = taskLeaseKey(request.taskId);
-        const leaseRows = await query<LeaseRow>('SELECT * FROM owf_leases WHERE lease_key = $1', [
-          leaseKey,
-        ]);
-        const previous = leaseRows.rows[0];
-        if (previous?.owner && previous.expires_at && previous.expires_at > now) {
-          throw new FactoryError(
-            'conflict',
-            `lease ${leaseKey} is held until ${previous.expires_at}`,
-            true
-          );
-        }
-        const fencingToken = (previous?.fencing_token ?? 0) + 1;
-        const expiresAt = at(request.leaseMs);
-        await query(
-          `INSERT INTO owf_leases (lease_key, workspace_id, owner, fencing_token, expires_at, generation, renewed_at)
+          const leaseKey = taskLeaseKey(request.taskId);
+          const leaseRows = await query<LeaseRow>('SELECT * FROM owf_leases WHERE lease_key = $1', [
+            leaseKey,
+          ]);
+          const previous = leaseRows.rows[0];
+          if (previous?.owner && previous.expires_at && previous.expires_at > now) {
+            throw new FactoryError(
+              'conflict',
+              `lease ${leaseKey} is held until ${previous.expires_at}`,
+              true
+            );
+          }
+          const fencingToken = (previous?.fencing_token ?? 0) + 1;
+          const expiresAt = at(request.leaseMs);
+          await query(
+            `INSERT INTO owf_leases (lease_key, workspace_id, owner, fencing_token, expires_at, generation, renewed_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7)
            ON CONFLICT (lease_key) DO UPDATE SET owner = excluded.owner, fencing_token = excluded.fencing_token,
              expires_at = excluded.expires_at, generation = excluded.generation, renewed_at = excluded.renewed_at`,
-          [leaseKey, workspaceId, request.owner, fencingToken, expiresAt, task.generation, now]
-        );
+            [leaseKey, workspaceId, request.owner, fencingToken, expiresAt, task.generation, now]
+          );
 
-        let runId: string;
-        if (request.resumeRunId) {
-          runId = request.resumeRunId;
-          const resumed = await query(
-            `UPDATE owf_task_runs SET status = 'pending'
+          let runId: string;
+          if (request.resumeRunId) {
+            runId = request.resumeRunId;
+            const resumed = await query(
+              `UPDATE owf_task_runs SET status = 'pending'
              WHERE workspace_id = $1 AND id = $2 AND task_id = $3 AND generation = $4 AND status = 'paused'`,
-            [workspaceId, runId, request.taskId, task.generation]
-          );
-          if (resumed.rowCount !== 1) {
-            throw new FactoryError(
-              'invalid_transition',
-              `run ${runId} is not a paused run of task ${request.taskId} at generation ${task.generation}`
+              [workspaceId, runId, request.taskId, task.generation]
             );
-          }
-        } else {
-          const attempts = await query<{ next: number }>(
-            `SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM owf_task_runs
+            if (resumed.rowCount !== 1) {
+              throw new FactoryError(
+                'invalid_transition',
+                `run ${runId} is not a paused run of task ${request.taskId} at generation ${task.generation}`
+              );
+            }
+          } else {
+            const attempts = await query<{ next: number }>(
+              `SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM owf_task_runs
              WHERE workspace_id = $1 AND task_id = $2 AND generation = $3`,
-            [workspaceId, request.taskId, task.generation]
-          );
-          runId = newId();
-          await query(
-            `INSERT INTO owf_task_runs (id, workspace_id, project_id, task_id, generation, workflow_version, status,
+              [workspaceId, request.taskId, task.generation]
+            );
+            runId = newId();
+            await query(
+              `INSERT INTO owf_task_runs (id, workspace_id, project_id, task_id, generation, workflow_version, status,
               attempt, started_at, context_snapshot_id)
              VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)`,
-            [
-              runId,
-              workspaceId,
-              task.project_id,
-              request.taskId,
-              task.generation,
-              request.workflowVersion,
-              attempts.rows[0]?.next ?? 1,
-              now,
-              request.contextSnapshotId,
-            ]
-          );
-        }
+              [
+                runId,
+                workspaceId,
+                task.project_id,
+                request.taskId,
+                task.generation,
+                request.workflowVersion,
+                attempts.rows[0]?.next ?? 1,
+                now,
+                request.contextSnapshotId,
+              ]
+            );
+          }
 
-        const moved = await query(
-          `UPDATE owf_tasks SET status = 'CLAIMED', version = version + 1, updated_at = $4
+          const moved = await query(
+            `UPDATE owf_tasks SET status = 'CLAIMED', version = version + 1, updated_at = $4
            WHERE workspace_id = $1 AND id = $2 AND version = $3 AND status = 'READY'`,
-          [workspaceId, request.taskId, request.expectedVersion, now]
-        );
-        if (moved.rowCount !== 1) {
-          throw new FactoryError(
-            'version_conflict',
-            `task ${request.taskId} changed during the claim`,
-            true
+            [workspaceId, request.taskId, request.expectedVersion, now]
           );
-        }
-        await query('DELETE FROM owf_task_claims WHERE task_id = $1', [request.taskId]);
-        await query(
-          `INSERT INTO owf_task_claims (task_id, workspace_id, project_id, run_id, lease_key, fencing_token, claimed_at)
+          if (moved.rowCount !== 1) {
+            throw new FactoryError(
+              'version_conflict',
+              `task ${request.taskId} changed during the claim`,
+              true
+            );
+          }
+          await query('DELETE FROM owf_task_claims WHERE task_id = $1', [request.taskId]);
+          await query(
+            `INSERT INTO owf_task_claims (task_id, workspace_id, project_id, run_id, lease_key, fencing_token, claimed_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [request.taskId, workspaceId, task.project_id, runId, leaseKey, fencingToken, now]
-        );
-        await appendEvent(query, workspaceId, {
-          destinations,
-          event: {
-            schemaVersion: 1,
-            id: newId(),
-            aggregateId: request.taskId,
-            aggregateVersion: request.expectedVersion + 1,
-            correlationId: runId,
-            kind: 'task.claimed',
-            timestamp: now,
-            payload: {
-              runId,
-              owner: request.owner,
-              fencingToken,
-              expiresAt,
-              ...(request.resumeRunId ? { resumed: true } : {}),
+            [request.taskId, workspaceId, task.project_id, runId, leaseKey, fencingToken, now]
+          );
+          await appendEvent(query, workspaceId, {
+            destinations,
+            event: {
+              schemaVersion: 1,
+              id: newId(),
+              aggregateId: request.taskId,
+              aggregateVersion: request.expectedVersion + 1,
+              correlationId: runId,
+              kind: 'task.claimed',
+              timestamp: now,
+              payload: {
+                runId,
+                owner: request.owner,
+                fencingToken,
+                expiresAt,
+                ...(request.resumeRunId ? { resumed: true } : {}),
+              },
+              // A resumed run is claimed again, so its key also names the new token.
+              idempotencyKey: request.resumeRunId
+                ? `task.claimed:${runId}:${fencingToken}`
+                : `task.claimed:${runId}`,
             },
-            // A resumed run is claimed again, so its key also names the new token.
-            idempotencyKey: request.resumeRunId
-              ? `task.claimed:${runId}:${fencingToken}`
-              : `task.claimed:${runId}`,
-          },
-        });
-        return {
-          taskId: request.taskId,
-          projectId: task.project_id,
-          runId,
-          owner: request.owner,
-          leaseKey,
-          fencingToken,
-          expiresAt,
-          taskVersion: request.expectedVersion + 1,
-        };
-      });
+          });
+          return {
+            taskId: request.taskId,
+            projectId: task.project_id,
+            runId,
+            owner: request.owner,
+            leaseKey,
+            fencingToken,
+            expiresAt,
+            taskVersion: request.expectedVersion + 1,
+          };
+        })
+      );
     },
 
     async renew(claim, leaseMs) {

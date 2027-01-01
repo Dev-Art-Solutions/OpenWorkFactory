@@ -181,6 +181,7 @@
       "devDependencies": {
         "@archon/core": "workspace:*",
         "@archon/factory-adapters": "workspace:*",
+        "@archon/factory-inference": "workspace:*",
         "@archon/isolation": "workspace:*",
         "@archon/paths": "workspace:*",
       },

@@ -5,6 +5,7 @@ import {
   type FactoryDb,
   type FactoryQuery,
   claimService,
+  concurrentConflict,
   projectRepository,
   taskRepository,
   transactionDb,
@@ -145,118 +146,127 @@ export function runAdmission(
 
   return {
     async start(request) {
-      return db.withTransaction(async query => {
-        const tx = transactionDb(query, db.dialect);
-        const now = clock().toISOString();
-        const current = await taskRepository(tx, workspaceId).get(request.taskId);
-        if (!current) throw new FactoryError('not_found', `task ${request.taskId} not found`);
-        const project = await projectRepository(tx, workspaceId).get(current.task.projectId);
-        if (!project)
-          throw new FactoryError('not_found', `project ${current.task.projectId} not found`);
-        if (!project.enabled) {
-          throw new FactoryError('policy_denied', `project ${project.name} is disabled`);
-        }
-        const control = await query<{ state: string }>(
-          'SELECT state FROM owf_project_controls WHERE workspace_id = $1 AND project_id = $2',
-          [workspaceId, project.id]
-        );
-        const state = control.rows[0]?.state ?? 'active';
-        if (state !== 'active') {
-          throw new FactoryError('policy_denied', `project ${project.name} is ${state}`, false, {
-            state,
-          });
-        }
-        const mapping = await taskWorkflow(tx, workspaceId, request.taskId);
-        if (!mapping) {
-          throw new FactoryError(
-            'missing_capability',
-            `task ${request.taskId} has no workflow mapping; intake records one`
-          );
-        }
-        const workflowVersion = `${mapping.workflow}@${mapping.version}`;
-        // A woken wait means the task resumes its paused run rather than opening one.
-        const woken = await query<{ id: string; run_id: string; checkpoint_ref: string | null }>(
-          `SELECT id, run_id, checkpoint_ref FROM owf_run_waits
-           WHERE workspace_id = $1 AND task_id = $2 AND state = 'woken'`,
-          [workspaceId, request.taskId]
-        );
-        const resume = woken.rows[0];
-        // Claim first: a task that is not READY, stale or blocked says so precisely.
-        const claim = await claimService(tx, workspaceId, options).claim({
-          ...request,
-          workflowVersion,
-          ...(resume ? { resumeRunId: resume.run_id } : {}),
-        });
-        if (resume) {
-          await query(
-            `UPDATE owf_run_waits SET state = 'resumed' WHERE workspace_id = $1 AND id = $2 AND state = 'woken'`,
-            [workspaceId, resume.id]
-          );
-        }
-
-        const wanted: { key: string; limit: number }[] = [
-          ...(maxActiveRuns === undefined ? [] : [{ key: GLOBAL_SLOT_KEY, limit: maxActiveRuns }]),
-          { key: projectSlotKey(project.id), limit: project.maxActiveTasks },
-          ...[...new Set(keysOf(project, current.task))].map(key => ({ key, limit: limitOf(key) })),
-        ];
-        const slots: SlotHold[] = [];
-        for (const { key, limit } of wanted) {
-          const rows = await slotsOf(query, key, now);
-          for (const stale of rows.filter(r => r.live === 0)) {
-            await query(
-              'DELETE FROM owf_run_slots WHERE workspace_id = $1 AND slot_key = $2 AND slot = $3',
-              [workspaceId, stale.slot_key, stale.slot]
-            );
+      // Two workers (processes, on PostgreSQL) can pick the same free slot number at once:
+      // the slot key decides, and the loser gets a retryable conflict.
+      return concurrentConflict(`a run slot for task ${request.taskId}`, () =>
+        db.withTransaction(async query => {
+          const tx = transactionDb(query, db.dialect);
+          const now = clock().toISOString();
+          const current = await taskRepository(tx, workspaceId).get(request.taskId);
+          if (!current) throw new FactoryError('not_found', `task ${request.taskId} not found`);
+          const project = await projectRepository(tx, workspaceId).get(current.task.projectId);
+          if (!project)
+            throw new FactoryError('not_found', `project ${current.task.projectId} not found`);
+          if (!project.enabled) {
+            throw new FactoryError('policy_denied', `project ${project.name} is disabled`);
           }
-          const live = rows.filter(r => r.live === 1);
-          if (live.length >= limit) {
+          const control = await query<{ state: string }>(
+            'SELECT state FROM owf_project_controls WHERE workspace_id = $1 AND project_id = $2',
+            [workspaceId, project.id]
+          );
+          const state = control.rows[0]?.state ?? 'active';
+          if (state !== 'active') {
+            throw new FactoryError('policy_denied', `project ${project.name} is ${state}`, false, {
+              state,
+            });
+          }
+          const mapping = await taskWorkflow(tx, workspaceId, request.taskId);
+          if (!mapping) {
             throw new FactoryError(
-              'conflict',
-              `${key} is at its limit of ${limit} active run${limit === 1 ? '' : 's'}`,
-              true,
-              { slotKey: key, limit, heldBy: live.map(r => r.task_id) }
+              'missing_capability',
+              `task ${request.taskId} has no workflow mapping; intake records one`
             );
           }
-          const taken = new Set(live.map(r => r.slot));
-          let slot = 0;
-          while (taken.has(slot)) slot++;
-          await query(
-            `INSERT INTO owf_run_slots (workspace_id, slot_key, slot, task_id, run_id, lease_key, fencing_token,
+          const workflowVersion = `${mapping.workflow}@${mapping.version}`;
+          // A woken wait means the task resumes its paused run rather than opening one.
+          const woken = await query<{ id: string; run_id: string; checkpoint_ref: string | null }>(
+            `SELECT id, run_id, checkpoint_ref FROM owf_run_waits
+           WHERE workspace_id = $1 AND task_id = $2 AND state = 'woken'`,
+            [workspaceId, request.taskId]
+          );
+          const resume = woken.rows[0];
+          // Claim first: a task that is not READY, stale or blocked says so precisely.
+          const claim = await claimService(tx, workspaceId, options).claim({
+            ...request,
+            workflowVersion,
+            ...(resume ? { resumeRunId: resume.run_id } : {}),
+          });
+          if (resume) {
+            await query(
+              `UPDATE owf_run_waits SET state = 'resumed' WHERE workspace_id = $1 AND id = $2 AND state = 'woken'`,
+              [workspaceId, resume.id]
+            );
+          }
+
+          const wanted: { key: string; limit: number }[] = [
+            ...(maxActiveRuns === undefined
+              ? []
+              : [{ key: GLOBAL_SLOT_KEY, limit: maxActiveRuns }]),
+            { key: projectSlotKey(project.id), limit: project.maxActiveTasks },
+            ...[...new Set(keysOf(project, current.task))].map(key => ({
+              key,
+              limit: limitOf(key),
+            })),
+          ];
+          const slots: SlotHold[] = [];
+          for (const { key, limit } of wanted) {
+            const rows = await slotsOf(query, key, now);
+            for (const stale of rows.filter(r => r.live === 0)) {
+              await query(
+                'DELETE FROM owf_run_slots WHERE workspace_id = $1 AND slot_key = $2 AND slot = $3',
+                [workspaceId, stale.slot_key, stale.slot]
+              );
+            }
+            const live = rows.filter(r => r.live === 1);
+            if (live.length >= limit) {
+              throw new FactoryError(
+                'conflict',
+                `${key} is at its limit of ${limit} active run${limit === 1 ? '' : 's'}`,
+                true,
+                { slotKey: key, limit, heldBy: live.map(r => r.task_id) }
+              );
+            }
+            const taken = new Set(live.map(r => r.slot));
+            let slot = 0;
+            while (taken.has(slot)) slot++;
+            await query(
+              `INSERT INTO owf_run_slots (workspace_id, slot_key, slot, task_id, run_id, lease_key, fencing_token,
               acquired_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            [
-              workspaceId,
-              key,
+              [
+                workspaceId,
+                key,
+                slot,
+                claim.taskId,
+                claim.runId,
+                claim.leaseKey,
+                claim.fencingToken,
+                now,
+              ]
+            );
+            slots.push({
+              slotKey: key,
               slot,
-              claim.taskId,
-              claim.runId,
-              claim.leaseKey,
-              claim.fencingToken,
-              now,
-            ]
-          );
-          slots.push({
-            slotKey: key,
-            slot,
-            taskId: claim.taskId,
-            runId: claim.runId,
-            fencingToken: claim.fencingToken,
-          });
-        }
-        return {
-          claim,
-          workflowVersion,
-          slots,
-          ...(resume
-            ? {
-                resumed: {
-                  waitId: resume.id,
-                  ...(resume.checkpoint_ref ? { checkpointRef: resume.checkpoint_ref } : {}),
-                },
-              }
-            : {}),
-        };
-      });
+              taskId: claim.taskId,
+              runId: claim.runId,
+              fencingToken: claim.fencingToken,
+            });
+          }
+          return {
+            claim,
+            workflowVersion,
+            slots,
+            ...(resume
+              ? {
+                  resumed: {
+                    waitId: resume.id,
+                    ...(resume.checkpoint_ref ? { checkpointRef: resume.checkpoint_ref } : {}),
+                  },
+                }
+              : {}),
+          };
+        })
+      );
     },
 
     async release(claim) {

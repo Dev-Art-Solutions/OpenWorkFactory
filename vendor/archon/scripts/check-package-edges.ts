@@ -49,7 +49,8 @@ export const PACKAGE_LAYERING: Layering = {
   },
   'factory-control': {
     runtime: ['factory-contracts', 'factory-store'],
-    test: ['core', 'factory-adapters', 'isolation', 'paths'],
+    // factory-inference: the load suite drives the real permit pool under the scheduler.
+    test: ['core', 'factory-adapters', 'factory-inference', 'isolation', 'paths'],
   },
   'factory-inference': { runtime: ['factory-contracts'], test: ['paths'] },
   'factory-cli': {

@@ -25,3 +25,17 @@ export interface FactoryDb {
 export function transactionDb(query: FactoryQuery, dialect: FactoryDb['dialect']): FactoryDb {
   return { query, dialect, withTransaction: fn => fn(query) };
 }
+
+/**
+ * Did a write lose a race on a unique key to a concurrent transaction? PostgreSQL says
+ * `23505`; SQLite says `SQLITE_CONSTRAINT_PRIMARYKEY` or `SQLITE_CONSTRAINT_UNIQUE`. The
+ * constraint kept the data right; callers turn this into a typed, retryable conflict.
+ */
+export function isUniqueViolation(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    code === '23505' ||
+    code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+    code === 'SQLITE_CONSTRAINT_UNIQUE'
+  );
+}

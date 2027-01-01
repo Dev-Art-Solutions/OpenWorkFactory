@@ -91,7 +91,8 @@ jobs:
           # The QA web tests must run here, not skip for want of a browser.
           OWF_QA_BROWSER: required
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-          # factory-cli's PostgreSQL test runs here, not skips; it makes and drops its own database.
+          # The PostgreSQL tests run here, not skip: factory-cli's store test and factory-control's
+          # multi-process load test each make and drop their own database.
           OWF_TEST_DATABASE_URL: postgresql://owf:owf-ci-only@127.0.0.1:5432/owf
         run: |
           for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control factory-inference; do

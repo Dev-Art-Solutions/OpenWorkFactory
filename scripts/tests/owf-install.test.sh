@@ -27,12 +27,14 @@ expect() {
 }
 
 install="$repo_root/scripts/install.sh"
+# The Bun pin as a regex, read the way install.sh reads it.
+pinned_re="$(sed -n 's/^ *"bun": *"\([^"]*\)".*/\1/p' "$repo_root/vendor/archon/package.json" | head -n1 | sed 's/\./\\./g')"
 expect "unknown option" 2 "unknown option --bogus" -- bash "$install" --bogus
-BUN="$tmp/no-bun" expect "bun missing" 3 "FAIL bun not found; install Bun 1\.4\.5" -- bash "$install"
+BUN="$tmp/no-bun" expect "bun missing" 3 "FAIL bun not found; install Bun $pinned_re" -- bash "$install"
 mkdir -p "$tmp/bin"
 printf '#!/usr/bin/env bash\necho 1.0.0\n' > "$tmp/bin/bun"
 chmod +x "$tmp/bin/bun"
-BUN="$tmp/bin/bun" expect "wrong bun refused before anything installs" 1 "FAIL bun 1\.0\.0 does not match the pinned 1\.4\.5" -- bash "$install"
+BUN="$tmp/bin/bun" expect "wrong bun refused before anything installs" 1 "FAIL bun 1\.0\.0 does not match the pinned $pinned_re" -- bash "$install"
 
 expect "demo: usage" 2 "usage: scripts/owf-demo.sh" -- bash "$repo_root/scripts/owf-demo.sh" --bogus
 before="$(ls -d "${TMPDIR:-/tmp}"/owf-demo.* 2>/dev/null | wc -l)"

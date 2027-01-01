@@ -38,14 +38,19 @@ tamper() {
   sed "s|$from|$to|" "$manifest" > "$out"
 }
 
-archon_tree="e6f101234fbfe080952d9d81f6e2a01b44604cc5"
+# The archon entry's pinned tree and baseline commit, read from the manifest so the
+# test follows an upstream update.
+archon_entry="$(awk '/"id": "archon"/ { f = 1 } f { print } f && /}/ { exit }' "$manifest")"
+archon_tree="$(sed -n 's/.*"treeSha": "\([0-9a-f]*\)".*/\1/p' <<< "$archon_entry")"
+archon_baseline="$(sed -n 's/.*"baselineCommit": "\([0-9a-f]*\)".*/\1/p' <<< "$archon_entry")"
+[ -n "$archon_tree" ] && [ -n "$archon_baseline" ] || { echo "archon entry not found in $manifest" >&2; exit 1; }
 wrong_tree="0000000000000000000000000000000000000000"
 
 expect "imported baseline verifies" 0 "all upstreams verified" -- \
   --manifest "$manifest"
 
 expect "baseline is pristine against itself" 0 "current tree is pristine" -- \
-  --manifest "$manifest" --current d822c70c4d7c3ffd3872b53e318a09e61e61bb8b --strict-current
+  --manifest "$manifest" --current "$archon_baseline" --strict-current
 
 tamper "$tmp/wrong-sha.json" "$archon_tree" "$wrong_tree"
 expect "wrong expected tree SHA fails" nonzero "tree SHA mismatch" -- \

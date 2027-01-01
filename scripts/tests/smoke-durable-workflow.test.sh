@@ -77,7 +77,7 @@ run_id="$(grep -oE 'Started workflow run [0-9a-f-]{36}' <<< "$started" | awk '{p
 check "run started" test -n "$run_id"
 check "shell node ran before the pause" contains "$started" "before-ok"
 check "provider node completed before the pause" contains "$started" "[ask] Completed"
-check "run paused at the approval gate" contains "$started" "needs attention: Approve the smoke run"
+check "run paused at the approval gate" contains "$started" "Needs attention: Approve the smoke run"
 
 status="$(cd "$project" && archon workflow get "$run_id" --json)"
 check "stored status is paused" contains "$status" '"status": "paused"'

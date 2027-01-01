@@ -119,6 +119,99 @@
         "starlight-llms-txt": "^0.12.0",
       },
     },
+    "packages/factory-adapters": {
+      "name": "@archon/factory-adapters",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-store": "workspace:*",
+        "@archon/forge": "workspace:*",
+        "@archon/git": "workspace:*",
+        "yaml": "^2.9.0",
+        "zod": "^4.4.3",
+      },
+      "devDependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/paths": "workspace:*",
+        "@playwright/test": "1.63.0",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-cli": {
+      "name": "@archon/factory-cli",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/factory-adapters": "workspace:*",
+        "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-control": "workspace:*",
+        "@archon/factory-inference": "workspace:*",
+        "@archon/factory-store": "workspace:*",
+        "@archon/git": "workspace:*",
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-contracts": {
+      "name": "@archon/factory-contracts",
+      "version": "0.21.2",
+      "dependencies": {
+        "zod": "^4.4.3",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-control": {
+      "name": "@archon/factory-control",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+        "@archon/factory-store": "workspace:*",
+      },
+      "devDependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/factory-adapters": "workspace:*",
+        "@archon/factory-inference": "workspace:*",
+        "@archon/isolation": "workspace:*",
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-inference": {
+      "name": "@archon/factory-inference",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+        "zod": "^4.4.3",
+      },
+      "devDependencies": {
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
+    "packages/factory-store": {
+      "name": "@archon/factory-store",
+      "version": "0.21.2",
+      "dependencies": {
+        "@archon/factory-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@archon/core": "workspace:*",
+        "@archon/paths": "workspace:*",
+      },
+      "peerDependencies": {
+        "typescript": "^5.0.0",
+      },
+    },
     "packages/forge": {
       "name": "@archon/forge",
       "version": "0.21.2",
@@ -346,6 +439,18 @@
     "@archon/core": ["@archon/core@workspace:packages/core"],
 
     "@archon/docs-web": ["@archon/docs-web@workspace:packages/docs-web"],
+
+    "@archon/factory-adapters": ["@archon/factory-adapters@workspace:packages/factory-adapters"],
+
+    "@archon/factory-cli": ["@archon/factory-cli@workspace:packages/factory-cli"],
+
+    "@archon/factory-contracts": ["@archon/factory-contracts@workspace:packages/factory-contracts"],
+
+    "@archon/factory-control": ["@archon/factory-control@workspace:packages/factory-control"],
+
+    "@archon/factory-inference": ["@archon/factory-inference@workspace:packages/factory-inference"],
+
+    "@archon/factory-store": ["@archon/factory-store@workspace:packages/factory-store"],
 
     "@archon/forge": ["@archon/forge@workspace:packages/forge"],
 
@@ -700,6 +805,8 @@
     "@pagefind/windows-arm64": ["@pagefind/windows-arm64@1.6.0", "", { "os": "win32", "cpu": "arm64" }, "sha512-wUrniW3REr7VWJHz6xE6F/p/AQgHDFpGZiY9sbWT71KfEijDE5Jnc37V8zc7cilV9h/QkwJGXoEP2+ZLwDmhtw=="],
 
     "@pagefind/windows-x64": ["@pagefind/windows-x64@1.6.0", "", { "os": "win32", "cpu": "x64" }, "sha512-cUA2+yXfbymdJllyMjY5YTBwuOgh0/H53Pn5fYKjDnDjk154Ft4U5RVj3TenWySPL/jG6zJfARUWSlyUyXHlZw=="],
+
+    "@playwright/test": ["@playwright/test@1.63.0", "", { "dependencies": { "playwright": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-oxMK4vllB9RK5NQ2l1pq1IfOf2AvnEuj/vYGDj0H2nMtmtZpKtCwt/l00GEO6xjGfpBNAvjovvYdCm50dRQkpQ=="],
 
     "@protobufjs/aspromise": ["@protobufjs/aspromise@1.1.2", "", {}, "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ=="],
 
@@ -1652,6 +1759,10 @@
     "picomatch": ["picomatch@4.0.7", "", {}, "sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA=="],
 
     "pkce-challenge": ["pkce-challenge@5.0.2", "", {}, "sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA=="],
+
+    "playwright": ["playwright@1.63.0", "", { "dependencies": { "playwright-core": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=="],
+
+    "playwright-core": ["playwright-core@1.63.0", "", { "bin": { "playwright-core": "cli.js" } }, "sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg=="],
 
     "postcss": ["postcss@8.5.35", "", { "dependencies": { "nanoid": "^3.3.20", "picocolors": "^1.1.1", "source-map-js": "^1.3.0" } }, "sha512-BcO2AITrmcLMT9E6ePMePF2b8zIO3bDQrwcojnCZFncJ0V5cdITS09TOST7mj1wm/lCCMPmwkYUX3kY5zdLifA=="],
 

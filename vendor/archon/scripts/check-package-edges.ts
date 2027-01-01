@@ -41,6 +41,30 @@ export type Layering = Readonly<
 export const PACKAGE_LAYERING: Layering = {
   paths: { runtime: [] },
   'provider-contract': { runtime: [] },
+  'factory-contracts': { runtime: [] },
+  'factory-store': { runtime: ['factory-contracts'], test: ['core', 'paths'] },
+  'factory-adapters': {
+    runtime: ['factory-contracts', 'factory-store', 'forge', 'git'],
+    test: ['core', 'paths'],
+  },
+  'factory-control': {
+    runtime: ['factory-contracts', 'factory-store'],
+    // factory-inference: the load suite drives the real permit pool under the scheduler.
+    test: ['core', 'factory-adapters', 'factory-inference', 'isolation', 'paths'],
+  },
+  'factory-inference': { runtime: ['factory-contracts'], test: ['paths'] },
+  'factory-cli': {
+    runtime: [
+      'core',
+      'factory-adapters',
+      'factory-contracts',
+      'factory-control',
+      'factory-inference',
+      'factory-store',
+      'git',
+      'paths',
+    ],
+  },
   'script-api': { runtime: [], test: ['paths'] },
   'chat-contract': { runtime: ['provider-contract'] },
   'plugin-manifest': { runtime: ['chat-contract', 'paths', 'provider-contract'] },

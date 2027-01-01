@@ -1,0 +1,31 @@
+{
+  "name": "@archon/factory-cli",
+  "version": "0.21.2",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun run ../../scripts/package-tests.ts"
+  },
+  "dependencies": {
+    "@archon/core": "workspace:*",
+    "@archon/factory-adapters": "workspace:*",
+    "@archon/factory-contracts": "workspace:*",
+    "@archon/factory-control": "workspace:*",
+    "@archon/factory-inference": "workspace:*",
+    "@archon/factory-store": "workspace:*",
+    "@archon/git": "workspace:*",
+    "@archon/paths": "workspace:*"
+  },
+  "peerDependencies": {
+    "typescript": "^5.0.0"
+  },
+  "testGroups": [
+    [
+      "src/"
+    ]
+  ]
+}

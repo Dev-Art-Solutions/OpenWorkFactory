@@ -4,11 +4,12 @@
     {
       "id": "archon",
       "repositoryUrl": "https://github.com/coleam00/Archon",
-      "commitSha": "4a6c25c5013b026ed3432b665f238794cc4c3a39",
-      "treeSha": "e6f101234fbfe080952d9d81f6e2a01b44604cc5",
+      "commitSha": "8e8441fbf065b93f04fc7e9f5ed6f8bfef15d0ef",
+      "treeSha": "8955af846aa7bec176a99f78d34185c178cfbf18",
       "license": "MIT",
       "integrationMode": "pinned-source-subtree",
-      "localPath": "vendor/archon"
+      "localPath": "vendor/archon",
+      "baselineCommit": "03cd6590416f4175a1c40756d9cf459b2312c1f4"
     },
     {
       "id": "archon-software-factory",

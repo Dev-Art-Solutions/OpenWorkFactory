@@ -1,0 +1,168 @@
+{
+  "source": "https://opencode.ai/docs/openapi.json",
+  "fetchedAt": "2026-12-31",
+  "release": {
+    "tag": "v2.7.0",
+    "commit": "0bca64a044e2313bc4120aabb9b7eef995dcee1c",
+    "repository": "https://github.com/anomalyco/opencode"
+  },
+  "note": "Subset of the published OpenAPI 3.1 document: the operations and event payloads the OWF OpenCode adapter uses. Regenerate from the source URL when the pin moves.",
+  "operations": {
+    "GET /api/info": {
+      "operationId": "server.info",
+      "body": null,
+      "responses": ["200", "400", "401"]
+    },
+    "POST /api/session": {
+      "operationId": "session.create",
+      "body": {
+        "required": [],
+        "properties": [
+          "agent",
+          "id",
+          "location",
+          "metadata",
+          "model",
+          "parentID",
+          "permissions",
+          "title"
+        ]
+      },
+      "responses": ["200", "400", "401", "404"]
+    },
+    "POST /api/session/{sessionID}/prompt": {
+      "operationId": "session.prompt",
+      "body": {
+        "required": ["text"],
+        "properties": ["agents", "delivery", "files", "id", "metadata", "resume", "skills", "text"]
+      },
+      "responses": ["200", "400", "401", "404", "409", "502"]
+    },
+    "POST /api/session/{sessionID}/interrupt": {
+      "operationId": "session.interrupt",
+      "body": null,
+      "responses": ["200", "400", "401", "404"]
+    },
+    "GET /api/event": {
+      "operationId": "event.subscribe",
+      "body": null,
+      "responses": ["200", "400", "401"]
+    },
+    "POST /api/session/{sessionID}/permission/{requestID}/reply": {
+      "operationId": "session.permission.reply",
+      "body": {
+        "required": ["decision"],
+        "properties": ["decision", "message"]
+      },
+      "responses": ["204", "400", "401", "404"]
+    }
+  },
+  "eventEnvelope": {
+    "required": ["id", "created", "type", "data"],
+    "properties": ["created", "data", "id", "location", "metadata", "type"]
+  },
+  "events": {
+    "session.execution.started": {
+      "required": ["sessionID"],
+      "properties": ["sessionID"]
+    },
+    "session.execution.succeeded": {
+      "required": ["sessionID"],
+      "properties": ["sessionID"]
+    },
+    "session.execution.failed": {
+      "required": ["sessionID", "error"],
+      "properties": ["error", "sessionID"]
+    },
+    "session.execution.interrupted": {
+      "required": ["sessionID", "reason"],
+      "properties": ["reason", "sessionID"]
+    },
+    "session.text.delta": {
+      "required": ["sessionID", "assistantMessageID", "ordinal", "delta"],
+      "properties": ["assistantMessageID", "delta", "ordinal", "sessionID"]
+    },
+    "session.text.ended": {
+      "required": ["sessionID", "assistantMessageID", "ordinal", "text"],
+      "properties": ["assistantMessageID", "native", "ordinal", "sessionID", "text"]
+    },
+    "session.tool.input.started": {
+      "required": ["sessionID", "assistantMessageID", "id", "name"],
+      "properties": ["assistantMessageID", "id", "name", "sessionID"]
+    },
+    "session.tool.called": {
+      "required": ["sessionID", "assistantMessageID", "id", "input", "executed"],
+      "properties": ["assistantMessageID", "executed", "id", "input", "native", "sessionID"]
+    },
+    "session.tool.success": {
+      "required": ["sessionID", "assistantMessageID", "id", "content", "executed"],
+      "properties": [
+        "assistantMessageID",
+        "content",
+        "executed",
+        "id",
+        "metadata",
+        "native",
+        "sessionID"
+      ]
+    },
+    "session.tool.failed": {
+      "required": ["sessionID", "assistantMessageID", "id", "error", "executed"],
+      "properties": [
+        "assistantMessageID",
+        "content",
+        "error",
+        "executed",
+        "id",
+        "metadata",
+        "native",
+        "sessionID"
+      ]
+    },
+    "session.step.ended": {
+      "required": ["sessionID", "assistantMessageID", "finish", "cost", "tokens"],
+      "properties": [
+        "assistantMessageID",
+        "cost",
+        "files",
+        "finish",
+        "native",
+        "rawFinish",
+        "sessionID",
+        "snapshot",
+        "tokens"
+      ]
+    },
+    "session.step.failed": {
+      "required": ["sessionID", "assistantMessageID", "error"],
+      "properties": [
+        "assistantMessageID",
+        "cost",
+        "error",
+        "files",
+        "finish",
+        "native",
+        "rawFinish",
+        "sessionID",
+        "snapshot",
+        "tokens"
+      ]
+    },
+    "permission.asked": {
+      "required": ["id", "sessionID", "action", "resources"],
+      "properties": [
+        "action",
+        "id",
+        "message",
+        "metadata",
+        "resources",
+        "save",
+        "sessionID",
+        "source"
+      ]
+    }
+  },
+  "stepFinish": ["stop", "length", "tool-calls", "content-filter", "error", "unknown"],
+  "permissionReply": ["once", "always", "reject"],
+  "interruptReasons": ["user", "shutdown", "superseded", "inactivity"]
+}

@@ -1,6 +1,6 @@
 # Upstream integration map
 
-Narrow seams in the pinned Archon snapshot (`vendor/archon`, commit `4a6c25c`, Archon `0.21.2`, Bun `1.4.5`) that OpenWorkFactory extends. Sources: `vendor/archon/.archon/architecture.md` (package table, main flows) and the package manifests; paths below were located by file-name search inside each owning package, not by a source audit. All paths are relative to `vendor/archon/packages/`.
+Narrow seams in the pinned Archon snapshot (`vendor/archon`, commit `8e8441f` (Archon `dev`; package version `0.21.2`), Bun `1.5.0`) that OpenWorkFactory extends. Sources: `vendor/archon/.archon/architecture.md` (package table, main flows) and the package manifests; paths below were located by file-name search inside each owning package, not by a source audit. All paths are relative to `vendor/archon/packages/`.
 
 Rule from upstream: allowed `@archon/*` import edges are fixed in `PACKAGE_LAYERING` (`vendor/archon/scripts/check-package-edges.ts`, run by `bun run check:package-edges`). New OpenWorkFactory code adds packages or plugins on these seams; it does not rewrite the engine.
 

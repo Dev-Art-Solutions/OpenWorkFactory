@@ -189,10 +189,15 @@ export function sandboxForge(root: string, factoryAccount: SourceActor) {
         prs.push(pr);
         return ok(id, 'pr.create', applied(pr));
       }
-      case 'pr.edit-body': {
+      case 'pr.edit': {
         const pr = byNumber(request.ref.number);
-        pr.body = request.body;
-        return ok(id, 'pr.edit-body', applied(pr, { bodyDigest: sha256(pr.body) }));
+        if (request.title !== undefined) pr.title = request.title;
+        if (request.body !== undefined) pr.body = request.body;
+        return ok(
+          id,
+          'pr.edit',
+          applied(pr, { titleDigest: sha256(pr.title), bodyDigest: sha256(pr.body) })
+        );
       }
       case 'pr.ready':
       case 'pr.draft': {

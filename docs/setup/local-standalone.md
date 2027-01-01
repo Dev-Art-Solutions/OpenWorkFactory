@@ -6,7 +6,7 @@ This guide covers what milestone M02 delivers: local tasks, questions, knowledge
 
 ## Install
 
-You need Git, [Bun](https://bun.sh) 1.4.5 and bash (Git Bash on Windows).
+You need Git, [Bun](https://bun.sh) 1.5.0 and bash (Git Bash on Windows).
 
 ```bash
 git clone https://github.com/Dev-Art-Solutions/OpenWorkFactory.git

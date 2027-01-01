@@ -16,7 +16,7 @@ import { PR_CREATE_INTENT, recordForgeIntent, settleForgeIntents } from './forge
  *  2. asks the final evidence gate for passing evidence about this exact head
  *     (`finalEvidenceGate().require`): missing, stale or tampered evidence is `gate_failed`,
  *     and nothing reaches the forge;
- *  3. authorizes `pr.view` and the writes it may need (`pr.create`, `pr.edit-body`,
+ *  3. authorizes `pr.view` and the writes it may need (`pr.create`, `pr.edit`,
  *     `pr.ready`, `pr.draft`) under the forge access policy, each with only its own
  *     credential;
  *  4. finds the task's pull request: by the number it recorded, or else by its head branch,
@@ -341,10 +341,10 @@ export function prDelivery(
       const ref = { repo, number: pr.number };
       if (current !== body) {
         const edited = await call(
-          { operationId: opId('edit-body'), op: 'pr.edit-body', ref, body },
-          await grant('pr.edit-body')
+          { operationId: opId('edit-body'), op: 'pr.edit', ref, headRevision: input.headSha, body },
+          await grant('pr.edit')
         );
-        if (edited === null || edited.op !== 'pr.edit-body') throw lost('pr.edit-body');
+        if (edited === null || edited.op !== 'pr.edit') throw lost('pr.edit');
         pr = edited.value.pr;
       }
       if (pr.is_draft !== input.draft) {

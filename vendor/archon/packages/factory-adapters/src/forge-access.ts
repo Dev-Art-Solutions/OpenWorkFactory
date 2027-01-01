@@ -46,7 +46,7 @@ export const FORGE_OPERATION_PERMISSION: Readonly<Record<string, ForgePermission
   'workitem.comments': 'read',
   [GIT_PUSH]: 'push',
   'pr.create': 'push',
-  'pr.edit-body': 'push',
+  'pr.edit': 'push',
   'pr.draft': 'push',
   'pr.ready': 'push',
   'comment.upsert': 'comment',

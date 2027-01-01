@@ -4,7 +4,7 @@ Thank you for helping. This page covers setting up, making a change, and what a 
 
 ## Set up
 
-Follow the [Quickstart](docs/setup/quickstart.md): Git, Bun 1.4.5 and bash (Git Bash on Windows), then `bash scripts/install.sh`. No account or API key is needed to build and test.
+Follow the [Quickstart](docs/setup/quickstart.md): Git, Bun 1.5.0 and bash (Git Bash on Windows), then `bash scripts/install.sh`. No account or API key is needed to build and test.
 
 On Windows, clone with LF line endings, because several tools compare file bytes:
 

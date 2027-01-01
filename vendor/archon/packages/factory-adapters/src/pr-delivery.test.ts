@@ -263,7 +263,7 @@ describe('pull request delivery', () => {
     if (pr) pr.body = 'edited by hand';
     for (const mode of ['throw', 'other-op'] as const) {
       if (pr) pr.body = 'edited by hand';
-      t.forge.modes.set('pr.edit-body', mode);
+      t.forge.modes.set('pr.edit', mode);
       await expect(t.delivery.open({ ...t.input, draft: false })).rejects.toMatchObject({
         code: 'retryable',
       });
@@ -333,7 +333,7 @@ describe('pull request delivery', () => {
       source: 'recorded',
       status: 'WAITING_USER_REVIEW',
     });
-    expect(writes(t.forge.calls)).toEqual(['pr.edit-body']);
+    expect(writes(t.forge.calls)).toEqual(['pr.edit']);
     expect(t.forge.prs).toHaveLength(1);
     expect(t.forge.prs[0]?.body).toContain(`Head: \`${H2}\``);
     expect(await t.row()).toMatchObject({ head_sha: H2, manifest_hash: 'c'.repeat(64) });

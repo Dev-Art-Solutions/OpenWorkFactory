@@ -93,7 +93,7 @@ by one.
 3. **Plugin gate is in the wrapper.** `scripts/owf` refuses installs; calling Archon's CLI
    directly, or inside the Compose container, bypasses that gate. `owf doctor` still reports
    the installed plugin as not approved.
-4. **Container base image by tag.** The Compose image builds from `oven/bun:1.4.5-slim` by tag
+4. **Container base image by tag.** The Compose image builds from `oven/bun:1.5.0-slim` by tag
    (Archon's Dockerfile); Postgres is pinned by digest.
 5. **Proprietary SDK license.** The Claude agent SDK's terms must be read before OWF is
    redistributed with it (release card P12-06).

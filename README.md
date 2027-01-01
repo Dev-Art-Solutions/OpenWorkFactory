@@ -10,7 +10,7 @@ The factory runs locally with no account or key. Some adapters are verified live
 
 ## Local quickstart
 
-Requirements: Git, [Bun](https://bun.sh) 1.4.5 (the version pinned in `vendor/archon/package.json`), and bash (Git Bash on Windows). No API key or account is needed.
+Requirements: Git, [Bun](https://bun.sh) 1.5.0 (the version pinned in `vendor/archon/package.json`), and bash (Git Bash on Windows). No API key or account is needed.
 
 ```bash
 git clone https://github.com/Dev-Art-Solutions/OpenWorkFactory.git

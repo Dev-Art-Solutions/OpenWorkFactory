@@ -6,7 +6,7 @@ The three ways to run it:
 
 | Way | Database | Needs |
 | --- | --- | --- |
-| [Pinned local install](#pinned-local-install) | SQLite in the OWF home | Git, Bun 1.4.5, bash |
+| [Pinned local install](#pinned-local-install) | SQLite in the OWF home | Git, Bun 1.5.0, bash |
 | [Compose, default](#docker-compose) | SQLite in a Docker volume | Docker with Compose v2.20+ |
 | [Compose, `postgres` profile](#postgresql-profile) | PostgreSQL 17 in a container | Docker, a password you choose |
 
@@ -88,7 +88,7 @@ docker compose down                           # stop; the owf_data volume keeps 
 
 How the Compose setup works:
 
-- **The image** is built from the pinned Archon source in `vendor/archon`, with its own Dockerfile: Bun 1.4.5 and a frozen lockfile.
+- **The image** is built from the pinned Archon source in `vendor/archon`, with its own Dockerfile: Bun 1.5.0 and a frozen lockfile.
 - **The server** listens on `http://127.0.0.1:3190`. The port is published on loopback only. Before anyone else can reach it, put a reverse proxy with authentication in front.
 - **Data** lives in the `owf_data` volume, which is the OWF home inside the container.
 - **`scripts/owf-compose`** runs a factory command as the image's `appuser`, so the files it writes stay writable by the server.

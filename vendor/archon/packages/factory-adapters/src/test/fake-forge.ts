@@ -144,7 +144,7 @@ export function fakeForge() {
         outcome: 'applied',
         changed: true,
         pr: record(pr),
-        ...(op === 'pr.edit-body' ? { bodyDigest: 'd'.repeat(64) } : {}),
+        ...(op === 'pr.edit' ? { titleDigest: 'e'.repeat(64), bodyDigest: 'd'.repeat(64) } : {}),
       },
     },
   });
@@ -230,14 +230,16 @@ export function fakeForge() {
         prs.push(pr);
         answer = applied(id, 'pr.create', pr);
       } else if (
-        request.op === 'pr.edit-body' ||
+        request.op === 'pr.edit' ||
         request.op === 'pr.ready' ||
         request.op === 'pr.draft'
       ) {
         const pr = prs.find(p => p.number === request.ref.number);
         if (!pr) throw new Error('no such pull request');
-        if (request.op === 'pr.edit-body') pr.body = request.body;
-        else pr.is_draft = request.op === 'pr.draft';
+        if (request.op === 'pr.edit') {
+          if (request.title !== undefined) pr.title = request.title;
+          if (request.body !== undefined) pr.body = request.body;
+        } else pr.is_draft = request.op === 'pr.draft';
         answer = applied(id, request.op, pr);
       } else if (request.op === 'checks.state') {
         const pr = prs.find(p => p.number === request.ref.number);

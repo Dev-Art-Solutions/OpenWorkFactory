@@ -54,7 +54,7 @@ function probes(over: Partial<DoctorProbes> & { urls?: Record<string, Answer> } 
     writable: async () => true,
     installedPlugins: async () => [],
     platform: 'linux',
-    bunVersion: '1.4.5',
+    bunVersion: '1.5.0',
     ...over,
   };
   return { p, fetched, ran };
@@ -63,7 +63,7 @@ function probes(over: Partial<DoctorProbes> & { urls?: Record<string, Answer> } 
 function input(db: SqliteAdapter, over: Partial<DoctorInput> = {}): DoctorInput {
   return {
     home: '/owf',
-    pinnedBun: '1.4.5',
+    pinnedBun: '1.5.0',
     db,
     specKit: async () => ({ status: 'ok', pinned: '1.5.1', found: '1.5.1', install: 'uv tool …' }),
     env: {},
@@ -114,10 +114,10 @@ describe('owf doctor', () => {
     expect(wrongBun.ok).toBe(false);
     expect(byId(wrongBun, 'runtime')).toMatchObject({
       status: 'wrong',
-      detail: 'bun 1.3.0, pinned 1.4.5',
+      detail: 'bun 1.3.0, pinned 1.5.0',
     });
     expect(renderDoctor(wrongBun)[0]).toStartWith(
-      'FAIL runtime: bun 1.3.0, pinned 1.4.5; install bun 1.4.5'
+      'FAIL runtime: bun 1.3.0, pinned 1.5.0; install bun 1.5.0'
     );
     expect(renderDoctor(wrongBun).at(-1)).toBe('doctor: a required check failed; see FAIL above');
     expect(

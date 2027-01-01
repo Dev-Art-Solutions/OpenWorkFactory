@@ -97,6 +97,8 @@ jobs:
           for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control factory-inference; do
             (cd "packages/$pkg" && bun test) || exit 1
           done
+      - name: Crash/recovery suite (outage at every statement, SIGKILL, 429, lost answers, CI wait, cancel)
+        run: bash scripts/tests/owf-recovery-suite.sh
       - name: OWF factory commands (no network)
         run: bash scripts/tests/owf-factory.test.sh
       - name: Install script and credential-free demo

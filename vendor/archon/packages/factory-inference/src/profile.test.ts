@@ -3,6 +3,7 @@ import { inspect } from 'node:util';
 import { FactoryError } from '@archon/factory-contracts';
 import {
   describeProfile,
+  hostAllowed,
   hostScope,
   type InferenceProfileInput,
   parseProfile,
@@ -279,5 +280,15 @@ describe('privacy and capabilities', () => {
     expect(hostScope('172.32.0.1')).toBe('public');
     expect(hostScope('[fd12:3456::1]')).toBe('private');
     expect(hostScope('my-box.lan')).toBe('public');
+  });
+
+  test('hostAllowed matches exactly, case-insensitively and by wildcard suffix', () => {
+    expect(hostAllowed('hub.example.com', ['hub.example.com'])).toBe(true);
+    expect(hostAllowed('HUB.EXAMPLE.COM', ['hub.example.com'])).toBe(true);
+    expect(hostAllowed('hub.example.com', ['HUB.EXAMPLE.COM'])).toBe(true);
+    expect(hostAllowed('hub.example.com', ['*.example.com'])).toBe(true);
+    expect(hostAllowed('other.net', ['*.example.com'])).toBe(false);
+    expect(hostAllowed('example.com', ['*.example.com'])).toBe(false);
+    expect(hostAllowed('hub.example.com', [])).toBe(false);
   });
 });

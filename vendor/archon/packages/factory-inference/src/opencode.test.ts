@@ -215,6 +215,17 @@ describe('isolated workspace and home', () => {
     expect(env[OPENCODE_KEY_ENV]).toBe(SECRET);
     expect(env.GITHUB_TOKEN).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
+    // Temp folders stay inside the run, on Windows too.
+    for (const name of ['TMPDIR', 'TEMP', 'TMP']) expect(env[name]).toBe(join(ws.runDir, 'tmp'));
+    expect(statSync(join(ws.runDir, 'tmp')).isDirectory()).toBe(true);
+    // Nothing from the operator's folders or the repository reconfigures the server.
+    for (const name of [
+      'OPENCODE_DISABLE_CLAUDE_CODE',
+      'OPENCODE_DISABLE_PROJECT_CONFIG',
+      'OPENCODE_DISABLE_MODELS_FETCH',
+      'OPENCODE_DISABLE_AUTOUPDATE',
+    ])
+      expect(env[name]).toBe('1');
     expect(JSON.stringify(ws)).not.toContain(SECRET);
   });
 
@@ -246,14 +257,22 @@ describe('isolated workspace and home', () => {
         type: 'ollama',
         endpoint: 'http://127.0.0.1:11434/v1',
         privacy: 'local-only',
-        models: [{ id: 'qwen3:8b' }],
+        models: [{ id: 'qwen3:8b', contextTokens: 32_768 }, { id: 'other' }],
       }),
       { resolve: async () => '' }
     );
     const config = openCodeConfig(local) as {
-      providers: { owf: { settings: Record<string, unknown> } };
+      providers: {
+        owf: { settings: Record<string, unknown>; models: Record<string, Record<string, unknown>> };
+      };
     };
     expect(config.providers.owf.settings.apiKey).toBeUndefined();
+    // A known context window reaches OpenCode; an unknown one is left to its default.
+    expect(config.providers.owf.models['qwen3:8b']?.limit).toEqual({
+      context: 32_768,
+      output: 8192,
+    });
+    expect(config.providers.owf.models.other?.limit).toBeUndefined();
     const ws = await prepareOpenCodeWorkspace({ root: scratch(), runId: 'r', profile: local });
     expect(ws.childEnv({})[OPENCODE_KEY_ENV]).toBeUndefined();
   });

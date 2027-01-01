@@ -18,6 +18,8 @@ import { parseSse } from './sse';
  * Every run gets its own directory with a `workspace/` the agent works in and a
  * `home/` that holds the only OpenCode configuration it sees: one provider built
  * from an OWF profile, updates disabled, and the permission rules OWF chose.
+ * The server also ignores the repository's own OpenCode config and any skills or
+ * instructions outside the run (see `childEnv`).
  * The provider credential is never written to disk; the config names it with
  * OpenCode's documented `{env:VAR}` substitution and only the child environment
  * carries the value.
@@ -84,7 +86,24 @@ export function openCodeConfig(
         name: `OWF ${p.id}`,
         settings,
         ...(Object.keys(p.headers).length > 0 ? { headers: p.headers } : {}),
-        models: Object.fromEntries(p.models.map(m => [m.id, { name: m.id }])),
+        models: Object.fromEntries(
+          p.models.map(m => [
+            m.id,
+            {
+              name: m.id,
+              // Without it OpenCode assumes a 200k window and compacts too late for a
+              // local model served with a smaller context.
+              ...(m.contextTokens
+                ? {
+                    limit: {
+                      context: m.contextTokens,
+                      output: Math.min(8192, Math.floor(m.contextTokens / 4)),
+                    },
+                  }
+                : {}),
+            },
+          ])
+        ),
       },
     },
     permissions,
@@ -146,6 +165,7 @@ export async function prepareOpenCodeWorkspace(options: {
   await mkdir(directory, { recursive: true });
   await mkdir(configDir, { recursive: true });
   await mkdir(join(home, '.local', 'share'), { recursive: true });
+  await mkdir(join(runDir, 'tmp'), { recursive: true });
   await writeFile(
     configPath,
     `${JSON.stringify(openCodeConfig(profile, options.permissions, options.gateway), null, 2)}\n`
@@ -174,6 +194,18 @@ export async function prepareOpenCodeWorkspace(options: {
         XDG_STATE_HOME: join(home, '.local', 'state'),
         XDG_CACHE_HOME: join(home, '.cache'),
         TMPDIR: join(runDir, 'tmp'),
+        // Windows reads these, not TMPDIR; OpenCode approves its temp folder for the agent.
+        TEMP: join(runDir, 'tmp'),
+        TMP: join(runDir, 'tmp'),
+        // Measured against 2.7.0: without these the server reads skills and Claude Code
+        // instructions from the operator's own folders (it walks up from the workspace,
+        // so a run root under the user's profile picked up every skill there), lets a
+        // repository's own opencode.json change providers and permissions, and fetches
+        // the public model catalog.
+        OPENCODE_DISABLE_CLAUDE_CODE: '1',
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+        OPENCODE_DISABLE_MODELS_FETCH: '1',
+        OPENCODE_DISABLE_AUTOUPDATE: '1',
       });
       if (key !== undefined) env[OPENCODE_KEY_ENV] = key.replace(/^Bearer /, '');
       return env;

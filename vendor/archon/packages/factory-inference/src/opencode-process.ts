@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { FactoryError } from '@archon/factory-contracts';
 import type { ExecutorEvent, ExecutorPort } from './executor';
@@ -17,6 +18,11 @@ import {
  * The command is the operator's: OpenCode documents its server API but not the
  * `serve` flags, so OWF does not guess them. `{port}` in an argument is replaced
  * with a free loopback port, e.g. `["opencode", "serve", "--port", "{port}"]`.
+ *
+ * The server (2.7) answers API calls only with HTTP Basic auth as `opencode` and
+ * its server password, which it reads from OPENCODE_SERVER_PASSWORD or else makes
+ * up and prints. Each run gets a fresh random password, set in the child's
+ * environment and sent with every call; it is never written to disk.
  */
 export interface OpenCodeProcessOptions
   extends Pick<
@@ -34,6 +40,9 @@ export interface OpenCodeProcessOptions
   /** Parent environment the child's minimal environment is built from. */
   baseEnv?: Readonly<Record<string, string | undefined>>;
 }
+
+/** The user name the OpenCode server expects with its password. */
+export const OPENCODE_SERVER_USER = 'opencode';
 
 export async function freeLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -74,9 +83,14 @@ export function openCodeProcessExecutor(options: OpenCodeProcessOptions): Execut
     async *execute(request) {
       const port = await freeLoopbackPort();
       const argv = options.command.map(arg => arg.replaceAll('{port}', String(port)));
+      const password = randomBytes(24).toString('base64url');
+      const headers = {
+        authorization: `Basic ${Buffer.from(`${OPENCODE_SERVER_USER}:${password}`).toString('base64')}`,
+        ...options.headers,
+      };
       const proc = Bun.spawn(argv, {
         cwd: options.workspace.directory,
-        env: options.workspace.childEnv(options.baseEnv),
+        env: { ...options.workspace.childEnv(options.baseEnv), OPENCODE_SERVER_PASSWORD: password },
         stdin: 'ignore',
         stdout: 'ignore',
         stderr: 'pipe',
@@ -107,7 +121,7 @@ export function openCodeProcessExecutor(options: OpenCodeProcessOptions): Execut
             yield { type: 'failed', message: `opencode was not ready within ${readyTimeoutMs} ms` };
             return;
           }
-          ready = await fetch(`${baseUrl}/api/info`, { headers: options.headers })
+          ready = await fetch(`${baseUrl}/api/info`, { headers })
             .then(r => r.ok)
             .catch(() => false);
           if (!ready) await Bun.sleep(50);
@@ -115,7 +129,7 @@ export function openCodeProcessExecutor(options: OpenCodeProcessOptions): Execut
 
         const server = openCodeServerExecutor({
           baseUrl,
-          ...(options.headers ? { headers: options.headers } : {}),
+          headers,
           ...(options.permissionPolicy ? { permissionPolicy: options.permissionPolicy } : {}),
           ...(options.expectedVersion ? { expectedVersion: options.expectedVersion } : {}),
           ...(options.abortGraceMs !== undefined ? { abortGraceMs: options.abortGraceMs } : {}),

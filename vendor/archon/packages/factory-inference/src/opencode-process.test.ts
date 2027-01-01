@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeTempTree } from '@archon/paths/test-utils';
@@ -70,6 +70,8 @@ describe('OpenCode process executor (fake process)', () => {
     expect(env.XDG_CONFIG_HOME).toBe(join(ws.home, '.config'));
     expect(env.OWF_PROVIDER_API_KEY).toBe('set');
     expect(env.GITHUB_TOKEN).toBeNull();
+    // The server password reaches the child only through its environment.
+    expect(env.OPENCODE_SERVER_PASSWORD).toBe('set');
   });
 
   test('a process that exits before it is ready fails with its exit code', async () => {
@@ -240,7 +242,13 @@ describe('withDeadline', () => {
  * Optional live smoke against a real local OpenCode. Runs only when the
  * operator sets OWF_OPENCODE_SMOKE_COMMAND (the serve command with `{port}`)
  * and OWF_OPENCODE_SMOKE_ENDPOINT (a local OpenAI-compatible endpoint, e.g.
- * Ollama); no credential is embedded or required.
+ * Ollama); no credential is embedded or required. OWF_OPENCODE_SMOKE_CONTEXT is the
+ * context window the endpoint serves the model with (default 32768).
+ *
+ * The agent fixes a typo with its edit tool; shell is denied in the config (a
+ * rejected permission ends an OpenCode 2.7 session, it is not handed back to the
+ * model). Against 2.7.0 with a local 32k model this also catches a server that
+ * reads the operator's own skills: the prompt then outgrows the window.
  */
 const smokeCommand = process.env.OWF_OPENCODE_SMOKE_COMMAND;
 const smokeEndpoint = process.env.OWF_OPENCODE_SMOKE_ENDPOINT;
@@ -255,11 +263,22 @@ describe.skipIf(!smokeCommand || !smokeEndpoint)('live OpenCode smoke (optional)
         type: 'ollama',
         endpoint: smokeEndpoint,
         privacy: 'local-only',
-        models: [{ id: model }],
+        models: [
+          { id: model, contextTokens: Number(process.env.OWF_OPENCODE_SMOKE_CONTEXT ?? 32_768) },
+        ],
       }),
       { resolve: async () => '' }
     );
-    const ws = await prepareOpenCodeWorkspace({ root, runId: 'smoke', profile });
+    const ws = await prepareOpenCodeWorkspace({
+      root,
+      runId: 'smoke',
+      profile,
+      permissions: [
+        { action: 'edit', resource: '*', effect: 'allow' },
+        { action: 'shell', resource: '*', effect: 'deny' },
+      ],
+    });
+    writeFileSync(join(ws.directory, 'README.md'), '# Hello\n\nThis projct greets people.\n');
     const executor = withDeadline(
       openCodeProcessExecutor({
         workspace: ws,
@@ -271,11 +290,14 @@ describe.skipIf(!smokeCommand || !smokeEndpoint)('live OpenCode smoke (optional)
     const events = await drain(
       executor.execute({
         runId: 'smoke',
-        prompt: 'Reply with the word ok.',
+        prompt: 'Fix the spelling mistake in README.md. Change nothing else.',
         model,
         directory: ws.directory,
       })
     );
-    expect(events.at(-1)?.type).toBe('succeeded');
+    expect(events.at(-1)).toEqual({ type: 'succeeded' });
+    expect(readFileSync(join(ws.directory, 'README.md'), 'utf8')).toBe(
+      '# Hello\n\nThis project greets people.\n'
+    );
   }, 240_000);
 });

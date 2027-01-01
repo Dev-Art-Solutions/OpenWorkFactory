@@ -22,11 +22,17 @@ writeFileSync(
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     OWF_PROVIDER_API_KEY: process.env.OWF_PROVIDER_API_KEY ? 'set' : 'unset',
     GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+    OPENCODE_SERVER_PASSWORD: process.env.OPENCODE_SERVER_PASSWORD ? 'set' : 'unset',
     cwd: process.cwd(),
   })
 );
 
 if (mode === 'exit-early') process.exit(2);
+
+// Like the real server (2.7): every API call needs HTTP Basic auth as `opencode` with
+// the server password; without OPENCODE_SERVER_PASSWORD it makes up a random one.
+const PASSWORD = process.env.OPENCODE_SERVER_PASSWORD || crypto.randomUUID();
+const AUTH = `Basic ${Buffer.from(`opencode:${PASSWORD}`).toString('base64')}`;
 
 const SESSION = 'ses_proc';
 const encoder = new TextEncoder();
@@ -46,6 +52,8 @@ Bun.serve({
   hostname: '127.0.0.1',
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (req.headers.get('authorization') !== AUTH)
+      return Response.json({ error: 'unauthorized' }, { status: 401 });
     if (path === '/api/info')
       return Response.json({
         version: '2.7.0',

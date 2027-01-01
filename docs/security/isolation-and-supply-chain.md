@@ -30,61 +30,38 @@ CI runs the license check on every push and keeps the SBOM and report as the `ow
 (30 days). `bun audit` lists advisories by package name; the report matches each one against
 the versions actually locked, so an advisory for a version not installed is not counted.
 
-### Snapshot, 2027-01-01
+### Snapshot, 2027-01-01, after the upgrade to Archon `dev` 8e8441f
 
-- 1088 locked packages, 303 in the factory runtime.
-- Licenses in the factory runtime: MIT 208, Apache-2.0 41, ISC 17, BSD-3-Clause 16,
-  BlueOak-1.0.0 3, BSD-2-Clause 2, Unlicense 1, 0BSD 1; 12 platform binaries not installed
-  on the machine that ran it. Denied: none, in the runtime or elsewhere.
-- For review: `@anthropic-ai/claude-agent-sdk` 0.3.354 and its `win32-x64` binary declare
+- 899 locked packages, 248 in the factory runtime.
+- Licenses in the factory runtime: MIT 155, Apache-2.0 42, BSD-3-Clause 15, ISC 15,
+  BlueOak-1.0.0 4, BSD-2-Clause 2, 0BSD 1; 12 platform binaries not installed on the
+  machine that ran it. Denied: none, in the runtime or elsewhere.
+- For review: `@anthropic-ai/claude-agent-sdk` 0.3.358 and its `win32-x64` binary declare
   "SEE LICENSE IN …" (proprietary terms), not an SPDX license.
-- Advisories matching locked versions: factory runtime critical 2, high 24, moderate 44,
-  low 9; elsewhere (web UI, docs site, providers, dev tools) critical 2, high 57, moderate 51,
-  low 7.
+- Advisories matching locked versions: factory runtime critical 0, high 0, moderate 3, low 0;
+  elsewhere (web UI, docs site, providers, dev tools) critical 0, high 2, moderate 7, low 0.
 
-Critical and high in the factory runtime:
+Left after the upgrade:
 
 | Package | Version | Severity | Factory runtime | Advisory |
 | --- | --- | --- | --- | --- |
-| cross-spawn | 7.0.6 | critical | yes | [cross-spawn: Command injection on Windows when spawning batch files](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) |
-| proxy-addr | 2.0.7 | critical | yes | [proxy-addr vulnerable to IP spoofing via IPv4-mapped IPv6 trust subnet](https://github.com/advisories/GHSA-jqcg-44mw-7w3h) |
-| @modelcontextprotocol/sdk | 1.29.0 | high | yes | [MCP TypeScript SDK: Experimental tasks were not tied to the session that created them](https://github.com/advisories/GHSA-22jm-h49p-29qw) |
-| @modelcontextprotocol/sdk | 1.29.0 | high | yes | [MCP TypeScript SDK: One HTTP request within the default size limit could exhaust server memory during validation](https://github.com/advisories/GHSA-46jr-4wx8-v453) |
-| @modelcontextprotocol/sdk | 1.29.0 | high | yes | [MCP TypeScript SDK: HTTP server transports and handlers did not limit request body size or JSON-RPC batch length](https://github.com/advisories/GHSA-f897-62hf-6gxq) |
-| @modelcontextprotocol/sdk | 1.29.0 | high | yes | [MCP TypeScript SDK: OAuth client could send credentials to an authorization server chosen by the MCP server](https://github.com/advisories/GHSA-6qxp-vccf-f47h) |
-| body-parser | 2.2.2 | high | yes | [body-parser vulnerable to Denial of Service via trailing bytes after a compressed request body](https://github.com/advisories/GHSA-27r3-jxmh-p828) |
-| cross-spawn | 7.0.6 | high | yes | [cross-spawn: Argument injection on Windows via backslashes before a double quote](https://github.com/advisories/GHSA-m6qr-m48x-3xhh) |
-| cross-spawn | 7.0.6 | high | yes | [cross-spawn: Command injection on Windows when the command is not a plain program name or path](https://github.com/advisories/GHSA-w3gc-668g-rf8f) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to server-side request forgery via malformed IPv6 normalization](https://github.com/advisories/GHSA-f65p-4m7j-42xc) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to host confusion via percent-encoded scheme normalization](https://github.com/advisories/GHSA-jqff-g426-hqxp) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to host confusion via backslash authority introducer](https://github.com/advisories/GHSA-7p8r-x3mc-p8w7) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to host confusion via literal backslash authority delimiter](https://github.com/advisories/GHSA-v2hh-gcrm-f6hx) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to host confusion via failed IDN canonicalization](https://github.com/advisories/GHSA-4c8g-83qw-93j6) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to path traversal via percent-encoded dot segments](https://github.com/advisories/GHSA-q3j6-qgpj-74h6) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to host confusion via percent-encoded authority delimiters](https://github.com/advisories/GHSA-v39h-62p7-jpjc) |
-| fast-uri | 3.1.0 | high | yes | [fast-uri vulnerable to authority injection via an unvalidated port in serialize](https://github.com/advisories/GHSA-qw65-cvwx-89v3) |
-| hono | 4.12.18 | high | yes | [hono: CORS Middleware reflects any Origin with credentials when `origin` defaults to the wildcard](https://github.com/advisories/GHSA-88fw-hqm2-52qc) |
-| ip-address | 10.1.0 | high | yes | [ip-address: Address4 decodes leading-zero octets as decimal while resolvers decode them as octal, allowing SSRF and trust-boundary bypass](https://github.com/advisories/GHSA-mwp4-54f8-5fhr) |
-| ws | 8.21.3 | high | yes | [ws: Memory exhaustion DoS via unbounded automatic pong responses](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) |
-| ws | 8.21.3 | high | yes | [ws: Memory exhaustion DoS via retained backing buffers](https://github.com/advisories/GHSA-rx28-c24h-x234) |
-| ws | 8.21.3 | high | yes | [ws: DoS via uncaught TypeError when parsing WebSocket frames](https://github.com/advisories/GHSA-w7p6-25gg-jppr) |
-| ws | 8.21.3 | high | yes | [ws: DoS via unaborted decompression after payload limit exceeded](https://github.com/advisories/GHSA-8862-65x6-997w) |
-| ws | 8.21.3 | high | yes | [ws: DoS via event loop blocking when parsing WebSocket frames](https://github.com/advisories/GHSA-25qv-j4h4-x525) |
-| zod | 4.4.3 | high | yes | [Zod can exhaust memory while validating oversized constrained collections](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5) |
-| zod | 4.3.6 | high | yes | [Zod can exhaust memory while validating oversized constrained collections](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5) |
+| minimatch | 11.0.13 | moderate | yes | [minimatch: Superlinear Compile-Time CPU DoS in mergeRows via Repeated #mergeKeys Recomputation](https://github.com/advisories/GHSA-p9q2-3w37-w9wr) |
+| minimatch | 11.0.13 | moderate | yes | [minimatch: DFA cache eviction bypass causes excessive memory retention in minimatch with fixed patterns](https://github.com/advisories/GHSA-69rp-mmxg-f33g) |
+| minimatch | 11.0.13 | moderate | yes | [minimatch cache weight ignores optimizationLevel:2 row expansion, retaining about 50 MB per 144-byte pattern and exhausting the Node.js heap](https://github.com/advisories/GHSA-x3pc-7mcg-p4r2) |
+| domutils | 3.2.2 | high | no | [domutils: Many nodes from deeply nested or wide documents cause excessive CPU use in removeSubsets()](https://github.com/advisories/GHSA-42h4-gpjh-8xhf) |
+| domutils | 3.2.2 | high | no | [domutils: Nested feed items multiply media objects in getFeed()](https://github.com/advisories/GHSA-67qx-9g9r-35qr) |
 
-Every one of them comes in through the pinned Archon upstream, none through a package
-OWF added: the OWF packages' own dependencies (`zod` 4.6.7, `yaml` 2.9.0) match no advisory.
-`cross-spawn` and `proxy-addr` arrive via `@modelcontextprotocol/sdk` (and `express` under it),
-a peer of `@anthropic-ai/claude-agent-sdk`, which `@archon/providers` and so `@archon/core` load.
-Whether each advisory is reachable in the way OWF uses the package has not been assessed one
-by one.
+The snapshot before it (same day, Archon v0.21.2) had factory runtime critical 2, high 24,
+moderate 44, low 9 and elsewhere critical 2, high 57, moderate 51, low 7, among them
+`cross-spawn` 7.0.6 and `proxy-addr` 2.0.7 (critical) and `@modelcontextprotocol/sdk` 1.29.0
+(high). The owner approved moving the pin to Archon `dev` to clear them (evidence/UPG-01.md).
 
 ## Unresolved risks
 
-1. **Upstream advisories (above).** Not fixed here: the Archon snapshot is pinned and changed
-   only by a reviewed upgrade. Moving the lockfile past these versions is an owner decision
-   (a new upstream pin, then the baseline and factory suites again).
+1. **Upstream pin is unreleased.** Archon is pinned to `dev` commit 8e8441f, not a release,
+   by owner decision, to clear the advisories above. Move the pin to the next Archon release
+   when one is out (docs/operations/upstream-updates.md). The two `domutils` advisories sit
+   outside the factory runtime; whether they are reachable has not been assessed.
 2. **No sandbox for risky roles.** Developer, QA, designer, documentation and reviewer roles
    need non-root execution without egress; no Archon backend offers both, so those runs are
    refused rather than run weaker. Until a non-root container runner exists, model-written

@@ -70,16 +70,26 @@ for id in $lint_ids; do
   fi
 done
 
-step "test:cli" bun run test --plan cli
-step "test:core" bun run test --plan core
+# The test shards this Archon version has, from its own usage line
+# ("Usage: bun run test --plan <cli|core|...>"), so a shard upstream adds or drops
+# is followed without editing this script.
+shards="$(bun run scripts/repo-tests.ts --plan '?' 2>&1 | sed -n 's/.*--plan <\([a-z|-]*\)>.*/\1/p' | head -n1 | tr '|' ' ')"
+[ -n "$shards" ] || { echo "could not read the test shards from scripts/repo-tests.ts" >&2; exit 2; }
+has_shard() { case " $shards " in *" $1 "*) return 0 ;; esac; return 1; }
+
+has_shard cli && step "test:cli" bun run test --plan cli
+has_shard core && step "test:core" bun run test --plan core
 for manifest in packages/*/package.json; do
   pkg="$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$manifest" | head -n1)"
   case "$pkg" in @archon/cli|@archon/core) continue ;; esac
   grep -q '"test"' "$manifest" || continue
   step "test:$pkg" bun --filter "$pkg" test
 done
-step "test:scripts" bun run test --plan scripts
-step "test:pack" bun run test --plan pack
+# The remaining shards; `packages` is covered package by package above.
+for shard in $shards; do
+  case "$shard" in cli|core|packages) continue ;; esac
+  step "test:$shard" bun run test --plan "$shard"
+done
 
 validate_ids="$(sed -n "s/^ *id: '\([a-z-]*\)',/\1/p" scripts/validate.ts)"
 for id in $validate_ids; do

@@ -127,6 +127,20 @@ jobs:
     name: Upstream Archon baseline
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # A scratch server for Archon's postgres test set (validate:postgres-tests); the
+    # same image, pinned by digest, as compose.yaml. Nothing else uses it.
+    services:
+      postgres:
+        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,6 +157,8 @@ jobs:
       - name: Archon checks, one step at a time
         # Fails only on a failure not listed in the known-failures file; every
         # known failure is still printed and listed in the job summary.
+        env:
+          ARCHON_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
           set -o pipefail
           bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt \

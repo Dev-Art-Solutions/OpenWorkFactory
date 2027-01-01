@@ -1,11 +1,10 @@
 # Upstream Archon checks known to fail in this repository on Linux CI, by
 # scripts/archon-baseline.sh step name. CI still prints and reports each of them;
 # only a failure not listed here fails the job, and a listed step that passes is reported.
-# Source: CI run 52899033154 (2026-12-31). Failing tests per step are in evidence/P00-05a.md.
+# Source: CI run 53205499956 (2027-01-01, Archon dev 8e8441f; evidence/UPG-01.md). The first
+# list, for v0.21.2, came from CI run 52899033154 (evidence/P00-05a.md).
 test:cli
-test:core
 test:@archon/git
 test:@archon/workflows
 test:scripts
-validate:generated-files
 validate:ratchet

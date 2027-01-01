@@ -5,6 +5,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { type DoctorProbes, realDoctorProbes, renderDoctor, runDoctor } from './doctor';
 import { pilotForge, pilotWork, readPilotConfig } from './pilot';
+import { renderVersion, versionInfo } from './version';
 import {
   LocalDeliveryAdapter,
   LocalKnowledgeProvider,
@@ -121,10 +122,12 @@ export const FACTORY_COMMANDS = [
   'board',
   'doctor',
   'pilot',
+  'version',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
 
+  owf version                                        the OpenWorkFactory version, engine, schema and upstream pins
   owf init [--name <workspace>]                     create the local workspace (once per OWF home)
   owf doctor                                         what this machine can do, found by probing it:
                        runtime, home, database (required); git, Ollama, InferHub, Spec Kit, Docker, Harness2
@@ -350,6 +353,13 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
     });
     const [command, sub, arg] = positionals;
     const now = () => (env.clock ?? (() => new Date()))();
+
+    if (command === 'version') {
+      if (sub !== undefined) throw new UsageError('version');
+      const info = versionInfo();
+      print(renderVersion(info), info);
+      return 0;
+    }
 
     if (command === 'doctor') {
       if (sub !== undefined) throw new UsageError('doctor');

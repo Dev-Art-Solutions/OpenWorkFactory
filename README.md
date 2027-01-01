@@ -4,7 +4,9 @@ An open-source, local-first autonomous work factory for independently verified A
 
 ## Project status
 
-Bootstrap only. The imported components are upstream source snapshots, not yet integrated or certified as a working product.
+Version 0.1.0 is prepared and not released: the release awaits the owner's decision. Milestones M00–M11 are done, M12 ends with the release gate, and one card is blocked: the Dev Art deployment adapter, which needs a connector contract.
+
+The factory runs locally with no account or key. Some adapters are verified live, and others only against contract fixtures. The [capability matrix](docs/capability-matrix.md) shows which is which, and [CHANGELOG.md](CHANGELOG.md) lists what 0.1.0 contains and its known limitations.
 
 ## Local quickstart
 
@@ -22,6 +24,8 @@ bash scripts/owf serve                      # Archon server on http://127.0.0.1:
 
 With Docker instead: `docker compose up -d --build` (SQLite), or `docker compose --profile postgres up -d --build` (PostgreSQL). [Quickstart](docs/setup/quickstart.md) covers the install, the demo, every doctor check, Compose, Ollama, InferHub, Spec Kit and the options.
 
+`bash scripts/owf version` prints the OpenWorkFactory version, the engine, the schema steps and the upstream pins.
+
 `scripts/owf` runs the pinned Archon CLI with the OpenWorkFactory local profile: `OWF=1`, its own home `~/.owf` (never Archon's `~/.archon`), loopback `127.0.0.1`, port `3190` and telemetry off. Override with `OWF_HOME`, `OWF_HOST` and `OWF_PORT`. Every other argument goes to Archon unchanged, for example `bash scripts/owf workflow list`.
 
 Checks used by CI (`.github/workflows/ci.yml`):
@@ -35,6 +39,8 @@ bash scripts/tests/owf-profile.test.sh
 bash scripts/tests/owf-factory.test.sh            # factory commands, no network
 bash scripts/tests/owf-m02-gate.test.sh           # standalone local operation end to end
 bash scripts/tests/owf-install.test.sh            # install script checks and the demo
+bash scripts/tests/upstream-update.test.sh        # integration-branch upstream updates, on fixtures
+bun scripts/release-check.ts                      # notices, links, quickstart commands, capability matrix
 bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt
 ```
 
@@ -49,6 +55,10 @@ How many agents, projects and model slots one install handles, and when to use P
 What is isolated, how plugins are gated, the SBOM and license check, and the open supply-chain risks: [Isolation and supply chain](docs/security/isolation-and-supply-chain.md).
 
 How to run the supervised pilot on real work, with a person watching every step: [Supervised pilot](docs/operations/supervised-pilot.md).
+
+Moving to a newer version, with the database backup that comes first: [Upgrading](docs/operations/upgrade.md). Moving a vendored upstream to a newer commit, on a reviewed integration branch: [Upstream updates](docs/operations/upstream-updates.md).
+
+Reporting a vulnerability: [SECURITY.md](SECURITY.md). Making a change: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 
@@ -69,4 +79,4 @@ OpenWorkFactory builds on [Archon](https://github.com/coleam00/Archon) by Cole M
 
 ## Start implementing
 
-OpenCode and other coding agents: read [AGENTS.md](AGENTS.md), then [NEXT.md](docs/implementation/NEXT.md) and its single task card. Complete cards sequentially on a phase branch, commit each card, and submit one PR per phase after its gate passes. Claude Code, OpenCode and other agents can hand off the same branch via NEXT.md; await review before the next phase. Do not scan the full vendor tree or read the complete architecture at startup. The imported source snapshots are not yet integrated or certified.
+OpenCode and other coding agents: read [AGENTS.md](AGENTS.md), then [NEXT.md](docs/implementation/NEXT.md) and its single task card. Complete cards sequentially on a phase branch, commit each card, and submit one PR per phase after its gate passes. Claude Code, OpenCode and other agents can hand off the same branch via NEXT.md; await review before the next phase. Do not scan the full vendor tree or read the complete architecture at startup.

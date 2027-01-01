@@ -198,6 +198,10 @@ Spec Kit is a pinned external CLI (`integrations/spec-kit/spec-kit.lock.json`). 
 | `OWF_PORT` | `3190` | `compose.yaml`: the loopback port published on the host |
 | `ARCHON_TELEMETRY_DISABLED` | `1` | telemetry stays off unless you set it otherwise |
 
+## Upgrading
+
+`bash scripts/owf version` shows the version you run. To move to a newer one, follow [Upgrading](../operations/upgrade.md): on SQLite, the first command after the upgrade backs up the database before it adds new schema steps; on PostgreSQL, you take the backup and confirm it.
+
 ## What this does not cover
 
 - **Network isolation** for QA and harness runs is not available yet. The doctor does not claim it.

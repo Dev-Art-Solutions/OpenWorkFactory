@@ -64,6 +64,10 @@ jobs:
           bash scripts/tests/owf-supply-chain.test.sh
           bun scripts/supply-chain-report.ts --root vendor/archon --sbom "$RUNNER_TEMP/owf-sbom.cdx.json" --report "$RUNNER_TEMP/owf-supply-chain.md"
           cat "$RUNNER_TEMP/owf-supply-chain.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Release artifact checks (version, notices, links, quickstart commands, capability matrix)
+        run: bash scripts/tests/release-check.test.sh
+      - name: Upstream updates on an integration branch (fixture repositories)
+        run: bash scripts/tests/upstream-update.test.sh
       - name: Upload SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

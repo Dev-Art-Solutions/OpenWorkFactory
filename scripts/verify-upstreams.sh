@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Verify the pinned upstream source snapshots recorded in upstreams.lock.json.
 #
-# For every upstream entry the script checks, at an explicit baseline revision:
+# For every upstream entry the script checks, at its baseline revision (the
+# entry's baselineCommit when it has one, set by scripts/upstream-update.sh;
+# otherwise the original import commit; --baseline overrides both):
 #   * the localPath exists as a tree,
 #   * its git tree SHA equals the recorded treeSha (pristine import),
 #   * a license file exists inside it and matches the declared license.
@@ -20,12 +22,12 @@ set -euo pipefail
 DEFAULT_BASELINE="d822c70c4d7c3ffd3872b53e318a09e61e61bb8b"
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 repo_root="$(git rev-parse --show-toplevel)"
 manifest="$repo_root/upstreams.lock.json"
-baseline="$DEFAULT_BASELINE"
+baseline=""
 current="HEAD"
 strict_current=0
 
@@ -45,11 +47,12 @@ if [ ! -f "$manifest" ]; then
   exit 1
 fi
 
-# Emit one tab-separated line per upstream: id, localPath, treeSha, license.
+# Emit one tab-separated line per upstream: id, localPath, treeSha, license, baselineCommit.
+# A missing baselineCommit prints as "-" so `read` keeps the fields in place.
 parse_manifest() {
   local file="$1"
   if command -v jq >/dev/null 2>&1; then
-    jq -r '.upstreams[] | [.id, .localPath, .treeSha, .license] | @tsv' "$file"
+    jq -r '.upstreams[] | [.id, .localPath, .treeSha, .license, (.baselineCommit // "-")] | @tsv' "$file"
     return
   fi
   local py
@@ -60,7 +63,7 @@ import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     data = json.load(f)
 for u in data["upstreams"]:
-    print("\t".join(str(u.get(k, "")) for k in ("id", "localPath", "treeSha", "license")))
+    print("\t".join([str(u.get(k, "")) for k in ("id", "localPath", "treeSha", "license")] + [u.get("baselineCommit") or "-"]))
 ' "$file"
       return
     fi
@@ -69,7 +72,7 @@ for u in data["upstreams"]:
     node -e '
 const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 for (const u of data.upstreams) {
-  console.log(["id", "localPath", "treeSha", "license"].map(k => u[k] ?? "").join("\t"));
+  console.log([...["id", "localPath", "treeSha", "license"].map(k => u[k] ?? ""), u.baselineCommit || "-"].join("\t"));
 }
 ' "$file"
     return
@@ -94,8 +97,13 @@ find_license() {
     | grep -E -i -m1 '^(LICENSE|LICENCE|COPYING)(\.[A-Za-z]+)?$' || true
 }
 
-if ! baseline_commit="$(git -C "$repo_root" rev-parse --verify --quiet "$baseline^{commit}")"; then
-  echo "FAIL baseline revision not found: $baseline (shallow clone? run git fetch --unshallow)" >&2
+# Resolve a baseline revision to a commit, or print nothing.
+resolve_commit() {
+  git -C "$repo_root" rev-parse --verify --quiet "$1^{commit}" 2>/dev/null || true
+}
+default_baseline="${baseline:-$DEFAULT_BASELINE}"
+if [ -z "$(resolve_commit "$default_baseline")" ]; then
+  echo "FAIL baseline revision not found: $default_baseline (shallow clone? run git fetch --unshallow)" >&2
   exit 1
 fi
 if ! current_commit="$(git -C "$repo_root" rev-parse --verify --quiet "$current^{commit}")"; then
@@ -110,14 +118,25 @@ if [ -z "$entries" ]; then
 fi
 
 echo "manifest: $manifest"
-echo "baseline: $baseline_commit"
+echo "baseline: $(resolve_commit "$default_baseline")"
 echo "current:  $current_commit"
 
 failures=0
 fail() { echo "FAIL [$1] $2"; failures=$((failures + 1)); }
 
-while IFS=$'\t' read -r id path tree_sha license; do
+while IFS=$'\t' read -r id path tree_sha license entry_baseline; do
   id="${id%$'\r'}"; path="${path%$'\r'}"; tree_sha="${tree_sha%$'\r'}"; license="${license%$'\r'}"
+  entry_baseline="${entry_baseline%$'\r'}"
+  if [ -z "$baseline" ] && [ -n "$entry_baseline" ] && [ "$entry_baseline" != "-" ]; then
+    baseline_commit="$(resolve_commit "$entry_baseline")"
+    if [ -z "$baseline_commit" ]; then
+      fail "$id" "baselineCommit $entry_baseline not found (shallow clone? run git fetch --unshallow)"
+      continue
+    fi
+    echo "note [$id] baseline from the manifest: $baseline_commit"
+  else
+    baseline_commit="$(resolve_commit "$default_baseline")"
+  fi
   if [ -z "$id" ] || [ -z "$path" ] || [ -z "$tree_sha" ] || [ -z "$license" ]; then
     fail "${id:-?}" "manifest entry is missing id, localPath, treeSha or license"
     continue

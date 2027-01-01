@@ -8,7 +8,7 @@ describe('quickstart profile examples', () => {
   const doc = readFileSync(
     resolve(import.meta.dir, '../../../../../docs/setup/quickstart.md'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n'); // a Windows checkout may have CRLF
   const blocks = [...doc.matchAll(/```json\n([\s\S]*?)```/g)].map(m => JSON.parse(m[1] as string));
 
   test('there are examples for Ollama and InferHub, and each one parses', () => {

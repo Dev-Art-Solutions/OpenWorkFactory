@@ -48,6 +48,8 @@ How many agents, projects and model slots one install handles, and when to use P
 
 What is isolated, how plugins are gated, the SBOM and license check, and the open supply-chain risks: [Isolation and supply chain](docs/security/isolation-and-supply-chain.md).
 
+How to run the supervised pilot on real work, with a person watching every step: [Supervised pilot](docs/operations/supervised-pilot.md).
+
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 
 ## Source layout

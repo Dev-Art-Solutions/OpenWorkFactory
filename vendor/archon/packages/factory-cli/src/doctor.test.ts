@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -52,6 +52,7 @@ function probes(over: Partial<DoctorProbes> & { urls?: Record<string, Answer> } 
         : null;
     },
     writable: async () => true,
+    installedPlugins: async () => [],
     platform: 'linux',
     bunVersion: '1.4.5',
     ...over,
@@ -88,7 +89,9 @@ describe('owf doctor', () => {
       ['spec-kit', 'ok'],
       ['docker', 'ok'],
       ['harness2', 'ok'],
+      ['plugins', 'ok'],
     ]);
+    expect(byId(r, 'plugins').detail).toBe('no Archon plugins installed');
     expect(byId(r, 'database').detail).toBe(
       `sqlite; ${SCHEMA_STEPS.length} schema steps applied; integrity ok`
     );
@@ -359,6 +362,61 @@ describe('owf doctor', () => {
     );
     expect(byId(odd, 'ollama').detail).toBe('OWF_OLLAMA_URL is not a URL');
     expect(byId(odd, 'inferhub').detail).toBe('OWF_INFERHUB_URL must be http or https');
+  });
+
+  test('an installed plugin no one approved fails the report; an approved one passes', async () => {
+    const { db } = await migrated();
+    let asked = '';
+    const p = probes({
+      installedPlugins: async dir => {
+        asked = dir;
+        return ['acme/tool', 'coleam00/Archon/plugins/provider-x'];
+      },
+    }).p;
+    const r = await runDoctor(input(db), p);
+    expect(asked).toBe(join('/owf', 'plugins'));
+    expect(r.ok).toBe(false);
+    expect(byId(r, 'plugins')).toMatchObject({
+      required: true,
+      status: 'wrong',
+      detail: 'not approved: acme/tool, coleam00/Archon/plugins/provider-x',
+    });
+    expect(renderDoctor(r)).toContain(
+      'FAIL plugins: not approved: acme/tool, coleam00/Archon/plugins/provider-x; plugins are checksum-checked, not signed; remove each with scripts/owf plugin remove <id>, or list a reviewed id in OWF_APPROVED_PLUGINS'
+    );
+    const one = await runDoctor(input(db, { env: { OWF_APPROVED_PLUGINS: ' ACME/tool ,' } }), p);
+    expect(one.ok).toBe(false);
+    expect(byId(one, 'plugins').detail).toBe('not approved: coleam00/Archon/plugins/provider-x');
+    const both = await runDoctor(
+      input(db, {
+        env: { OWF_APPROVED_PLUGINS: 'acme/tool,coleam00/archon/plugins/provider-x' },
+      }),
+      p
+    );
+    expect(both.ok).toBe(true);
+    expect(byId(both, 'plugins')).toMatchObject({
+      required: false,
+      status: 'ok',
+      detail: '2 approved: acme/tool, coleam00/Archon/plugins/provider-x',
+    });
+  });
+
+  test('the real plugin probe reads receipts under installed/ only, never a pack tree', async () => {
+    const { dir } = await migrated();
+    const plugins = join(dir, 'plugins');
+    const real = realDoctorProbes();
+    expect(await real.installedPlugins(plugins)).toEqual([]);
+    for (const at of [
+      ['installed', 'acme', 'tool'],
+      ['installed', 'acme', 'mono', 'plugins', 'x'],
+      ['packs', 'acme', 'pack', 'abc123'],
+    ]) {
+      mkdirSync(join(plugins, ...at), { recursive: true });
+      writeFileSync(join(plugins, ...at, 'receipt.json'), '{}');
+    }
+    mkdirSync(join(plugins, 'installed', 'acme', 'empty'), { recursive: true });
+    writeFileSync(join(plugins, 'installed', 'receipt.json'), '{}');
+    expect(await real.installedPlugins(plugins)).toEqual(['acme/mono/plugins/x', 'acme/tool']);
   });
 
   test('the real probes: a missing program is null, a closed port is null, writability is tried', async () => {

@@ -140,7 +140,8 @@ describe('secrets', () => {
       NPM_TOKEN: 'npm-live',
     };
     const env = inheritedEnv(parent);
-    expect(Object.keys(env).sort()).toEqual(['HOME', 'PATH']);
+    // Not HOME either: the runner's home holds its SSH keys and forge credentials.
+    expect(Object.keys(env).sort()).toEqual(['PATH']);
     expect(JSON.stringify(env)).not.toMatch(/live|pw@|merge-token/);
   });
 

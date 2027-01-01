@@ -25,6 +25,7 @@ const probes: DoctorProbes = {
   run: async () => null,
   get: async () => null,
   writable: async () => true,
+  installedPlugins: async () => [],
   platform: 'linux',
   bunVersion: process.versions.bun,
 };

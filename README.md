@@ -44,6 +44,8 @@ The engineering-team gates (review, repair loop, QA, design, documentation) are 
 
 Roles, workflows and scoped MCP tools are imported and exported as versioned packs, starting from templates: see [Custom packs](docs/guide/custom-packs.md).
 
+What is isolated, how plugins are gated, the SBOM and license check, and the open supply-chain risks: [Isolation and supply chain](docs/security/isolation-and-supply-chain.md).
+
 Spec Kit is a pinned external CLI: see [integrations/spec-kit](integrations/spec-kit/README.md) and `bash scripts/check-spec-kit.sh`.
 
 ## Source layout

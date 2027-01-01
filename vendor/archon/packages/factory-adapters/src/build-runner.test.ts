@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -48,6 +48,15 @@ writeFileSync('dist/out.txt', 'built');
 console.log('built ok');
 `,
   'scripts/lint.ts': `console.log('lint clean');\n`,
+  'scripts/creds.ts': `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+const creds = join(homedir(), '.git-credentials');
+console.log('home=' + homedir());
+console.log('tmp=' + tmpdir());
+console.log('creds=' + (existsSync(creds) ? readFileSync(creds, 'utf8').trim() : 'absent'));
+writeFileSync(join(tmpdir(), 'scratch.txt'), 'x');
+`,
   'scripts/unit.ts': `import { mkdirSync, writeFileSync } from 'node:fs';
 mkdirSync('reports', { recursive: true });
 writeFileSync('reports/junit.xml', '<testsuite tests="3" failures="0"/>');
@@ -90,7 +99,7 @@ function policy(overrides: Partial<BuildPolicy> = {}): BuildPolicy {
   });
 }
 
-async function setup() {
+async function setup(parentEnv: Record<string, string | undefined> = process.env) {
   const root = mkdtempSync(join(tmpdir(), 'owf-build-'));
   roots.push(root);
   const repo = join(root, 'repo');
@@ -153,9 +162,12 @@ async function setup() {
   const runner = buildRunner(db, WS, {
     artifacts,
     executor: { name: 'owf-build-runner', version: '0.21.2' },
-    env: { ...process.env, OWF_TEST_SECRET: 's3cr3t' },
+    env: { ...parentEnv, OWF_TEST_SECRET: 's3cr3t' },
   });
-  const run = (p: BuildPolicy, extra: { commit?: string; approved?: string } = {}) =>
+  const run = (
+    p: BuildPolicy,
+    extra: { commit?: string; approved?: string; executorEnv?: Record<string, string> } = {}
+  ) =>
     runner.run({
       projectId: PJ,
       taskId: task.id,
@@ -164,6 +176,7 @@ async function setup() {
       commit: extra.commit ?? commit,
       policy: p,
       approvedPolicyHash: extra.approved ?? buildPolicyHash(p),
+      ...(extra.executorEnv ? { executorEnv: extra.executorEnv } : {}),
     });
   const text = async (id: string) => new TextDecoder().decode(await artifacts.read(id));
   const rows = async () =>
@@ -182,6 +195,53 @@ async function setup() {
 }
 
 describe('trusted build runner (G2)', () => {
+  test('a step gets a fresh home and temp folder: the runner home and its credentials are out of reach', async () => {
+    const hostHome = mkdtempSync(join(tmpdir(), 'owf-host-home-'));
+    roots.push(hostHome);
+    writeFileSync(join(hostHome, '.git-credentials'), 'https://owf:ghp_livehosttoken@github.com\n');
+    const hostTmp = join(hostHome, 'tmp');
+    mkdirSync(hostTmp);
+    const { run, text } = await setup({
+      ...process.env,
+      HOME: hostHome,
+      USERPROFILE: hostHome,
+      TMP: hostTmp,
+      TEMP: hostTmp,
+      TMPDIR: hostTmp,
+    });
+    const creds = {
+      name: 'creds',
+      gate: 'G2' as const,
+      argv: [BUN, 'scripts/creds.ts'],
+      timeoutMs: 30_000,
+      required: true,
+      reports: [],
+    };
+    const result = await run(policy({ steps: [creds] }));
+    expect(result.status).toBe('PASS');
+    const log = await text(result.steps[0]?.logArtifactId as string);
+    expect(log).toContain('creds=absent');
+    expect(log).not.toContain('ghp_livehosttoken');
+    const home = /home=(.+)/.exec(log)?.[1]?.trim() as string;
+    const tmp = /tmp=(.+)/.exec(log)?.[1]?.trim() as string;
+    expect(home).not.toBe(hostHome);
+    expect(tmp.startsWith(hostTmp)).toBe(false);
+    // The fresh folders are gone once the build is over.
+    expect(existsSync(home)).toBe(false);
+    expect(existsSync(join(tmp, 'scratch.txt'))).toBe(false);
+
+    // An executor that gives the run its own home keeps it.
+    const own = mkdtempSync(join(tmpdir(), 'owf-exec-home-'));
+    roots.push(own);
+    const r2 = await run(policy({ steps: [creds] }), {
+      executorEnv: { HOME: own, USERPROFILE: own },
+    });
+    expect(r2.status).toBe('PASS');
+    const log2 = await text(r2.steps[0]?.logArtifactId as string);
+    expect(log2).toContain(`home=${own}`);
+    expect(existsSync(own)).toBe(true);
+  });
+
   test('a passing policy records real exit codes, logs, reports and evidence at the commit', async () => {
     const { commit, run, text, rows, artifacts } = await setup();
     const result = await run(policy());

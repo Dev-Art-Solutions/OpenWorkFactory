@@ -59,6 +59,19 @@ jobs:
         env:
           OWF_HOME: ${{ runner.temp }}/owf-install-home
         run: bash scripts/install.sh
+      - name: Supply chain (license policy, SBOM, action pins)
+        run: |
+          bash scripts/tests/owf-supply-chain.test.sh
+          bun scripts/supply-chain-report.ts --root vendor/archon --sbom "$RUNNER_TEMP/owf-sbom.cdx.json" --report "$RUNNER_TEMP/owf-supply-chain.md"
+          cat "$RUNNER_TEMP/owf-supply-chain.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: owf-sbom
+          path: |
+            ${{ runner.temp }}/owf-sbom.cdx.json
+            ${{ runner.temp }}/owf-supply-chain.md
+          retention-days: 30
       - name: Compose file is valid (SQLite default and postgres profile)
         run: |
           docker compose -f compose.yaml config -q

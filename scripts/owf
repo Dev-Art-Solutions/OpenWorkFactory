@@ -49,6 +49,20 @@ if [ "${1:-}" = "profile" ]; then
   exit 0
 fi
 
+# Plugins: Archon checks a plugin against its own release's checksums, which proves the
+# download, not who wrote it. OWF installs no unsigned code unless a person has reviewed it
+# and says so; `owf doctor` fails on an installed plugin not listed in OWF_APPROVED_PLUGINS.
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "plugin" ] && { [ "$arg" = "add" ] || [ "$arg" = "update" ]; } \
+    && [ "${OWF_ALLOW_UNSIGNED_PLUGINS:-}" != "1" ]; then
+    echo "owf: refusing 'plugin $arg': Archon plugins are checksum-checked, not signed." >&2
+    echo "owf: review the plugin's source, then rerun with OWF_ALLOW_UNSIGNED_PLUGINS=1 and list its id in OWF_APPROVED_PLUGINS." >&2
+    exit 3
+  fi
+  prev="$arg"
+done
+
 mkdir -p "$ARCHON_HOME"
 # Archon's CLI parses every flag against one global table before routing, so the
 # factory commands are routed here, first. Keep in step with FACTORY_COMMANDS.

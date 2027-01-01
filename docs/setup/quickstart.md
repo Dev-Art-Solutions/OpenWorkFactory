@@ -73,6 +73,7 @@ It exits 0 when every required check passes and 1 when one fails.
 | `spec-kit` | no | `specify --version` against `integrations/spec-kit/spec-kit.lock.json` | install it (see Spec Kit below); discover and import still work without it |
 | `docker` | no | `docker version` (whether the engine answers) | Compose and container QA need Docker |
 | `harness2` | no | the platform | the pinned Harness2 imports `fcntl`, so it runs on Linux, in WSL or in a container only |
+| `plugins` | yes, when a plugin is installed | lists the receipts under `<OWF home>/plugins/installed` | every installed Archon plugin must be listed in `OWF_APPROVED_PLUGINS` (comma-separated ids), or removed; see [Isolation and supply chain](../security/isolation-and-supply-chain.md) |
 
 Archon's own `doctor` (providers, assistant login, Archon config) is still there: `bash scripts/owf archon doctor`.
 

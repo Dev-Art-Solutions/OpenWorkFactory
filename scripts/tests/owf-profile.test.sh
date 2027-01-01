@@ -50,6 +50,25 @@ refused="$(HOME="$user" USERPROFILE="$user" OWF_HOME="$user/.archon" bash "$owf"
 check "Archon's own home is refused" test "$code" -eq 2
 check "refusal says why" grep -q "Archon's own default home" <<< "$refused"
 
+# Unsigned plugins: install and update are refused before Archon runs, nothing lands in the home.
+for argv in "plugin add acme/tool" "plugin update acme/tool@v2" "archon plugin add acme/tool" "--cwd . plugin add acme/tool"; do
+  # shellcheck disable=SC2086
+  out="$(env -u OWF_ALLOW_UNSIGNED_PLUGINS HOME="$user" USERPROFILE="$user" OWF_HOME="$tmp/plugins-home" bash "$owf" $argv 2>&1)"; code=$?
+  check "unsigned plugin refused: owf $argv" test "$code" -eq 3
+  check "refusal names the reason: owf $argv" grep -q "checksum-checked, not signed" <<< "$out"
+done
+check "a refused install writes no home" test ! -e "$tmp/plugins-home"
+if [ -d "$repo_root/vendor/archon/node_modules" ]; then
+  # With the override, the command reaches Archon (which rejects the malformed id locally).
+  out="$(HOME="$user" USERPROFILE="$user" OWF_HOME="$tmp/plugins-home" OWF_ALLOW_UNSIGNED_PLUGINS=1 bash "$owf" plugin add 'not a plugin id' 2>&1)"
+  check "override passes the command to Archon" bash -c '! grep -q "not signed" <<< "$1"' _ "$out"
+  out="$(HOME="$user" USERPROFILE="$user" OWF_HOME="$tmp/plugins-home" bash "$owf" plugin list 2>&1)"; code=$?
+  check "plugin list is not gated" test "$code" -eq 0
+else
+  echo "SKIP plugin override reaches Archon (install vendor/archon)"
+  skipped=$((skipped + 1))
+fi
+
 if [ ! -f "$repo_root/vendor/archon/packages/web/dist/index.html" ] || [ ! -d "$repo_root/vendor/archon/node_modules" ]; then
   echo "SKIP owf serve on loopback (install vendor/archon and run bun run build:web there)"
   skipped=$((skipped + 1))

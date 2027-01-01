@@ -10,8 +10,8 @@
  * needing its `auth.secret`.
  */
 import { execFile } from 'node:child_process';
-import { rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readdir, rm, writeFile } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
 import { SCHEMA_STEPS } from '@archon/factory-store';
 
 export type CheckStatus = 'ok' | 'missing' | 'wrong' | 'unavailable';
@@ -42,6 +42,8 @@ export interface DoctorProbes {
   get(url: string): Promise<{ status: number; body: string } | null>;
   /** Can a file be written in this directory? */
   writable(dir: string): Promise<boolean>;
+  /** Ids (`owner/repo[/path]`) of the Archon plugins installed under `pluginsDir`. */
+  installedPlugins(pluginsDir: string): Promise<string[]>;
   platform: string;
   bunVersion: string | undefined;
 }
@@ -326,6 +328,36 @@ export async function runDoctor(input: DoctorInput, probes: DoctorProbes): Promi
         }
   );
 
+  // Plugins: Archon installs plugins checked against their own release's checksums, which
+  // proves the download, not the author. OWF runs no plugin a person has not approved.
+  const installed = await probes.installedPlugins(join(input.home, 'plugins'));
+  const approved = new Set(
+    (input.env.OWF_APPROVED_PLUGINS ?? '')
+      .split(',')
+      .map(id => id.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const unapproved = installed.filter(id => !approved.has(id.toLowerCase()));
+  add(
+    unapproved.length > 0
+      ? {
+          id: 'plugins',
+          required: true,
+          status: 'wrong',
+          detail: `not approved: ${unapproved.join(', ')}`,
+          hint: 'plugins are checksum-checked, not signed; remove each with scripts/owf plugin remove <id>, or list a reviewed id in OWF_APPROVED_PLUGINS',
+        }
+      : {
+          id: 'plugins',
+          required: false,
+          status: 'ok',
+          detail:
+            installed.length === 0
+              ? 'no Archon plugins installed'
+              : `${installed.length} approved: ${installed.join(', ')}`,
+        }
+  );
+
   return { ok: checks.every(c => !c.required || c.status === 'ok'), checks };
 }
 
@@ -369,6 +401,24 @@ export function realDoctorProbes(): DoctorProbes {
       } catch {
         return false;
       }
+    },
+    installedPlugins: async pluginsDir => {
+      const root = join(pluginsDir, 'installed');
+      let files: string[];
+      try {
+        files = await readdir(root, { recursive: true });
+      } catch {
+        return [];
+      }
+      return files
+        .filter(f => f === 'receipt.json' || f.endsWith(`${sep}receipt.json`))
+        .map(f =>
+          relative(root, join(root, f, '..'))
+            .split(sep)
+            .join('/')
+        )
+        .filter(id => id !== '')
+        .sort();
     },
     platform: process.platform,
     bunVersion: process.versions.bun,

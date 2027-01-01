@@ -23,6 +23,18 @@ jobs:
     name: OpenWorkFactory checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      # The Compose `postgres` profile's database, for the factory store's PostgreSQL test.
+      postgres:
+        image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 # 17-alpine
+        env:
+          POSTGRES_USER: owf
+          POSTGRES_PASSWORD: owf-ci-only
+          POSTGRES_DB: owf
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owf -d owf" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,8 +55,14 @@ jobs:
         run: bash scripts/tests/check-spec-kit.test.sh
       - name: Harness2 sidecar env script tests (build skipped without OWF_TEST_UV)
         run: bash scripts/tests/harness2-env.test.sh
-      - name: Install pinned Archon dependencies (frozen lockfile)
-        run: bash scripts/bootstrap-archon.sh
+      - name: Pinned install (upstream pins, frozen lockfile, doctor)
+        env:
+          OWF_HOME: ${{ runner.temp }}/owf-install-home
+        run: bash scripts/install.sh
+      - name: Compose file is valid (SQLite default and postgres profile)
+        run: |
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml --profile postgres config -q
       - name: Factory pack loads
         run: bash scripts/tests/factory-pack.test.sh
       - name: Chromium for the QA web tests (the build the pinned Playwright expects)
@@ -60,12 +78,16 @@ jobs:
           # The QA web tests must run here, not skip for want of a browser.
           OWF_QA_BROWSER: required
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
+          # factory-cli's PostgreSQL test runs here, not skips; it makes and drops its own database.
+          OWF_TEST_DATABASE_URL: postgresql://owf:owf-ci-only@127.0.0.1:5432/owf
         run: |
           for pkg in factory-contracts factory-store factory-adapters factory-cli factory-control factory-inference; do
             (cd "packages/$pkg" && bun test) || exit 1
           done
       - name: OWF factory commands (no network)
         run: bash scripts/tests/owf-factory.test.sh
+      - name: Install script and credential-free demo
+        run: bash scripts/tests/owf-install.test.sh
       - name: M02 gate, standalone local operation (network namespace with no network)
         # A fresh network namespace has only a down loopback: any network use fails.
         run: |

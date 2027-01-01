@@ -1,0 +1,2 @@
+# Local secrets for compose.yaml (OWF_POSTGRES_PASSWORD, OWF_DATABASE_URL). Never commit.
+.env

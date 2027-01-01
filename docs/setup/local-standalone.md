@@ -190,7 +190,8 @@ bash scripts/owf inbox answer <group-id> --answer stripe --revision 1
 
 ## Not yet available
 
-- The PostgreSQL profile: the CLI refuses to run while `DATABASE_URL` is set.
+(PostgreSQL is now supported: set `DATABASE_URL`, or use the Compose `postgres` profile; see [Quickstart](quickstart.md).)
+
 - Agent runs, gates and model inference: these come in later milestones.
 - Identities: `--by` and `--owner` are free text until access control arrives. The inbox and the scheduler controls record the local OS user.
 - Running the scheduler as a service: `dispatch`, `refine` and `reconcile` are commands for now, and you run them yourself (or from cron).

@@ -1,0 +1,80 @@
+# OpenWorkFactory — Docker Compose (local install)
+#
+#   docker compose up -d --build                     SQLite in the owf_data volume (default)
+#   docker compose --profile postgres up -d --build  plus PostgreSQL, see below
+#   bash scripts/owf-compose doctor                  what the container can do
+#   bash scripts/owf-compose init --name my-work     then any `owf` factory command
+#
+# scripts/owf-compose runs `docker compose exec -u appuser owf bun
+# packages/factory-cli/src/main.ts ...`: as the app's own user, so the files it
+# writes in /.archon stay writable by the server.
+#
+# The image is built from the pinned Archon source in vendor/archon (its own
+# Dockerfile, Bun 1.4.5, frozen lockfile). Nothing here needs an API key or an
+# account. Ports are published on 127.0.0.1 only; put a reverse proxy with
+# authentication in front before exposing it to anyone else.
+#
+# PostgreSQL profile: set both, e.g. in a .env file beside this one (never commit it):
+#   OWF_POSTGRES_PASSWORD=<a password>
+#   OWF_DATABASE_URL=postgresql://owf:<the same password>@postgres:5432/owf
+# Without OWF_POSTGRES_PASSWORD the postgres container refuses to start, and
+# without OWF_DATABASE_URL the app keeps using SQLite.
+
+x-owf-env: &owf-env
+  OWF: "1"
+  OWF_PROFILE: compose
+  ARCHON_DOCKER: "true"
+  ARCHON_HOME: /.archon
+  ARCHON_TELEMETRY_DISABLED: "1"
+  HOST: 0.0.0.0 # inside the container; the published port is loopback-only
+  PORT: "3190"
+  DATABASE_URL: ${OWF_DATABASE_URL:-}
+  OWF_OLLAMA_URL: ${OWF_OLLAMA_URL:-http://host.docker.internal:11434}
+  OWF_INFERHUB_URL: ${OWF_INFERHUB_URL:-}
+
+services:
+  owf:
+    build:
+      context: ./vendor/archon
+    image: openworkfactory:local
+    environment: *owf-env
+    ports:
+      - "127.0.0.1:${OWF_PORT:-3190}:3190"
+    volumes:
+      - owf_data:/.archon
+      # The Spec Kit pin, outside the image's build context; doctor and speckit status read it.
+      - ./integrations/spec-kit:/integrations/spec-kit:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false # only with --profile postgres
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3190/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  postgres:
+    profiles: ["postgres"]
+    # postgres:17-alpine, pinned by digest (resolved 2027-01-01).
+    image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_DB: owf
+      POSTGRES_USER: owf
+      POSTGRES_PASSWORD: ${OWF_POSTGRES_PASSWORD:-}
+    volumes:
+      - owf_postgres:/var/lib/postgresql/data
+      - ./vendor/archon/migrations/000_combined.sql:/docker-entrypoint-initdb.d/000_combined.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U owf -d owf"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  owf_data:
+  owf_postgres:

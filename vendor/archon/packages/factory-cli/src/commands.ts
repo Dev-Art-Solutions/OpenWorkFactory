@@ -3,6 +3,7 @@ import { userInfo } from 'node:os';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { type DoctorProbes, realDoctorProbes, renderDoctor, runDoctor } from './doctor';
 import {
   LocalDeliveryAdapter,
   LocalKnowledgeProvider,
@@ -84,6 +85,22 @@ export interface CliEnv {
   clock?: () => Date;
   /** The Spec Kit pin (default: the repository's integrations/spec-kit/spec-kit.lock.json). */
   specKitLock?: string;
+  /** `owf doctor` probes; tests replace them, the default runs the real ones. */
+  doctorProbes?: DoctorProbes;
+  /** Environment the doctor reads its endpoints from (default `process.env`). */
+  doctorEnv?: Record<string, string | undefined>;
+}
+
+/** `engines.bun` of vendor/archon/package.json: the one Bun version this checkout supports. */
+function pinnedBunVersion(): string | undefined {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(resolve(import.meta.dir, '../../../package.json'), 'utf8')
+    ) as { engines?: { bun?: string } };
+    return pkg.engines?.bun;
+  } catch {
+    return undefined;
+  }
 }
 
 export const FACTORY_COMMANDS = [
@@ -101,11 +118,14 @@ export const FACTORY_COMMANDS = [
   'inbox',
   'workpack',
   'board',
+  'doctor',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
 
   owf init [--name <workspace>]                     create the local workspace (once per OWF home)
+  owf doctor                                         what this machine can do, found by probing it:
+                       runtime, home, database (required); git, Ollama, InferHub, Spec Kit, Docker, Harness2
   owf project create --name <n> [--kind code|content] [--source-ref <ref>]
   owf project list
   owf project get <name>
@@ -322,6 +342,25 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
     });
     const [command, sub, arg] = positionals;
     const now = () => (env.clock ?? (() => new Date()))();
+
+    if (command === 'doctor') {
+      if (sub !== undefined) throw new UsageError('doctor');
+      const lockPath =
+        env.specKitLock ??
+        resolve(import.meta.dir, '../../../../../integrations/spec-kit/spec-kit.lock.json');
+      const report = await runDoctor(
+        {
+          home: env.home,
+          pinnedBun: pinnedBunVersion(),
+          db: env.db,
+          specKit: async () => checkSpecKitCli(readSpecKitLock(lockPath)),
+          env: env.doctorEnv ?? process.env,
+        },
+        env.doctorProbes ?? realDoctorProbes()
+      );
+      print(renderDoctor(report), report);
+      return report.ok ? 0 : 1;
+    }
 
     if (command === 'init') {
       const file = join(env.home, WORKSPACE_FILE);

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run an `owf` factory command inside the Compose `owf` container (compose.yaml).
+#
+# Runs as the image's appuser, so what the command writes in /.archon stays
+# writable by the server. The container must be up: docker compose up -d.
+#
+# Usage: scripts/owf-compose <owf command> [args]   e.g. scripts/owf-compose doctor
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$#" -eq 0 ]; then
+  echo "usage: scripts/owf-compose <owf command> [args]" >&2
+  exit 2
+fi
+tty=-T
+if [ -t 0 ] && [ -t 1 ]; then tty=; fi
+# shellcheck disable=SC2086 # $tty is empty or one flag
+exec docker compose -f "$repo_root/compose.yaml" exec $tty -u appuser owf \
+  bun packages/factory-cli/src/main.ts "$@"

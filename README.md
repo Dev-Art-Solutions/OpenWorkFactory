@@ -8,17 +8,19 @@ Bootstrap only. The imported components are upstream source snapshots, not yet i
 
 ## Local quickstart
 
-Requirements: Git, [Bun](https://bun.sh) 1.4.5 (the version pinned in `vendor/archon/package.json`), and bash (Git Bash on Windows). No API key is needed for the checks below.
+Requirements: Git, [Bun](https://bun.sh) 1.4.5 (the version pinned in `vendor/archon/package.json`), and bash (Git Bash on Windows). No API key or account is needed.
 
 ```bash
 git clone https://github.com/Dev-Art-Solutions/OpenWorkFactory.git
 cd OpenWorkFactory
-bash scripts/verify-upstreams.sh            # pinned source snapshots match upstreams.lock.json
-bash scripts/bootstrap-archon.sh            # frozen-lockfile install of the pinned Archon
+bash scripts/install.sh                     # pinned sources, frozen-lockfile install, then owf doctor
+bash scripts/owf-demo.sh                    # credential-free demo in a throwaway home
+bash scripts/owf doctor                     # what this machine can actually do
 (cd vendor/archon && bun run build:web)     # web UI used by `serve`
-bash scripts/owf profile                    # show the OWF local profile
 bash scripts/owf serve                      # Archon server on http://127.0.0.1:3190
 ```
+
+With Docker instead: `docker compose up -d --build` (SQLite), or `docker compose --profile postgres up -d --build` (PostgreSQL). [Quickstart](docs/setup/quickstart.md) covers the install, the demo, every doctor check, Compose, Ollama, InferHub, Spec Kit and the options.
 
 `scripts/owf` runs the pinned Archon CLI with the OpenWorkFactory local profile: `OWF=1`, its own home `~/.owf` (never Archon's `~/.archon`), loopback `127.0.0.1`, port `3190` and telemetry off. Override with `OWF_HOME`, `OWF_HOST` and `OWF_PORT`. Every other argument goes to Archon unchanged, for example `bash scripts/owf workflow list`.
 
@@ -32,6 +34,7 @@ bash scripts/tests/smoke-durable-workflow.test.sh # fake provider, pause/resume,
 bash scripts/tests/owf-profile.test.sh
 bash scripts/tests/owf-factory.test.sh            # factory commands, no network
 bash scripts/tests/owf-m02-gate.test.sh           # standalone local operation end to end
+bash scripts/tests/owf-install.test.sh            # install script checks and the demo
 bash scripts/archon-baseline.sh --known docs/implementation/archon-baseline-known.txt
 ```
 

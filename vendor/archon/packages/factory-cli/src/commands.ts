@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { type DoctorProbes, realDoctorProbes, renderDoctor, runDoctor } from './doctor';
+import { pilotForge, pilotWork, readPilotConfig } from './pilot';
 import {
   LocalDeliveryAdapter,
   LocalKnowledgeProvider,
@@ -119,6 +120,7 @@ export const FACTORY_COMMANDS = [
   'workpack',
   'board',
   'doctor',
+  'pilot',
 ] as const;
 
 const USAGE = `Usage: owf <command> [options] [--json]
@@ -191,7 +193,10 @@ const USAGE = `Usage: owf <command> [options] [--json]
                        (installs the default roles first; capabilities default: delivery, notification)
   owf workpack export <packId> [--version <n>] [--out <file.json>]
   owf workpack list
-  owf workpack tools --role <roleId> [--version <n>]      MCP tools the imported packs grant that role version`;
+  owf workpack tools --role <roleId> [--version <n>]      MCP tools the imported packs grant that role version
+  owf pilot forge --dir <d> --from <repo> [--branch main]   a local sandbox forge whose main only a person merges
+  owf pilot work <externalId> --config <pilot.json>        one claimed task: developer, G2 build, G3 review,
+                       branch pushed to the sandbox forge; stops at approval (docs/operations/supervised-pilot.md)`;
 
 class UsageError extends Error {}
 
@@ -338,6 +343,9 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
         out: { type: 'string' },
         role: { type: 'string' },
         width: { type: 'string' },
+        config: { type: 'string' },
+        from: { type: 'string' },
+        branch: { type: 'string' },
       },
     });
     const [command, sub, arg] = positionals;
@@ -1246,6 +1254,41 @@ export async function runFactoryCli(argv: string[], env: CliEnv): Promise<number
       throw new UsageError(
         'scheduler map|status|pause|drain|stop|resume|settle|dispatch|refine|reconcile'
       );
+    }
+
+    if (command === 'pilot') {
+      if (sub === 'forge') {
+        const head = await pilotForge(
+          required(values, 'dir'),
+          required(values, 'from'),
+          (values.branch as string | undefined) ?? 'main'
+        );
+        print(`pilot forge ready: main at ${head}, protected`, { head });
+        return 0;
+      }
+      if (sub === 'work') {
+        const found = await taskByExternal(arg);
+        const runId = await latestRunId(env.db, workspaceId, found.task.id);
+        if (!runId)
+          throw new FactoryError('invalid_transition', `${arg} has no run yet; claim it first`);
+        const result = await pilotWork(
+          { db: env.db, workspaceId, home: env.home, ...(env.clock ? { clock: env.clock } : {}) },
+          found.task,
+          runId,
+          readPilotConfig(resolve(required(values, 'config')))
+        );
+        const lines = [
+          `${result.externalId} ${result.outcome} (${Math.round(result.leadTimeMs / 1000)} s, ${result.rounds.length} round${result.rounds.length === 1 ? '' : 's'})`,
+          ...result.rounds.map(
+            r =>
+              `  round ${r.round}: developer ${r.developer.terminal} ${Math.round(r.developer.ms / 1000)} s, G2 ${r.build ?? '-'}, G3 ${r.review ?? '-'}${r.reviewError ? ` (${r.reviewError})` : ''}`
+          ),
+          ...(result.proposal ? [`  ${result.branch} pushed; proposal ${result.proposal}`] : []),
+        ];
+        print(lines, result);
+        return result.outcome === 'awaiting_approval' ? 0 : 1;
+      }
+      throw new UsageError('pilot forge|work');
     }
 
     if (command === 'board') {

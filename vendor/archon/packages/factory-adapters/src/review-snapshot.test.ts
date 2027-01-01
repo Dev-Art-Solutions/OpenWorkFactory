@@ -170,4 +170,40 @@ describe('review snapshot', () => {
     await failsWith(at(head.slice(0, 7)), 'validation_failed');
     await failsWith(at('0'.repeat(40)), 'not_found');
   });
+
+  test('a repository larger than a default process buffer is snapshotted whole', async () => {
+    // The pilot's first real repository held 60 MB of files; the git calls' 1 MB default
+    // output buffer failed the snapshot. Several megabytes of files and a long diff.
+    const root = mkdtempSync(join(tmpdir(), 'owf-snapshot-big-'));
+    roots.push(root);
+    const repo = join(root, 'repo');
+    mkdirSync(join(repo, 'data'), { recursive: true });
+    await git(repo, 'init', '-q', '-b', 'main');
+    await git(repo, 'config', 'core.autocrlf', 'false');
+    const block = 'x'.repeat(1023);
+    for (let i = 0; i < 3; i += 1)
+      writeFileSync(join(repo, 'data', `big-${i}.txt`), `${`${block}\n`.repeat(1024)}`);
+    for (let i = 0; i < 20; i += 1)
+      writeFileSync(
+        join(repo, 'data', `file-with-a-rather-long-name-${String(i).padStart(5, '0')}.txt`),
+        `${i}\n`
+      );
+    await git(repo, 'add', '.');
+    await git(repo, 'commit', '-q', '-m', 'base');
+    const base = await git(repo, 'rev-parse', 'HEAD');
+    writeFileSync(join(repo, 'data', 'big-0.txt'), `${`${'y'.repeat(1023)}\n`.repeat(1500)}`);
+    await git(repo, 'commit', '-q', '-am', 'head');
+    const head = await git(repo, 'rev-parse', 'HEAD');
+    const s = await reviewSnapshot({
+      repoPath: repo,
+      root: join(root, 'factory'),
+      headSha: head,
+      baseSha: base,
+    });
+    snapshots.push(s);
+    expect(s.list().length).toBe(23);
+    expect(s.read('data/big-0.txt').length).toBe(1500 * 1024);
+    expect((await s.diff()).length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(s.verify().intact).toBe(true);
+  }, 180_000);
 });

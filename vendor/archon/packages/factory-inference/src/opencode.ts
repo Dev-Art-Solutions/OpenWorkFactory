@@ -217,7 +217,18 @@ export async function prepareOpenCodeWorkspace(options: {
           'internal',
           'refusing to remove a directory outside the workspace root'
         );
-      await rm(runDir, { recursive: true, force: true });
+      // On Windows a just-stopped server's files stay locked for a moment (EBUSY, EPERM).
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          await rm(runDir, { recursive: true, force: true });
+          return;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (attempt >= 20 || (code !== 'EBUSY' && code !== 'EPERM' && code !== 'ENOTEMPTY'))
+            throw error;
+          await new Promise(done => setTimeout(done, 250));
+        }
+      }
     },
   };
 }

@@ -154,7 +154,9 @@
         "@archon/factory-adapters": "workspace:*",
         "@archon/factory-contracts": "workspace:*",
         "@archon/factory-control": "workspace:*",
+        "@archon/factory-inference": "workspace:*",
         "@archon/factory-store": "workspace:*",
+        "@archon/git": "workspace:*",
         "@archon/paths": "workspace:*",
       },
       "peerDependencies": {

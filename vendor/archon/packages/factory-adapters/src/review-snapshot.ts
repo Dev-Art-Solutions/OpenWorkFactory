@@ -14,6 +14,8 @@ import { FactoryError } from '@archon/factory-contracts';
 import { execFileAsync } from '@archon/git';
 import { execFileBytes } from '@archon/git/exec';
 
+const LISTING_BUFFER = 256 * 1024 * 1024;
+
 /**
  * A read-only copy of a repository at one exact commit, for an independent reviewer
  * (roles §6.1: "read-only for code"). It is written from the commit's blobs byte for byte
@@ -98,7 +100,9 @@ export async function reviewSnapshot(input: {
     if (sha !== undefined && !SHA.test(sha))
       throw new FactoryError('validation_failed', `${name} must be a full commit SHA`);
   }
-  const git = (args: string[]) => execFileAsync('git', ['-C', repo, ...args]);
+  // Listings and diffs of a real repository outgrow a process's 1 MB default output buffer.
+  const git = (args: string[]) =>
+    execFileAsync('git', ['-C', repo, ...args], { maxBuffer: LISTING_BUFFER });
   for (const sha of [input.headSha, input.baseSha]) {
     if (sha === undefined) continue;
     const found = await git(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]).catch(
@@ -112,14 +116,16 @@ export async function reviewSnapshot(input: {
     | 'sha256';
 
   const entries = new Map<string, Entry>();
-  const listing = (await git(['ls-tree', '-r', '-z', '--full-tree', input.headSha])).stdout;
+  const listing = (await git(['ls-tree', '-r', '-l', '-z', '--full-tree', input.headSha])).stdout;
+  let blobBytes = 0;
   for (const record of listing.split('\0')) {
     if (record === '') continue;
     const tab = record.indexOf('\t');
-    const [mode, type, oid] = record.slice(0, tab).split(' ');
+    const [mode, type, oid, size] = record.slice(0, tab).split(/ +/);
     // Submodules are commits of other repositories: nothing of theirs is in this one.
     if (type !== 'blob' || mode === undefined || oid === undefined) continue;
     entries.set(record.slice(tab + 1), { mode, oid });
+    blobBytes += Number(size) || 0;
   }
 
   const dir = join(resolve(input.root), 'snapshots', `${input.headSha}-${randomUUID()}`);
@@ -128,6 +134,8 @@ export async function reviewSnapshot(input: {
   const contents = (
     await execFileBytes('git', ['-C', repo, 'cat-file', '--batch'], {
       input: `${[...entries.values()].map(e => e.oid).join('\n')}\n`,
+      // Every blob plus its `<oid> blob <size>` header line.
+      maxBuffer: blobBytes + entries.size * 128 + 1024 * 1024,
     })
   ).stdout;
   let at = 0;

@@ -15,20 +15,28 @@ import { describeAdmissionConformance } from './store-conformance/admission';
 import { describeAttentionConformance } from './store-conformance/attention';
 import { describeCapacityConformance } from './store-conformance/capacity';
 import { describeCheckoutConformance } from './store-conformance/checkout';
+import { describeElsewhereAttentionConformance } from './store-conformance/elsewhere-attention';
 import { describeStalledAttentionConformance } from './store-conformance/stalled-attention';
 import { describeEventFeedConformance } from './store-conformance/event-feed';
 import { CONFORMANCE_CODEBASE_ID, CONFORMANCE_CONVERSATION_ID } from './store-conformance/fixtures';
 import { describeGatesAndTerminalsConformance } from './store-conformance/gates-and-terminals';
 import { describeListingConformance } from './store-conformance/listing';
+import { describeNodeSessionConformance } from './store-conformance/node-sessions';
+import { describeRunListConformance } from './store-conformance/run-list';
+import { describeListingFilterConformance } from './store-conformance/listing-filters';
 import { describeMetricRecordsConformance } from './store-conformance/metrics';
 import { describeOpenRestartConformance } from './store-conformance/open-restarts';
+import { describeStartNotPreparedConformance } from './store-conformance/start-not-prepared';
+import { describeStartWithdrawalConformance } from './store-conformance/start-withdrawal';
 import { describePausesAndWaitsConformance } from './store-conformance/pauses-and-waits';
 import { describeResumeReductionConformance } from './store-conformance/resume-reduction';
 import { describeRunHoldConformance } from './store-conformance/run-holds';
 import { describeRunsAndClaimsConformance } from './store-conformance/runs-and-claims';
 import { describeSourceReleaseConformance } from './store-conformance/source-release';
 import { describeOperatorPauseConformance } from './store-conformance/operator-pause';
+import { describeEventSignalConformance } from './store-conformance/event-signals';
 import { describeStartReceiptConformance } from './store-conformance/start-receipts';
+import { describeEvaluatedBindingConformance } from './store-conformance/evaluated-bindings';
 import { describeUnknownOutcomeConformance } from './store-conformance/unknown-outcome';
 
 export interface WorkflowStoreHarness {
@@ -38,6 +46,8 @@ export interface WorkflowStoreHarness {
   seedPersistedWait(runId: string, wait: Record<string, unknown>): Promise<void>;
   /** Make the stored binding's intent unreadable to this binary; its receipt and sibling bindings still read. */
   damageStartBinding(receiptId: string, bindingId: string): Promise<void>;
+  /** Drop the id the start was recorded with, as an older binary's record has none. */
+  forgetStartId(receiptId: string, bindingId: string): Promise<void>;
   backdate(
     runId: string,
     dates: {
@@ -78,16 +88,24 @@ export function describeWorkflowStoreConformance(
     describeRunHoldConformance(current);
     describeCheckoutConformance(current);
     describeStartReceiptConformance(current);
+    describeEvaluatedBindingConformance(() => harness.store);
     describeOpenRestartConformance(current);
+    describeStartWithdrawalConformance(current);
+    describeStartNotPreparedConformance(current);
     describeEventFeedConformance(current);
     describePausesAndWaitsConformance(current);
     describeSourceReleaseConformance(() => harness.store);
     describeOperatorPauseConformance(() => harness.store);
+    describeEventSignalConformance(() => harness.store);
     describeAttentionConformance(current);
     describeStalledAttentionConformance(current);
+    describeElsewhereAttentionConformance(current);
     describeGatesAndTerminalsConformance(current);
     describeResumeReductionConformance(current);
     describeListingConformance(current);
+    describeNodeSessionConformance(current);
+    describeRunListConformance(current);
+    describeListingFilterConformance(current);
     describeMetricRecordsConformance(current);
     describeUnknownOutcomeConformance(current);
   });

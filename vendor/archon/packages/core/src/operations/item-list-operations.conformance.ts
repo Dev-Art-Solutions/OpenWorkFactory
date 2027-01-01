@@ -52,7 +52,15 @@ export function itemListConformance(host: ConformanceHost): void {
         ],
       });
       await completedStep('list-checks', {
-        waits: [{ event: 'checks', about: 'abc123', subject: null, within_minutes: 60 }],
+        waits: [
+          {
+            event: 'checks',
+            about: 'abc123',
+            subject: null,
+            since_commit: null,
+            within_minutes: 60,
+          },
+        ],
       });
       await completedStep('list-merged');
       const merged = await host.call('itemMergeRecord', {
@@ -62,6 +70,14 @@ export function itemListConformance(host: ConformanceHost): void {
         at: '2026-12-01T10:00:00Z',
       });
       expect(merged.ok).toBe(true);
+      const url = 'https://example.test/pull/2';
+      const opened = await host.call('itemChangeRecord', {
+        project: 'conformance',
+        item: 'list-checks',
+        change: url,
+        number: 2,
+      });
+      expect(opened.ok).toBe(true);
       await completedStep('list-ended');
       const ended = await host.call('itemEnd', {
         project: 'conformance',
@@ -79,6 +95,7 @@ export function itemListConformance(host: ConformanceHost): void {
         item: expect.objectContaining({ key: 'list-asking' }),
         standing: { runId: asking, state: 'waiting', pack: null },
         run: expect.objectContaining({ id: asking, workflow: 'build', status: 'completed' }),
+        pullRequest: null,
         waitsOn: [
           { on: 'attention', kind: 'ask', ref: expect.any(String), text: 'Keep the flag?' },
         ],
@@ -86,6 +103,7 @@ export function itemListConformance(host: ConformanceHost): void {
       });
       expect(unsettled.items.find(entry => entry.item.key === 'list-checks')).toMatchObject({
         standing: { state: 'waiting' },
+        pullRequest: { url, number: 2, merged: false },
         waitsOn: [{ on: 'event', event: 'checks', about: 'abc123', overdue: false }],
       });
       expect(standing(unsettled, 'list-merged')).toBeUndefined();
@@ -144,11 +162,13 @@ export function itemListConformance(host: ConformanceHost): void {
             },
           ],
         });
+        const receipt = await host.store.getStartReceipt(receiptId);
+        const startId = receipt?.bindings[0]?.startId ?? '';
         expect((await list({})).items.find(entry => entry.item.key === key)).toMatchObject({
           standing: { runId: null, state: 'queued' },
           run: null,
           waitsOn: [
-            { on: 'start', state: 'held', id: receiptId, workflow: 'build' },
+            { on: 'start', state: 'held', id: startId, workflow: 'build' },
             { on: 'hold', id: hold.id, target: hold.target },
           ],
         });

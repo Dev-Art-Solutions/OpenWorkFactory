@@ -10,7 +10,7 @@
     "incremental": true,
     // The scripts import package and pack sources by relative path.
     "rootDir": "..",
-    "types": ["bun-types"],
+    "types": ["bun"],
     // Cross-package tests import web modules that touch browser globals through
     // transitive imports, so this project needs DOM in `lib`.
     "lib": ["ES2022", "DOM"],
@@ -27,8 +27,8 @@
         "../packages/providers/node_modules/@earendil-works/pi-ai/dist/oauth.d.ts"
       ]
     },
-    // Tests here import SDLC pack modules, which import each other with `.ts`
-    // extensions (pack scripts run under Bun with no build step).
+    // `.archon/workflows` extends this config, and pack scripts import each other with
+    // `.ts` extensions: they run under Bun with no build step.
     "allowImportingTsExtensions": true
   },
   "include": [

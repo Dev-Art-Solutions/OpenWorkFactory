@@ -349,7 +349,7 @@ describe('bash node parsing', () => {
   });
 
   it('reports an ignored AI field to the author, not only to the log (#3324)', () => {
-    // The defect this closes: the drop was announced by a pino line alone, which
+    // The defect this closes: the drop was announced by a log line alone, which
     // neither `archon validate workflows` nor `archon workflow list` renders — both
     // read parseWarnings. A field the engine drops has to appear in that list.
     mockLogger.debug.mockClear();
@@ -386,8 +386,8 @@ nodes:
       // The real bug behind #3196: a caller sandboxing a block it did not write got no
       // signal that its restriction never attached. A log line only an operator tailing
       // server output can see is not enough; this must land in `parseWarnings`, the
-      // channel the workflow's actual author reads via `/api/workflows` and `/workflow
-      // list` (#2213).
+      // channel the workflow's actual author reads via `/api/workflows` and `archon
+      // workflow list` (#2213).
       mockLogger.debug.mockClear();
       const result = await discoverFiles(root(), {
         'block.yaml': `
@@ -962,7 +962,7 @@ nodes:
     [
       'compose_fan_out with binding to a non-upstream producer',
       '  - id: seed\n    bash: "echo hi"\n  - id: work\n    include: cfo-block\n    with:\n      seed: "$seed.output"\n    fan_out:\n      items: "[1]"\n      as: item\n',
-      ["binding 'with.seed'", 'not an upstream dependency'],
+      ["field 'with.seed'", 'not an upstream dependency'],
     ],
     [
       "'fan_out' on a non-workflow node",
@@ -1465,7 +1465,7 @@ nodes:
       'bind-not-upstream.yaml'
     );
     expect(result.error?.error).toContain(
-      "add 'producer' to 'consume'.depends_on so its value is produced first"
+      "add 'producer' to 'consume'.depends_on so its output is produced first"
     );
   });
 

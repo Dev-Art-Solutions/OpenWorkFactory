@@ -2,13 +2,16 @@
  * What the item tracker writes. Everything here is pure: the tracker reads the facts and
  * these functions decide the subject and the comment bodies. A body carries only workflow
  * names, run ids, statuses, declared outcomes, the proposed change's URL, the text of a
- * question, an ask or a ruling with the command that answers it and, when enabled, usage
- * figures; never paths, people, prompts, chat messages, logs, results or errors.
+ * question, an ask or a ruling with the command that answers it, the files a question names
+ * by their path inside the run's artifacts directory and, when enabled, usage figures; never
+ * other paths, people, prompts, chat messages, logs, results or errors.
  */
 import type { ForgeSubjectRef, RepoRef } from '@archon/forge';
 import type { TrackedProject } from '@archon/core/config/config-types';
 import { CLI_WORKFLOW_SURFACE } from '@archon/workflows/deps';
-import { pauseAnswerCommands } from '@archon/workflows/pause-answer';
+import { pauseAnswerCommands, questionArtifactLines } from '@archon/workflows/pause-answer';
+import type { QuestionArtifact } from '@archon/workflows/schemas/artifact-pointer';
+import { askOffersOther } from '@archon/workflows/schemas/ask-option';
 import type { StoredItemAsk } from '@archon/workflows/schemas/item-ask';
 import type { ItemRuling } from '@archon/workflows/schemas/item-ruling';
 import type { RunAttention } from '@archon/workflows/schemas/run-attention';
@@ -123,6 +126,7 @@ export function renderQuestion(
     '',
     quote(attention.message),
     '',
+    ...fileList(attention.artifacts ?? []),
   ];
   lines.push(
     'Answer with one of:',
@@ -138,7 +142,10 @@ export function renderQuestion(
 export function renderAsk(ask: StoredItemAsk): TrackerComment {
   const commentMarker = marker('ask', ask.id);
   const ref = `ask:${ask.id}`;
-  const { question, context, options, recommendation, no_recommendation } = ask.ask;
+  const { question, context, options, recommendation, no_recommendation, artifacts } = ask.ask;
+  const ownWords = askOffersOther(ask.ask)
+    ? ', or in your own words with `--choose other --text "<answer>"`'
+    : '';
   return {
     marker: commentMarker,
     body: [
@@ -149,6 +156,7 @@ export function renderAsk(ask: StoredItemAsk): TrackerComment {
       '',
       quote(context),
       '',
+      ...fileList(artifacts),
       'Options:',
       ...options.map(
         option => `- \`${option.id}\`: ${line(option.does)} Cost: ${line(option.cost)}`
@@ -160,7 +168,7 @@ export function renderAsk(ask: StoredItemAsk): TrackerComment {
           : `No recommendation: ${line(no_recommendation)}`
         : `Recommended: \`${recommendation.option}\`. ${line(recommendation.why)}`,
       '',
-      `Answer with \`archon workflow answer --ref ${ref} --choose <option>\`, or in your own words with \`--choose other --text "<answer>"\`. Withdraw it with \`archon workflow withdraw --ref ${ref}\`.`,
+      `Answer with \`archon workflow answer --ref ${ref} --choose <option>\`${ownWords}. Withdraw it with \`archon workflow withdraw --ref ${ref}\`.`,
       '',
     ].join('\n'),
   };
@@ -201,6 +209,12 @@ export function renderResult(
       '',
     ].join('\n'),
   };
+}
+
+/** The files a question names, as a list that ends with a blank line; nothing when it names none. */
+function fileList(artifacts: readonly QuestionArtifact[]): string[] {
+  if (artifacts.length === 0) return [];
+  return [...questionArtifactLines(artifacts).map(text => `- ${line(text)}`), ''];
 }
 
 /** Free text as a Markdown quote, so its own lines cannot become structure. */

@@ -22,11 +22,17 @@ import { safeSendMessage } from '../../../platform-messages';
 import { getLog } from '../../log';
 import { aiConfigTextResolver } from '../../references';
 import { resolveNodeProviderAndModel } from '../../provider-resolution';
-import { getEffectiveNodeRetryConfig, runBudgetedAttempt, runNodeRetryLoop } from '../../retry';
+import {
+  getEffectiveNodeRetryConfig,
+  runBudgetedAttempt,
+  runNodeRetryLoop,
+  runRetryBoundary,
+} from '../../retry';
 import {
   checkoutSnapshotExcludes,
   snapshotGuardedNode,
   assertCheckoutUntouched,
+  recordCheckoutViolation,
 } from '../../checkout-guard';
 import {
   type LayerNodeResult,
@@ -37,6 +43,7 @@ import {
   sessionCheckpoint,
 } from '../../run-context';
 import { namedStart, type ResumeFork } from '../../resume-lineage';
+import { AttemptCheckout } from '../../attempt-checkout';
 import { executeAgentNode } from './agent';
 
 interface SessionSelection {
@@ -58,7 +65,7 @@ export async function dispatchAgentNode(
   const iteration = ctx.loopGroupPath.at(-1)?.iteration;
   // Agent nodes reach a provider, so AI-configuration text gets this
   // observation; the body prompt is substituted per attempt below.
-  const listings = await writeInvocationListings(ctx);
+  const listings = await writeInvocationListings(ctx, node);
   const {
     provider,
     model: resolvedNodeModel,
@@ -86,28 +93,26 @@ export async function dispatchAgentNode(
   );
   const resumeSessionId = session.resumeSessionId;
 
-  // Execute with retry for transient failures. AI nodes get the
-  // default 2 transient retries; the shared loop applies the same
-  // backoff + FATAL-never-retried semantics as deterministic nodes.
+  // Execute with retry. AI nodes get a default without `retry:` (2 transient
+  // retries, one fresh attempt after an answer that missed its format); the shared loop
+  // applies the same backoff + FATAL-never-retried semantics as deterministic nodes.
   // `mutates_checkout: false` (#2771) is asserted OUTSIDE the retry loop:
   // the snapshot covers every attempt, and a violation fails the node
-  // without offering retry another chance to mutate.
+  // without offering retry another chance to mutate. A failed attempt's change
+  // that the retry put back is not a violation: it is no longer in the checkout. A change
+  // the retry kept, as after an answer that missed its format, is one.
   const checkoutExcludes = checkoutSnapshotExcludes(ctx.artifactsDir, ctx.stateDir, ctx.logDir);
   const treeBefore = await snapshotGuardedNode(ctx, node, checkoutExcludes);
+  const checkout = await AttemptCheckout.note(ctx, ctx.stepNamePrefix + node.id);
   const retriedOutput = await runNodeRetryLoop(
     node,
-    ctx.platform,
-    ctx.conversationId,
-    ctx.workflowRun,
-    ctx.deps.store,
-    ctx.stepNamePrefix + node.id,
     getEffectiveNodeRetryConfig(node),
     () =>
       runBudgetedAttempt(ctx, node, async reserve => {
         // Fresh per attempt: an attempt after a transient failure observes
         // artifacts published in the interval, and never reuses the
         // listing handed to AI-configuration substitution above.
-        const attemptListings = await writeInvocationListings(ctx);
+        const attemptListings = await writeInvocationListings(ctx, node);
         return executeAgentNode(
           ctx,
           node,
@@ -122,17 +127,30 @@ export async function dispatchAgentNode(
           iteration,
           sessionCheckpoint(ctx, node, provider),
           attemptListings,
-          { intent: session.resumeIntent, fork: session.fork, record: session.record }
+          { intent: session.resumeIntent, fork: session.fork, record: session.record },
+          checkout
         );
       }),
-    iteration
-  );
+    runRetryBoundary({
+      node,
+      platform: ctx.platform,
+      conversationId: ctx.conversationId,
+      workflowRun: ctx.workflowRun,
+      store: ctx.deps.store,
+      stepName: ctx.stepNamePrefix + node.id,
+      iteration,
+      checkout,
+    })
+  ).finally(() => {
+    checkout.release();
+  });
   const output = await assertCheckoutUntouched(
     ctx,
     node,
     checkoutExcludes,
     treeBefore,
-    retriedOutput
+    retriedOutput,
+    (violation, result) => recordCheckoutViolation(ctx, node, violation, result)
   );
 
   // Cold-resume surfacing: this node requested a session resume but the

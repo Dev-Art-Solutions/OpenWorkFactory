@@ -137,9 +137,9 @@ describe('dryRunWorkflow — declared inputs (#2610)', () => {
     expect(result.trace[0]?.resolvedText).toBe('Review D1 as strict');
   });
 
-  test('keeps $INPUTS text literal in bash bodies — env vars are the only shell channel', async () => {
+  test('renders $INPUTS in a bash body as an environment read, never as its value', async () => {
     const workflow = makeTestWorkflow({
-      name: 'inputs-shell-literal',
+      name: 'inputs-shell-read',
       inputs: { work: { default: 'W' } },
       nodes: [{ id: 'code', bash: 'echo $INPUTS.work' }],
     });
@@ -148,7 +148,7 @@ describe('dryRunWorkflow — declared inputs (#2610)', () => {
       stubs: { code: 'stubbed' },
     });
 
-    expect(result.trace[0]?.resolvedText).toBe('echo $INPUTS.work');
+    expect(result.trace[0]?.resolvedText).toBe('echo ${INPUTS_WORK+"$INPUTS_WORK"}');
   });
 
   test('keeps passthrough semantics for a workflow that declares no inputs', async () => {
@@ -570,6 +570,79 @@ describe('dryRunWorkflow — node-local with: bindings (#2637)', () => {
       'Update PR 2964'
     );
   });
+
+  test.each([false, true])(
+    'a plain value that reads a skipped node fails its reader (#8609, execCode=%j)',
+    async execCode => {
+      const workflow = makeTestWorkflow({
+        name: 'plain-skipped',
+        nodes: [
+          { id: 'seed', bash: 'echo hi' },
+          { id: 'sk', bash: 'echo x', depends_on: ['seed'], when: "$seed.output == 'no'" },
+          {
+            id: 'r',
+            script: 'console.log("ran")',
+            runtime: 'bun' as const,
+            depends_on: ['seed', 'sk'],
+            trigger_rule: 'all_done' as const,
+            with: { x: '$sk.output' },
+          },
+        ],
+      });
+      const result = await dryRunWorkflow({
+        workflow,
+        ...(execCode ? { execCode } : { stubs: { seed: 'hi', r: 'ran' } }),
+      });
+
+      expect(result.outcome).toBe('failed');
+      const reader = result.trace.find(t => t.nodeId === 'r');
+      expect(reader?.state).toBe('failed');
+      expect(reader?.reason).toContain("binding 'x' reads '$sk.output', but node 'sk' did not run");
+      expect(reader?.reason).toContain('if_skipped: <value>');
+    }
+  );
+
+  // A stubbed node never runs its body, but a run resolves its block's inputs first.
+  test.each(['$sk.output', { from: '$sk.output' }])(
+    "a stubbed node of an included block fails over the block's input %j from a skipped node (#8609)",
+    async x => {
+      const block = makeTestWorkflow({
+        name: 'block',
+        nodes: [{ id: 'use', bash: 'echo $INPUTS.x' }],
+      });
+      const caller = makeTestWorkflow({
+        name: 'caller',
+        nodes: [
+          { id: 'seed', bash: 'echo hi' },
+          { id: 'sk', bash: 'echo x', depends_on: ['seed'], when: "$seed.output == 'no'" },
+          {
+            id: 'blk',
+            include: 'block',
+            depends_on: ['seed', 'sk'],
+            trigger_rule: 'all_done' as const,
+            with: { x },
+          },
+        ],
+      });
+      const { workflows, errors } = expandWorkflowIncludes(
+        new Map([
+          ['block', block],
+          ['caller', caller],
+        ]),
+        commandBodies([])
+      );
+      expect(errors).toHaveLength(0);
+
+      const result = await dryRunWorkflow({
+        workflow: workflows.get('caller')!,
+        stubs: { seed: 'hi', blk__use: 'done' },
+      });
+      expect(result.trace.find(t => t.nodeId === 'blk__use')).toMatchObject({
+        state: 'failed',
+        reason: expect.stringContaining("node 'sk' did not run"),
+      });
+    }
+  );
 });
 describe('dryRunWorkflow — substituted values are previewed verbatim (#4046)', () => {
   const quoted =

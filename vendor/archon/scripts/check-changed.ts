@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { BASELINE_PATH } from './check-mock-modules';
 import type { PackageManifest } from './check-package-edges';
 import { LINT_CHECKS, type LintStep, lintSteps } from './lint';
+import { withScratchArchonHome } from './scratch-home';
 import {
+  markdownNamedByTests,
   namedFiles,
   packRunnerInputs,
   rootScriptImports,
@@ -14,6 +16,7 @@ import {
   trackedFiles,
   workspaceTestInputs,
 } from './should-run-test-suite';
+import { packageOwner, withTestResults, type TestResults } from './test-results';
 import {
   REPO_ROOT,
   ROOT_TSC_PROJECTS,
@@ -38,7 +41,10 @@ import { VALIDATE_CHECKS } from './validate';
  * `tsc -b` over the scoped projects from `type-check.ts` (which also brings their dependencies up
  * to date from cache), each package's own `test` script, the lint checks `scripts/lint.ts` lists
  * (see `lintPlan`), and the `validate.ts` checks by id for the ratchet, the type-check and the
- * root and pack tests.
+ * root script tests.
+ *
+ * A failed type-check ends the run before the slow tests. After it every step runs, whatever
+ * failed before, and the output ends with the steps and the tests that failed.
  */
 
 /** The root manifest as a graph node: its devDependencies name workspace packages. */
@@ -55,6 +61,7 @@ export interface WorkspaceGraph {
 export interface ClassifierInputs {
   packRunner: ReadonlySet<string>;
   workspaceTest: ReadonlySet<string>;
+  testPages: ReadonlySet<string>;
   /** Changed files outside `packages/` that a workspace package ships, to the packages that do. */
   shipped: ReadonlyMap<string, ReadonlySet<string>>;
 }
@@ -65,7 +72,7 @@ export interface ScopedChange {
   packages: Map<string, string>;
   rootScripts: boolean;
   pack: boolean;
-  /** Files CI's classifier treats as prose or inert: nothing checks them. */
+  /** Files CI's classifier treats as prose or inert: no type-check or test covers them. */
   unchecked: string[];
 }
 
@@ -144,9 +151,9 @@ function classify(file: string, graph: WorkspaceGraph, inputs: ClassifierInputs)
   // checks the site. Here a package's code selects that package, so only Markdown defers to it.
   const inPackage = packageScope(file, graph);
   if (inPackage !== undefined && !/\.mdx?$/.test(file)) return inPackage;
-  if (!shouldRunTestSuite([file])) return { kind: 'unchecked' };
+  if (!shouldRunTestSuite([file], inputs.testPages)) return { kind: 'unchecked' };
   if (inPackage !== undefined) return inPackage;
-  if (shouldRunEveryJob([file], inputs.packRunner)) {
+  if (shouldRunEveryJob([file], inputs.packRunner, inputs.testPages)) {
     return { kind: 'everything', because: `${file} makes CI run every job` };
   }
   if (file.startsWith('scripts/')) {
@@ -160,7 +167,7 @@ function classify(file: string, graph: WorkspaceGraph, inputs: ClassifierInputs)
     };
   }
   if (file.startsWith('.archon/')) {
-    // Root script tests import pack modules, so a pack change runs them too.
+    // Root script tests read the bundled pack, so a pack change runs them too.
     return { kind: 'checked', packages: [], reason: '', rootScripts: true, pack: true };
   }
   const shipped = inputs.shipped.get(file);
@@ -208,7 +215,7 @@ export function changeScope(
     kind: 'scoped',
     packages: new Map(),
     rootScripts: false,
-    pack: shouldRunPackTests(files, inputs.packRunner),
+    pack: shouldRunPackTests(files, inputs.packRunner, inputs.testPages),
     unchecked: [],
   };
   for (const file of files) {
@@ -365,22 +372,28 @@ function printScope(scope: ChangeScope, graph: WorkspaceGraph, lint: LintPlan): 
     `Packages skipped: ${all.filter(name => !scope.packages.has(name)).join(', ') || 'none'}`
   );
   console.log(`Root scripts (scripts/): ${scope.rootScripts ? 'checked' : 'skipped'}`);
-  console.log(`Pack (.archon/scripts, .archon/workflows): ${scope.pack ? 'checked' : 'skipped'}`);
+  console.log(`Pack (.archon/workflows): ${scope.pack ? 'checked' : 'skipped'}`);
   if (scope.unchecked.length > 0) {
-    console.log('Prose and inert files, which nothing checks:');
+    console.log('Prose and inert files, which no type-check or test covers:');
     for (const file of scope.unchecked) console.log(`  ${file}`);
   }
   printLint(lint);
 }
 
-type Step = { label: string; run: () => Promise<number> };
+export interface Step {
+  label: string;
+  /** Whether a failure ends the run before the steps after this one. */
+  gate?: true;
+  run: (env: NodeJS.ProcessEnv, results: TestResults) => Promise<number>;
+}
 
 function command(label: string, args: readonly string[], cwd = REPO_ROOT): Step {
   return {
     label,
-    run: async () => {
+    run: async env => {
       console.log(`\n=== ${label} ===\n$ ${args.join(' ')}`);
-      return await Bun.spawn([...args], { cwd, stdio: ['inherit', 'inherit', 'inherit'] }).exited;
+      return await Bun.spawn([...args], { cwd, env, stdio: ['inherit', 'inherit', 'inherit'] })
+        .exited;
     },
   };
 }
@@ -401,12 +414,29 @@ export function scopedTypeChecks(
   );
 }
 
+/** One package's tests. A package whose runner dies is reported because it was started here. */
+function packageTestStep(manifest: WorkspaceManifest): Step {
+  const tests = command(
+    `tests: ${manifest.name}`,
+    ['bun', 'run', 'test'],
+    join(REPO_ROOT, manifest.path)
+  );
+  return {
+    ...tests,
+    run: (env, results) => {
+      results.start(packageOwner(manifest.path));
+      return tests.run(env, results);
+    },
+  };
+}
+
 function typeCheckStep(tasks: TypeCheckTask[]): Step {
   return {
     label: 'type-check',
-    run: async () => {
+    gate: true,
+    run: async env => {
       console.log('\n=== type-check ===');
-      return reportTypeChecks(await runTypeChecks(tasks), tasks.length);
+      return reportTypeChecks(await runTypeChecks(tasks, env), tasks.length);
     },
   };
 }
@@ -429,7 +459,9 @@ function steps(scope: ChangeScope, lint: LintPlan, base: string): Step[] {
   ];
   if (scope.kind === 'everything') {
     return [
-      ...validateSteps('type-check', 'type-check (every project)'),
+      ...validateSteps('type-check', 'type-check (every project)').map(
+        (step): Step => ({ ...step, gate: true })
+      ),
       // The root test runner owns the whole plan, so there is no list of test checks to repeat.
       command('tests (every package and root project)', ['bun', 'run', 'test']),
       ...tail,
@@ -439,15 +471,32 @@ function steps(scope: ChangeScope, lint: LintPlan, base: string): Step[] {
   const tasks = scopedTypeChecks(scope, packages);
   // One package's test groups at a time keeps peak memory near a single package's.
   const tests = [
-    ...packages
-      .filter(manifest => manifest.scripts?.test !== undefined)
-      .map(manifest =>
-        command(`tests: ${manifest.name}`, ['bun', 'run', 'test'], join(REPO_ROOT, manifest.path))
-      ),
+    ...packages.filter(manifest => manifest.scripts?.test !== undefined).map(packageTestStep),
     ...(scope.rootScripts ? validateSteps('script-tests', 'tests: scripts/') : []),
-    ...(scope.pack ? validateSteps('pack-tests', 'tests: .archon/scripts/') : []),
   ];
   return [...(tasks.length > 0 ? [typeCheckStep(tasks)] : []), ...tests, ...tail];
+}
+
+/**
+ * Runs the steps in order, up to a gate that fails, then names every step that failed. Returns
+ * the first failure's code.
+ */
+export async function runSteps(
+  steps: readonly Step[],
+  env: NodeJS.ProcessEnv,
+  results: TestResults
+): Promise<number> {
+  const failed: string[] = [];
+  let firstFailure = 0;
+  for (const step of steps) {
+    const code = await step.run({ ...env, ...results.env }, results);
+    if (code === 0) continue;
+    failed.push(`check:changed failed at: ${step.label} (exit ${String(code)})`);
+    firstFailure ||= code;
+    if (step.gate) break;
+  }
+  if (failed.length > 0) console.error(`\n${failed.join('\n')}`);
+  return firstFailure;
 }
 
 async function main(argv: readonly string[]): Promise<number> {
@@ -464,6 +513,7 @@ async function main(argv: readonly string[]): Promise<number> {
   const scope = changeScope(files, graph, {
     packRunner: packRunnerInputs(REPO_ROOT, files),
     workspaceTest: workspaceTestInputs(REPO_ROOT, files),
+    testPages: markdownNamedByTests(REPO_ROOT, files),
     shipped: packageShippedInputs(REPO_ROOT, graph.directories, files),
   });
   const lint = lintPlan(scope, files, graph, lintInputs(REPO_ROOT, files));
@@ -471,13 +521,10 @@ async function main(argv: readonly string[]): Promise<number> {
   console.log(LEFT_TO_CI);
   if (list) return 0;
 
-  for (const step of steps(scope, lint, base)) {
-    const code = await step.run();
-    if (code !== 0) {
-      console.error(`\ncheck:changed failed at: ${step.label} (exit ${String(code)})`);
-      return code;
-    }
-  }
+  const code = await withScratchArchonHome(env =>
+    withTestResults(results => runSteps(steps(scope, lint, base), env, results))
+  );
+  if (code !== 0) return code;
   const checked =
     scope.kind === 'everything'
       ? 'every package and root project'

@@ -20,29 +20,25 @@ import { pauseAnswerLines } from '../../../pause-answer';
 import { openAttention } from '../../../schemas/run-attention';
 import {
   attentionForm,
+  isAttentionExpiry,
   type AttentionAnswer,
   type WorkflowAttentionWaitContext,
 } from '../../../schemas/workflow-run';
 import { waitOutputFormat } from '../../../schemas/wait-node';
 import type { WaitCondition, WaitNode, WorkflowNodeWaitContext } from '../../../schemas';
 import { type BodySessionCursorAncestry, type SessionCursor } from '../../../schemas';
-import { readWorkflowWaitContext, waitUntilTimestampSchema, waitCondition } from '../../../schemas';
+import { readWorkflowWaitContext, waitCondition } from '../../../schemas';
+import type { ArtifactPointer } from '../../../schemas/artifact-pointer';
+import { workflowWaitDue } from '../../../schemas/run-wait';
 import { waitCompletionEvents } from '../../../store';
-import {
-  declaredOutputPathsFromSchema,
-  canonicalValueText,
-  parseWholeInputsRef,
-  type JsonValue,
-} from '../../../output-ref';
+import { declaredOutputPathsFromSchema, type JsonValue } from '../../../output-ref';
 import { getLog } from '../../log';
 import { getStaleCachedDependencies } from '../../stale-dependencies';
 import { beginExecution, type RunLayersContext } from '../../run-context';
 import { resolveAttentionAsk } from '../../attention-ask';
-import {
-  resolveRunInputs,
-  substituteNodeOutputRefs,
-  resolveAttentionDeclaration,
-} from '../../references';
+import { armTimedWait, waitResult } from '../../timed-wait';
+import { resolveAttentionDeclaration } from '../../references';
+import { checkQuestionArtifacts } from '../../../artifact-pointer';
 
 export interface WaitLoopOwner {
   groupId: string;
@@ -86,13 +82,15 @@ function resumableWaitContext(
 }
 
 /**
- * An answer belongs to the question it answered: the message, form and options recorded
- * when the wait paused. When a resume re-ran something upstream (a failed node retried,
- * an `always_run` producer, a stale cache) and the question this pass renders differs,
- * the answer is discarded so the run never acts on an answer to a different question.
+ * An answer belongs to the question it answered: the message, form, options and named files
+ * recorded when the wait paused; what is in those files is not compared. When a resume re-ran
+ * something upstream (a failed node retried, an `always_run` producer, a stale cache) and the
+ * question this pass renders differs, the answer is discarded so the run never acts on an
+ * answer to a different question.
  *
  * A wait that was already re-asked once keeps its answer, so a question rendered from a
- * value that changes on every resume cannot be asked forever.
+ * value that changes on every resume cannot be asked forever. An expiry is kept too: it says
+ * nothing about the question, and asking again would start the deadline over.
  */
 function staleAnswer(
   ctx: RunLayersContext,
@@ -106,21 +104,25 @@ function staleAnswer(
     persisted.pauseId === undefined
   )
     return undefined;
-  if (persisted.reaskedFrom !== undefined) return undefined;
+  if (persisted.reaskedFrom !== undefined || isAttentionExpiry(persisted)) return undefined;
   if (persisted.owner === 'node' && ctx.priorCompletedNodes === undefined) return undefined;
   const condition = waitCondition(node.wait);
   if (condition.kind !== 'attention') return undefined;
-  const { options = [], recommendation } = resolveAttentionDeclaration(
-    node.id,
-    condition,
-    ctx.nodeOutputs
-  );
+  const {
+    options = [],
+    recommendation,
+    artifacts = [],
+  } = resolveAttentionDeclaration(node.id, condition, ctx.nodeOutputs, render);
   const same =
     render(condition.message).trim() === persisted.message &&
     condition.form === attentionForm(persisted) &&
     // Key order is not part of the question: a store may reorder object keys (jsonb does).
     isDeepStrictEqual(options, persisted.options ?? []) &&
-    isDeepStrictEqual(recommendation, persisted.recommendation);
+    isDeepStrictEqual(recommendation, persisted.recommendation) &&
+    isDeepStrictEqual(
+      artifacts.map(pointerIdentity),
+      (persisted.artifacts ?? []).map(pointerIdentity)
+    );
   if (same) return undefined;
   const changed =
     ctx.priorCompletedNodes === undefined
@@ -137,6 +139,9 @@ function staleAnswer(
   );
   return { occurrence: persisted.pauseId, changed };
 }
+
+/** What a pointer names, without what the pause found there. */
+const pointerIdentity = ({ run_id, path }: ArtifactPointer): string[] => [run_id, path];
 
 /** One invocation of a wait node: what it resumes, when it runs, and its execution record. */
 interface WaitPass {
@@ -162,7 +167,7 @@ export async function executeWaitNode(
   const { persisted, discarded } = resumableWaitContext(ctx, node, loopOwner, render);
   const execution = await beginWaitExecution(ctx, node, persisted);
   const pass = { ctx, node, loopOwner, now, render, pauseFields, persisted, discarded, execution };
-  const context = persisted ?? armWait(pass);
+  const context = persisted ?? (await armWait(pass));
   return isResumable(pass, context) ? settleWait(pass, context) : pauseWait(pass, context);
 }
 
@@ -204,78 +209,33 @@ function waitOwner(node: WaitNode, loopOwner: WaitLoopOwner | undefined) {
 }
 
 /** A fresh wait context for the node's condition, resolved against this pass. */
-function armWait(pass: WaitPass): WorkflowNodeWaitContext {
+async function armWait(pass: WaitPass): Promise<WorkflowNodeWaitContext> {
   const { node, now } = pass;
   const owner = waitOwner(node, pass.loopOwner);
   const condition = waitCondition(node.wait);
-  switch (condition.kind) {
-    case 'duration':
-      return {
-        ...owner,
-        kind: 'time',
-        pauseId: randomUUID(),
-        waitingSince: now.toISOString(),
-        resumeAt: new Date(now.getTime() + condition.durationMs).toISOString(),
-      };
-    case 'until': {
-      const resumeAtMs = Date.parse(renderUntil(pass, condition.timestamp));
-      return {
-        ...owner,
-        kind: 'time',
-        pauseId: randomUUID(),
-        waitingSince: now.toISOString(),
-        resumeAt: new Date(resumeAtMs).toISOString(),
-      };
-    }
-    case 'event': {
-      const event = pass.render(condition.event).trim();
-      if (event === '') {
-        throw new Error(`Wait node '${node.id}' resolved 'event' to an empty string`);
-      }
-      return {
-        ...owner,
-        kind: 'event',
-        pauseId: randomUUID(),
-        event,
-        waitingSince: now.toISOString(),
-        resumeAt: new Date(now.getTime() + condition.deadlineMs).toISOString(),
-      };
-    }
-    case 'attention':
-      return { ...owner, ...armAttention(pass, condition) };
+  if (condition.kind === 'attention') {
+    return { ...owner, ...(await armAttention(pass, condition)) };
   }
+  return {
+    ...owner,
+    pauseId: randomUUID(),
+    ...armTimedWait(node.id, condition, now, pass.ctx, pass.ctx.inputs),
+  };
 }
 
-/** The `until:` timestamp after substitution, refused unless it is a valid timestamp. */
-function renderUntil(pass: WaitPass, timestamp: string): string {
-  const { ctx, node } = pass;
-  const inputsName = parseWholeInputsRef(timestamp);
-  let rendered: string;
-  if (inputsName !== undefined) {
-    const runInputs = resolveRunInputs(ctx.workflowRun);
-    if (!runInputs || !Object.hasOwn(runInputs, inputsName)) {
-      throw new Error(`Wait node '${node.id}' references unknown input '$INPUTS.${inputsName}'`);
-    }
-    rendered = canonicalValueText(runInputs[inputsName]);
-  } else {
-    rendered = substituteNodeOutputRefs(timestamp, ctx.nodeOutputs, ctx.loopBodyScopes);
-  }
-  if (!waitUntilTimestampSchema.safeParse(rendered).success) {
-    throw new Error(
-      `Wait node '${node.id}' has an invalid 'until' timestamp after substitution: '${rendered}'`
-    );
-  }
-  return rendered;
-}
-
-function armAttention(pass: WaitPass, condition: Extract<WaitCondition, { kind: 'attention' }>) {
+async function armAttention(
+  pass: WaitPass,
+  condition: Extract<WaitCondition, { kind: 'attention' }>
+) {
   const { node, render, discarded } = pass;
-  const { message, options, recommendation, labels } = resolveAttentionAsk(
+  const { message, options, recommendation, artifacts, labels } = resolveAttentionAsk(
     node.id,
     condition,
     pass.ctx.nodeOutputs,
     render
   );
+  const checked = await checkQuestionArtifacts(artifacts ?? [], pass.ctx.workflowRun);
+  if ('refusal' in checked) throw new Error(`Wait node '${node.id}': ${checked.refusal}`);
   return {
     kind: 'attention',
     waitingSince: pass.now.toISOString(),
@@ -285,7 +245,11 @@ function armAttention(pass: WaitPass, condition: Extract<WaitCondition, { kind: 
     ...(options !== undefined ? { options } : {}),
     ...(condition.other === true ? { other: true as const } : {}),
     ...(recommendation !== undefined ? { recommendation } : {}),
+    ...(checked.artifacts.length > 0 ? { artifacts: checked.artifacts } : {}),
     ...(labels !== undefined ? { labels } : {}),
+    ...(condition.deadlineMs !== undefined
+      ? { deadlineAt: new Date(pass.now.getTime() + condition.deadlineMs).toISOString() }
+      : {}),
     ...(discarded !== undefined ? { reaskedFrom: discarded.occurrence } : {}),
     ...pass.pauseFields,
   } as const;
@@ -293,8 +257,7 @@ function armAttention(pass: WaitPass, condition: Extract<WaitCondition, { kind: 
 
 /** True when the wait completes on this pass instead of pausing. */
 function isResumable(pass: WaitPass, context: WorkflowNodeWaitContext): boolean {
-  if (context.kind === 'event' && context.signaledAt !== undefined) return true;
-  if (context.kind !== 'attention') return pass.now.getTime() >= Date.parse(context.resumeAt);
+  if (context.kind !== 'attention') return workflowWaitDue(context, pass.now.getTime());
   // An answered attention wait completes with its answer. A bare `resume` completes only a
   // message-form wait, with empty text; any other form pauses again until it is answered.
   return (
@@ -421,20 +384,6 @@ async function settleWait(
   }
   if (completed !== undefined) return serializeNodeOutput(completed);
   return { state: 'completed', output, structuredOutput: nodeValue, declaredOutputPaths };
-}
-
-function waitResult(now: Date, context: WorkflowNodeWaitContext) {
-  const signaled = context.kind === 'event' && context.signaledAt !== undefined;
-  return {
-    status: context.kind === 'event' && !signaled ? 'expired' : 'satisfied',
-    waited_ms: Math.max(0, now.getTime() - Date.parse(context.waitingSince)),
-    ...(context.kind === 'event'
-      ? {
-          event: context.event,
-          ...(context.payload !== undefined ? { payload: context.payload } : {}),
-        }
-      : {}),
-  } as const;
 }
 
 /**

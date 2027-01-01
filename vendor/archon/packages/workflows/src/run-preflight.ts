@@ -9,6 +9,7 @@ import {
   type ModelListingUnavailable,
   type RunModelEffort,
 } from './run-model-efforts';
+import { getArchonConfigPath } from '@archon/paths/archon-paths';
 import {
   type ExecutionContext,
   type ProviderRegistry,
@@ -24,6 +25,7 @@ import {
   readRunAiConfigurationSnapshot,
   restoreRunAiConfigurationDefaults,
 } from './run-ai-configuration';
+import { RunPreflightRefusedError } from './run-preflight-refusal';
 import type { RunAiConfigurationSnapshot } from './schemas/run-ai-configuration';
 import type { NodeCredential } from './schemas/node-execution';
 import type { CredentialSource, CredentialStatus } from '@archon/provider-contract';
@@ -46,7 +48,6 @@ import {
   createRunModelBindingsMetadata,
   readRunModelBindingsMetadata,
   resolveRunModelOverrides,
-  RunModelPresetValidationError,
 } from './model-validation';
 import type {
   ResolvedAiProfile,
@@ -71,7 +72,7 @@ export interface RunAiConfigurationOptions {
   codebaseId?: string;
   userId?: string;
   continuationRun?: WorkflowRun;
-  aiConfigurationRun?: WorkflowRun;
+  aiConfigurationRun?: Pick<WorkflowRun, 'metadata'>;
   inheritAiConfiguration?: boolean;
   runConfig?: WorkflowRunConfigInput;
   modelOverrideLayer?:
@@ -131,7 +132,9 @@ export async function prepareRunAiConfiguration(
 // The resolvers that throw NoDefaultProviderError are pure and shared with the executor,
 // which holds no registry. Preflight does, so it adds the install hint here.
 function withInstallHint(providers: ProviderRegistry, error: unknown): unknown {
-  return error instanceof NoDefaultProviderError ? new NoDefaultProviderError(providers) : error;
+  return error instanceof NoDefaultProviderError
+    ? new NoDefaultProviderError(getArchonConfigPath(), providers)
+    : error;
 }
 
 type PreflightDeps = Pick<
@@ -494,19 +497,13 @@ export function collectRunCredentialRequirements(
   return [...requirements.values()];
 }
 
-export class WorkflowCredentialPreflightError extends Error {
+export class WorkflowCredentialPreflightError extends RunPreflightRefusedError {
   constructor(requirement: RunCredentialRequirement, reason: string) {
     super(
       `Credential preflight failed for provider '${requirement.provider}'${requirement.vendor ? ` (vendor '${requirement.vendor}')` : ''}: ${reason}`
     );
     this.name = 'WorkflowCredentialPreflightError';
   }
-}
-
-/** A start refused for the operator to fix (a credential, a model's effort), not a host fault. */
-export function isRunPreflightRefusal(error: unknown): boolean {
-  const refusals = [WorkflowCredentialPreflightError, RunModelPresetValidationError];
-  return refusals.some(refusal => error instanceof refusal);
 }
 
 /**

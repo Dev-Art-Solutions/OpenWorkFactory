@@ -16,6 +16,7 @@ import {
 import { runStopReasonSchema, type RunStopReason } from './run-terminal-reason';
 import { workflowSourceSchema } from './workflow';
 import { fileSettingRefusalSchema } from './pack-settings';
+import { runDefinitionsSchema, runPackSettingsSchema } from './run-definitions';
 import { checkoutHeldSchema, storedCheckoutHeldSchema } from './checkout-held';
 import { recordedRouteSchema } from './refusal-route';
 
@@ -255,8 +256,10 @@ export const stoppedLimitSchema = z.object({
   used: z.number().int().nonnegative(),
   bindingId: z.string(),
   workflow: z.string(),
-  /** The receipt of the refused start, which `archon trigger retry` takes; absent on older stops. */
+  /** The receipt of the refused start; absent on older stops. */
   receiptId: z.string().optional(),
+  /** The refused start's id; absent when an older binary recorded the stop or the start. */
+  startId: z.string().optional(),
 });
 export type StoppedLimit = z.infer<typeof stoppedLimitSchema>;
 
@@ -295,7 +298,7 @@ export const storedRefusalReasonSchema = z.string().min(1);
  * A trigger file that cannot do what it binds: the file, why, and the command that fixes it.
  * One that does not read at all (`handOffIncomplete`, `unread_trigger_files`), or a binding
  * that reads but cannot start, such as one naming a workflow its project no longer has
- * (`binding` on a refusal). `trigger-files.ts` in core writes every one.
+ * (`binding` on a refusal). `trigger-files.ts` and `trigger-fixes.ts` in core write every one.
  */
 export const triggerFileReportSchema = z.object({
   file: z.string(),
@@ -305,8 +308,8 @@ export const triggerFileReportSchema = z.object({
 export type TriggerFileReport = z.infer<typeof triggerFileReportSchema>;
 
 /**
- * The file that made a start and the command that fixes it: a refusal of that start reports
- * this file and never another.
+ * The file that made a start, and its fix for a start whose workflow is not there: that refusal
+ * reports this file and never another.
  */
 export const bindingSourceSchema = triggerFileReportSchema.omit({ reason: true });
 export type BindingSource = z.infer<typeof bindingSourceSchema>;
@@ -325,13 +328,15 @@ export const handoffRefusalSchema = z.object({
 });
 
 /**
- * A start refused before launch: its receipt and binding (`archon trigger inspect`), the
+ * A start refused before launch: its receipt and binding (`archon start inspect`), the
  * workflow it was for, why, and when, with the detail its binding row records: `fileSetting`
  * with `file_setting_missing`, `checkoutHeld` with a held checkout, `problem` for what failed,
  * `binding` when the binding itself cannot start, `route` as its binding row records it, and
  * `retryable`: `refusedStartRetryable` on what that row stores (none from older binaries).
  */
 export const storedStoppedRefusalSchema = z.object({
+  /** As on `stoppedLimitSchema`. */
+  startId: z.string().optional(),
   receiptId: z.string(),
   bindingId: z.string(),
   workflow: z.string(),
@@ -506,7 +511,7 @@ function readOwnerRecord(raw: unknown): ExecutionOwnerRecord | undefined {
 /**
  * How the hand-off of an admitted start ended, written by the process that handed it over
  * while the run is still `pending`. `handed_off` names the process the start was handed
- * to: a detached `trigger execute`, or a server running it in-process. `hand_off_failed`
+ * to: a detached `start execute`, or a server running it in-process. `hand_off_failed`
  * records that the hand-off started nothing. It is evidence for a reader while the run
  * waits for its executor's claim, never a liveness signal: a live pid is not proof that
  * the process is still this executor, and only the live-owner endpoint proves that. What
@@ -516,8 +521,7 @@ function readOwnerRecord(raw: unknown): ExecutionOwnerRecord | undefined {
 export const START_EXECUTOR_METADATA_KEY = 'start_executor';
 
 export type StartExecutorRecord =
-  | ({ kind: 'handed_off' } & ExecutionOwnerRecord)
-  | { kind: 'hand_off_failed' };
+  ({ kind: 'handed_off' } & ExecutionOwnerRecord) | { kind: 'hand_off_failed' };
 
 /** Typed view of the start-executor record; undefined when none was written or it does not read. */
 export function readStartExecutor(
@@ -623,8 +627,8 @@ export function readSourceRelease(
 export const RUN_DISPATCH_METADATA_KEY = 'dispatch';
 
 export const runDispatchMetadataSchema = z.object({
-  /** The resolved `$BASE_BRANCH`. Empty string is a real outcome (folder projects, and
-   *  repos where auto-detection failed), which is why absence is carried by the key. */
+  /** The resolved `$BASE_BRANCH`. Empty string is a real outcome (folder projects, and repos
+   *  where auto-detection failed); only a prepared start's record lacks it (`dispatch-source`). */
   base_branch: z.string(),
   /** Discovery source, for run attribution and telemetry categorization. */
   source: workflowSourceSchema.optional(),
@@ -648,9 +652,9 @@ export const runDispatchMetadataSchema = z.object({
   inputs_resolved: z.literal(true).optional(),
   /**
    * Names of the inputs the run was supplied with (`--input`, `runStart`'s `inputs`, a
-   * parent's `with:`), as opposed to the pack settings and declared defaults `inputs` also
-   * holds. A re-run restores only these, so an unsupplied input keeps taking its default.
-   * Absent on rows from older builds.
+   * parent's `with:`, the superseded run's), as opposed to the pack settings and declared
+   * defaults `inputs` also holds. A re-run and a superseding run restore only these, so an
+   * unsupplied input keeps taking its default. Absent when there are none, and on older rows.
    */
   supplied_inputs: z.array(z.string()).optional(),
 });
@@ -713,58 +717,6 @@ export const workflowSourceConfigSchema = z.object({
 
 export type WorkflowSourceConfig = Readonly<z.infer<typeof workflowSourceConfigSchema>>;
 
-const absolutePathSchema = z
-  .string()
-  .refine(p => isAbsolute(p), { message: 'must be an absolute path' });
-
-/**
- * Where a run's project definitions (workflows, commands, scripts, an in-repository pack,
- * `.archon/config.yaml`) came from.
- *
- * - `base`: the base branch commit fetched at the start, with the files uncommitted in the
- *   operator's checkout laid on top. `local_files` names every file taken from the
- *   checkout. The capture holds the project config, under `project/.archon/config.yaml`.
- *   A child of such a run records its parent's and adds `run_files`.
- * - `checkout`: an in-place run reads its checkout as it is; the checkout is its one commit.
- * - `source`: an explicit source (`--workflow-source`, `launch.discoveryCwd`), read as it is.
- */
-const definitionFilesSchema = z.array(
-  z.object({
-    path: z.string().min(1),
-    change: z.enum(['modified', 'added', 'deleted', 'ignored']),
-  })
-);
-
-export const runDefinitionsSchema = z.discriminatedUnion('from', [
-  z.object({
-    from: z.literal('base'),
-    /** Absent when the repository has no remote: the base is then a local branch. */
-    remote: z.string().min(1).optional(),
-    branch: z.string().min(1),
-    commit: z.string().min(1),
-    merge_base: z.string().min(1),
-    checkout: absolutePathSchema,
-    local_files: definitionFilesSchema,
-    /**
-     * A `workflow:` child's own layer: the definition files its parent's execution
-     * checkout changed since the parent started, laid on the parent's captured
-     * definitions when the child started. Absent on a run that is not such a child.
-     */
-    run_files: z
-      .object({
-        checkout: absolutePathSchema,
-        since: z.string().min(1),
-        files: definitionFilesSchema,
-      })
-      .optional(),
-  }),
-  z.object({ from: z.literal('checkout'), checkout: absolutePathSchema }),
-  z.object({ from: z.literal('source'), root: absolutePathSchema }),
-]);
-
-export type RunDefinitions = z.infer<typeof runDefinitionsSchema>;
-export type BaseRunDefinitions = Extract<RunDefinitions, { from: 'base' }>;
-
 /**
  * A run's recorded executable source.
  *
@@ -787,11 +739,9 @@ export const workflowSourceMetadataSchema = z.object({
   origin: z.string().refine(p => isAbsolute(p), { message: 'must be an absolute path' }),
   captured_at: z.string(),
   /**
-   * Content digest of the capture, mirrored from its manifest.
-   *
-   * Duplicated onto the run row on purpose: it is what lets a reader inspect a run's
-   * source identity — and compare two runs — without touching the capture directory,
-   * which may since have been reclaimed. Verification still reads the manifest.
+   * Content digest of the capture, mirrored from its manifest on purpose: a reader can inspect
+   * a run's source identity, and compare two runs, without the capture directory, which may
+   * since have been reclaimed. Verification still reads the manifest.
    */
   digest: z.string(),
   /**
@@ -801,6 +751,8 @@ export const workflowSourceMetadataSchema = z.object({
   source_config: workflowSourceConfigSchema.optional(),
   /** Key of the store entry `root` links to, checked on resume; absent before the store. */
   store_key: z.string().optional(),
+  /** `store-id` of the home holding `root` (`locateRunSource`); absent before it was recorded. */
+  home_id: z.string().optional(),
   file_count: z.number(),
   byte_count: z.number(),
   /**
@@ -808,6 +760,11 @@ export const workflowSourceMetadataSchema = z.object({
    * adopted lanes, and on children of a parent without base-branch definitions.
    */
   definitions: runDefinitionsSchema.optional(),
+  /**
+   * Absent on a run that reads its settings from its working directory: an in-place run, one
+   * of a folder project, and one prepared before settings were captured.
+   */
+  pack_settings: runPackSettingsSchema.optional(),
 });
 
 export type WorkflowSourceMetadata = z.infer<typeof workflowSourceMetadataSchema>;

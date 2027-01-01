@@ -68,7 +68,6 @@ mock.module('@archon/core', () => ({
   toError: (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
   onConversationClosed: mock(async () => {}),
   getArchonWorkspacesPath: () => '/workspace',
-  getCommandFolderSearchPaths: () => [],
   ConversationLockManager: class {
     async acquireLock(_id: string, handler: () => Promise<void>): Promise<{ status: 'started' }> {
       await handler();
@@ -88,9 +87,13 @@ mock.module('@archon/core', () => ({
 
 const mockCloneRepository = mock(async () => ({ ok: true, value: undefined }));
 mock.module('@archon/git', () => ({
+  RemoteUnreadableError: class RemoteUnreadableError extends Error {},
   unlockWorktreeCommand: mock(() => 'git worktree unlock'),
+  fetchBaseBranch: mock(async () => 'main'),
   fetchBranch: mock(async () => undefined),
   mergeBase: mock(async () => null),
+  commitOf: mock(async () => undefined),
+  isAncestor: mock(async () => false),
   removeSafeDirectory: mock(async () => undefined),
   isWorktreePath: mock(async () => false),
   cloneRepository: mockCloneRepository,
@@ -111,6 +114,7 @@ mock.module('@archon/core/db/codebases', () => ({
   findCodebaseByRepoUrl: mockFindCodebaseByRepoUrl,
   createManagedCodebase: mockCreateCodebase,
   updateCodebase: mock(async () => {}),
+  listCodebaseRegistrations: mock(async () => []),
 }));
 
 // handleWebhook step 5b resolves the commenting GitHub login to an Archon user.
@@ -152,24 +156,20 @@ mock.module('child_process', () => ({
   ),
 }));
 
-// Note: fs/promises is NOT mocked here. The functions that use readdir/access
-// (ensureRepoReady, autoDetectAndLoadCommands) are stubbed with spies below.
+// Note: fs/promises is NOT mocked here. ensureRepoReady, which reads the checkout,
+// is stubbed with a spy below.
 // Using mock.module('fs/promises') would leak globally and break
 // other tests (e.g., version.test.ts) since Bun's mock.module persists across files.
 
 // --- Imports (after mocks) ---
 
 import { GitHubAdapter } from './adapter';
+import type { GitHubApi } from './conversation-api';
 import * as readiness from './repository-readiness';
-import * as registration from './registration';
 
 const ensureRepoReadySpy = spyOn(readiness, 'ensureRepoReady').mockResolvedValue(undefined);
-const loadCommandsSpy = spyOn(registration, 'autoDetectAndLoadCommands').mockResolvedValue(
-  undefined
-);
 afterAll(() => {
   ensureRepoReadySpy.mockRestore();
-  loadCommandsSpy.mockRestore();
 });
 
 // --- Test helpers ---
@@ -225,6 +225,8 @@ function createIssueCommentPayload(
   });
 }
 
+const createComment = mock<GitHubApi['createComment']>(async () => {});
+
 /**
  * Create an adapter with mocked internals for testing handleWebhook.
  */
@@ -241,22 +243,13 @@ function createTestAdapter(): GitHubAdapter {
     unusedOperatorDeps
   );
 
-  // @ts-expect-error - mock private Octokit for API calls during webhook flow
-  adapter.octokit = {
-    rest: {
-      repos: {
-        get: mock(() =>
-          Promise.resolve({
-            data: { default_branch: 'main' },
-          })
-        ),
-      },
-      issues: {
-        createComment: mock(() => Promise.resolve({ data: {} })),
-        listComments: mock(() => Promise.resolve({ data: [] })),
-      },
-    },
+  const api: GitHubApi = {
+    defaultBranch: async () => 'main',
+    createComment,
+    listComments: async () => [],
   };
+  // @ts-expect-error - replacing the private API client
+  adapter.apiFor = () => api;
 
   return adapter;
 }
@@ -276,6 +269,7 @@ describe('GitHubAdapter non-slash command context passing', () => {
     mockFindCodebaseByRepoUrl.mockClear();
     mockCreateCodebase.mockClear();
     mockCloneRepository.mockClear();
+    createComment.mockClear();
     adapter = createTestAdapter();
   });
 
@@ -297,8 +291,6 @@ describe('GitHubAdapter non-slash command context passing', () => {
       expect(mockCreateCodebase).not.toHaveBeenCalled();
       expect(mockCloneRepository).not.toHaveBeenCalled();
       expect(mockGetOrCreateConversation).not.toHaveBeenCalled();
-      // @ts-expect-error - the stubbed Octokit is private
-      const { createComment } = adapter.octokit.rest.issues;
       expect(createComment).toHaveBeenCalledTimes(1);
       expect(createComment).toHaveBeenCalledWith(
         expect.objectContaining({ body: expect.not.stringContaining('private-detail') })

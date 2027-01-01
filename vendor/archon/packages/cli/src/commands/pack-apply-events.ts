@@ -3,10 +3,8 @@
  * event files (`event-files`), by the rule every other set of files follows (`planApply`).
  *
  * A binding is matched by its id. It stays with the source that has it and keeps its settings.
- * Which of the pack's bindings run is the user's choice too (`standingOf`): the first apply
- * registers all of them, a later one only those the pack has gained, and one the user removed
- * or never registered stays out and is named. Only a binding being added needs a source
- * chosen, and the install's first one gets the default source.
+ * Which of the pack's bindings run is the user's choice too (`pack-apply-standing`). Only a
+ * binding being added needs a source chosen, and the install's first one gets the default source.
  * No apply widens who may start work: a new label binding takes the labellers the pack's
  * others have.
  */
@@ -20,6 +18,7 @@ import {
   removeEventFile,
 } from '@archon/core/workflows/event-files';
 import { problemsText } from '@archon/core/workflows/config-problems';
+import { basename } from 'node:path';
 import { EVENT_MOVE_COMMAND } from '@archon/core/workflows/old-event-sources';
 import { sameForgeLogin } from '@archon/forge';
 import { isRecord } from '@archon/paths/record';
@@ -28,40 +27,33 @@ import type { NativeScheduleOptions } from '../triggers/native-schedule';
 import { unmovedFiles } from './event-move';
 import {
   type Document,
-  editableFiles,
   type HeldBinding,
   loadProblem,
-  packSource,
+  oneSource,
   type PlannedSource,
   plannedSource,
   registeredDocument,
   sourceIds,
 } from './event-registration';
+import { editedFormerRefusals, type FormerFiles } from './pack-apply-former';
 import {
   type ApplyPlan,
   type ApplyScope,
   type DesiredFile,
+  filesByName,
   ownedBy,
+  ownName,
   type PackFile,
   planApply,
   provenanceOf,
   type RegisteredFile,
+  removals,
   withEdits,
   writes,
 } from './pack-apply-plan';
+import { type LeftOut, type Standing, withMark } from './pack-apply-standing';
 import { eventBindingId, generatedPart, isLabelBinding, sortedJson } from './pack-generated';
 import type { Generated } from './pack-next-steps';
-
-/** One of the pack's bindings the install does not run, which the apply does not add. */
-export interface LeftOut {
-  name: string;
-  /** Its copy in `--out`, which is there once the apply has run. */
-  file: string;
-  /** Registers `file`, with `labellers` whatever the file has. */
-  register: string;
-  /** Of a label binding: who alone may start it once registered; null for anyone. */
-  labellers?: string[] | null;
-}
 
 /** A binding the pack dropped whose registered file, written by hand, differs from its copy. */
 interface LeftRegistered {
@@ -86,8 +78,12 @@ export interface EventsPlan {
 
 export interface EventsRequest {
   generated: readonly Generated[];
-  /** `--out` before the apply writes there: what the last one registered. */
-  outBefore: readonly PackFile[];
+  /** The install's event files. */
+  files: EventFiles;
+  /** The pack's files for the repository in `--out`, before the apply writes there. */
+  copies: readonly RegisteredFile[];
+  /** Names a file from before the repository was renamed (`pack-apply-former`). */
+  renamed: FormerFiles['renamed'];
   scope: ApplyScope;
   force: boolean;
   /** `--labellers`: set on every label binding the pack has. */
@@ -106,19 +102,33 @@ export const removeCommand = (id: string, source: string | undefined): string =>
 
 /**
  * The registered bindings. One without `pack` that equals the pack's own `--out` copy was
- * registered from it, by hand or by `event move`, so it counts as the pack's.
+ * registered from it, by hand or by `event move`, so it counts as the pack's. So does one that
+ * differs from a copy from before a rename: the pack writes no file of that name any more, so
+ * nothing else would say that it runs beside its successor.
  */
-function heldEvents({ bindings }: EventFiles, copies: Copies): HeldEvent[] {
-  const held = bindings.flatMap(({ file, value }) => {
+function heldEvents({
+  files,
+  copies,
+  renamed,
+}: Pick<EventsRequest, 'files' | 'copies' | 'renamed'>): HeldEvent[] {
+  const byOwnId = new Map(copies.map(copy => [basename(ownName(copy), '.json'), copy]));
+  const held = files.bindings.flatMap(({ file, value }) => {
     const { bindingId: name, sourceInstanceId } = eventFileIds(value);
     if (name === undefined) return [];
     const part = generatedPart(value, 'event');
-    const copy = copies.get(name);
-    const registeredFrom = copy && sortedJson(copy.part) === sortedJson(part) ? copy : undefined;
+    const copy = byOwnId.get(name);
+    const registeredFrom =
+      copy && (copy.former !== undefined || sortedJson(copy.part) === sortedJson(part))
+        ? copy
+        : undefined;
     const pack = provenanceOf(value) ?? registeredFrom?.pack;
-    return [{ name, file, value, part, pack, sourceInstanceId }];
+    return [
+      renamed({ name, file, value, part, pack, sourceInstanceId }, ({ path }) =>
+        basename(path, '.json')
+      ),
+    ];
   });
-  return withEdits(held, ({ name }) => copies.get(name));
+  return withEdits(held, file => byOwnId.get(ownName(file)));
 }
 
 const settingsOf = ({ value }: PackFile): Record<string, unknown> | undefined =>
@@ -156,7 +166,7 @@ function sourceForNew(
   held: readonly HeldEvent[],
   { scope, source: named, defaultSource }: EventsRequest
 ): { id: string } | { refused: string } {
-  const known = named ?? packSource(held, scope);
+  const known = named ?? oneSource(held.filter(file => ownedBy(file, scope)));
   if (known !== undefined) return { id: known };
   const { module, sourceInstanceId: id } = defaultSource;
   const able = sources.filter(({ value }) => {
@@ -197,7 +207,7 @@ async function sourceProblems(
 }
 
 /** What the plan is made from: the install's event files, and the pack's bindings by id. */
-interface EventsRead {
+export interface EventsRead {
   files: EventFiles;
   held: HeldEvent[];
   copies: Copies;
@@ -206,13 +216,14 @@ interface EventsRead {
   siblings: HeldEvent[];
 }
 
-async function readEvents({ generated, outBefore, scope }: EventsRequest): Promise<EventsRead> {
-  const files = await editableFiles();
+export function readEvents(
+  request: Pick<EventsRequest, 'generated' | 'files' | 'copies' | 'renamed' | 'scope'>
+): EventsRead {
+  const { generated, files, scope } = request;
   const copies = new Map(
-    withEdits(outBefore).flatMap(file => {
-      const id = ownedBy(file, scope) ? eventBindingId(file.value) : undefined;
-      return id === undefined ? [] : [[id, file] as const];
-    })
+    [...filesByName(request.copies)].flatMap(([name, file]) =>
+      eventBindingId(file.value) === undefined ? [] : [[basename(name, '.json'), file] as const]
+    )
   );
   const wanted = new Map(
     generated.flatMap(item => {
@@ -220,34 +231,12 @@ async function readEvents({ generated, outBefore, scope }: EventsRequest): Promi
       return id === undefined ? [] : [[id, item] as const];
     })
   );
-  const held = heldEvents(files, copies);
+  const held = heldEvents(request);
   // An id names the pack and repository too, so a file of one without `pack` is a sibling.
   const siblings = held.filter(
     file => ownedBy(file, scope) || wanted.has(file.name) || copies.has(file.name)
   );
   return { files, held, copies, wanted, siblings };
-}
-
-/**
- * How one of the pack's bindings stands on this install: `registered`; or, when it is not,
- * `left` when an apply offered it before, `new` when an apply offered only others, and, when none
- * has offered any, `add` on an install that has none of them. One that then has some may have
- * left out the rest, so nothing is added.
- *
- * An apply offered the binding whose own `--out` copy it marked (`pack.applied`). A copy without
- * the mark was written without `--apply`, unless it was edited: an apply keeps such a copy as it
- * is, unmarked, so it counts as offered.
- */
-function standingOf(
-  id: string,
-  { copies, siblings }: EventsRead
-): 'registered' | 'add' | 'new' | 'left' {
-  if (siblings.some(({ name }) => name === id)) return 'registered';
-  const applied = ({ pack }: PackFile) => pack?.applied === true;
-  const copy = copies.get(id);
-  if (copy !== undefined && (applied(copy) || copy.edited)) return 'left';
-  if ([...copies.values()].some(applied)) return 'new';
-  return siblings.length === 0 ? 'add' : 'left';
 }
 
 /**
@@ -326,19 +315,35 @@ function desiredEvent(
     };
   return {
     name: id,
-    file: before?.file ?? newPath({ sourceInstanceId: source.id, bindingId: id }),
+    file:
+      before === undefined || before.former !== undefined
+        ? newPath({ sourceInstanceId: source.id, bindingId: id })
+        : before.file,
     kind: 'event',
-    document: registeredDocument(before?.value, item.document, source.id, settings),
+    document: registeredDocument(
+      before?.value,
+      withMark(item.document, 'applied'),
+      source.id,
+      settings
+    ),
     ...(isLabelBinding(item.document.binding) && {
       beforeForce: `--force replaces its binding and keeps its settings, so first set a label or labellers you wrote into the binding: archon event set ${shellWord(id)} --source ${shellWord(source.id)} --label <name> --labellers <login,...>.`,
     }),
   };
 }
 
+/** The files that register binding `id`: those from before a rename only when it has no other. */
+function registrationsOf(held: readonly HeldEvent[], id: string): HeldEvent[] {
+  const named = held.filter(({ name }) => name === id);
+  const own = named.filter(({ former }) => former === undefined);
+  return own.length > 0 ? own : named;
+}
+
 /** What the apply does with each of the pack's bindings: write it, leave it out, or refuse. */
 function desiredEvents(
   read: EventsRead,
-  request: EventsRequest
+  request: EventsRequest,
+  standingOf: (item: Generated) => Standing
 ): { desired: DesiredFile[]; left: (LeftOut & { settings?: Document })[]; refused: string[] } {
   const { files, held, wanted } = read;
   const left: (LeftOut & { settings?: Document })[] = [];
@@ -349,15 +354,15 @@ function desiredEvents(
   // Two new bindings must not be given one path.
   const bindings: { file: string }[] = [...files.bindings];
   for (const [id, item] of wanted) {
-    const [before, ...others] = held.filter(({ name }) => name === id);
+    const [before, ...others] = registrationsOf(held, id);
     if (before !== undefined && others.length > 0) {
       refused.push(
-        `Event binding ${id} is registered with more than one source, so one event can start it twice. Keep one: ${[before, ...others].map(file => removeCommand(id, file.sourceInstanceId)).join(', or ')}.`
+        `Event binding ${ownName(before)} is registered with more than one source, so one event can start it twice. Keep one: ${[before, ...others].map(file => removeCommand(ownName(file), file.sourceInstanceId)).join(', or ')}.`
       );
       continue;
     }
     const chosen = settingsFor(id, item, before);
-    const standing = standingOf(id, read);
+    const standing = standingOf(item);
     if (standing === 'left') {
       left.push(leftOut(id, item, chosen, forNew));
       continue;
@@ -380,7 +385,7 @@ function desiredEvents(
 function planRefusals(
   plan: ApplyPlan,
   { files, held, wanted }: EventsRead,
-  labellers: string[] | undefined
+  { copies, labellers }: EventsRequest
 ): string[] {
   const missing = [...wanted.keys()].some(id => !held.some(({ name }) => name === id));
   const unread = files.bindings.filter(
@@ -390,10 +395,19 @@ function planRefusals(
     ({ present, desired }) =>
       labellers !== undefined &&
       desired !== undefined &&
+      present.former === undefined &&
       isLabelBinding(present.part) &&
       !sameLogins(labellersOf(settingsOf(present)) ?? [], labellers)
   );
+  const sourceOf = ({ value }: RegisteredFile) => eventFileIds(value).sourceInstanceId;
   return [
+    ...editedFormerRefusals(plan, present => removeCommand(ownName(present), sourceOf(present)), {
+      files: copies,
+      add: (copy, present) => {
+        const source = sourceOf(present);
+        return `archon event add ${shellWord(copy.file)}${source === undefined ? '' : ` --source ${shellWord(source)}`}`;
+      },
+    }),
     ...unread.map(
       ({ file, fault }) =>
         `${fault?.reason ?? file}. It may hold one of the pack's bindings, which would then be registered twice: ${fault?.fix ?? 'fix it'}.`
@@ -407,19 +421,20 @@ function planRefusals(
 
 /** Everything the apply changes in the owned event files, and why it cannot run. */
 export async function planEvents(
+  read: EventsRead,
   request: EventsRequest,
+  standingOf: (item: Generated) => Standing,
   schedules: NativeScheduleOptions
 ): Promise<{ events: EventsPlan; refused: string[] }> {
-  const read = await readEvents(request);
   const { files, held, copies, wanted } = read;
-  const { desired, left, refused } = desiredEvents(read, request);
+  const { desired, left, refused } = desiredEvents(read, request, standingOf);
   if (wanted.size > 0 || copies.size > 0)
     for (const file of await unmovedFiles(schedules))
       refused.push(
         `This install still names ${file}, which Archon no longer reads and which may hold the pack's event bindings. Move them in first, so none is registered twice: ${EVENT_MOVE_COMMAND}`
       );
   const plan = planApply(desired, held, request.scope, request.force);
-  refused.push(...plan.refused, ...planRefusals(plan, read, request.labellers));
+  refused.push(...plan.refused, ...planRefusals(plan, read, request));
 
   const sources: PlannedSource[] = [];
   for (const id of new Set(desired.map(({ document }) => String(document.sourceInstanceId)))) {
@@ -464,5 +479,5 @@ export async function executeEvents({ directory, plan, sources }: EventsPlan): P
   for (const { created, file, entry } of sources)
     if (created) await placeEventFile(directory, file, entry);
   for (const { file, document } of writes(plan)) await placeEventFile(directory, file, document);
-  for (const { file } of plan.remove) await removeEventFile(file);
+  for (const { file } of removals(plan)) await removeEventFile(file);
 }

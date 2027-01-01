@@ -7,10 +7,10 @@
  * wakes it the same way at its deadline. What only a probe finds (an unread trigger file, an
  * owner gone) wakes a blocked feed on the pass of the host's observer that records it, which
  * the waiting process runs. The observer's cadence is its own test's to prove
- * (`services/attention-observer.integration.test.ts`).
+ * (`services/attention-observer.integration.test.ts`). A wait on one run reads the same signal.
  */
 import { afterAll, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeTempTree } from '@archon/paths/test-utils';
@@ -34,6 +34,7 @@ const { nextAttentionDeadline } = await import('./attention-deadlines');
 const { observeHostAttention } = await import('../services/attention-observer');
 const { installTriggerHost } = await import('../workflows/trigger-host');
 const { startRunLiveOwner } = await import('../services/run-live-owner');
+const { waitForRunAttention } = await import('../services/run-attention-watch');
 
 /** Well inside a cadence: a woken wait reads at once. */
 const AT_ONCE_MS = 500;
@@ -65,6 +66,39 @@ async function observed(
   } finally {
     await unsubscribe?.();
   }
+}
+
+/**
+ * `store`, and a promise for the end of the next list read made over it. The claims are the
+ * last thing `listAttentionQueue` reads, so a change after them is not in that read.
+ */
+function signalsReads(store: ReturnType<typeof createWorkflowStore>) {
+  let ended = (): void => undefined;
+  return {
+    store: {
+      ...store,
+      listAttentionClaims: async () => {
+        const claims = await store.listAttentionClaims();
+        ended();
+        return claims;
+      },
+    },
+    nextRead: () =>
+      new Promise<void>(resolve => {
+        ended = resolve;
+      }),
+  };
+}
+
+/**
+ * Resolves once `read`, the first list read of `waiting`, has ended. The wait subscribes before
+ * that read (`waitForAttentionChange`), so only a wake can bring it a later change.
+ */
+async function blocked(waiting: Promise<unknown>, read: Promise<void>): Promise<void> {
+  const answered = waiting.then(() => {
+    throw new Error('the feed answered before it read the list');
+  });
+  await Promise.race([read, answered]);
 }
 
 const operator = { kind: 'operator', declared: 'maintainer' } as const;
@@ -104,8 +138,9 @@ test('a write through another handle wakes the attention feed at once, after one
   );
 
   let reads = 0;
+  const signalled = signalsReads(store);
   const counted = {
-    ...store,
+    ...signalled.store,
     listAttentionQueueRows: () => {
       reads += 1;
       return store.listAttentionQueueRows();
@@ -125,7 +160,10 @@ test('a write through another handle wakes the attention feed at once, after one
 
   await observed(store);
   reads = 0;
+  const read = signalled.nextRead();
   const waiting = feed({ after: first.result.cursor, timeout: 60 });
+  await blocked(waiting, read);
+  // Longer than two of the watcher's sequence reads: with no wake, the list is not read again.
   await Bun.sleep(600);
   expect(reads).toBe(1);
 
@@ -168,6 +206,45 @@ async function seedRun(store: ReturnType<typeof createWorkflowStore>, itemKey: s
   await store.claimPendingWorkflowRun(run.id);
   return run;
 }
+
+test('a host giving up on a run ends an open wait on it at once', async () => {
+  const store = createWorkflowStore();
+  const run = await seedRun(store, 'issue-given-up');
+  const cursor = { nodeId: 'hold', pauseId: 'hold-1', resumeAt: '2099-01-01T00:00:00.000Z' };
+  await store.pauseWorkflowRunForWait(
+    run.id,
+    { owner: 'node', kind: 'time', waitingSince: new Date().toISOString(), ...cursor },
+    { kind: 'started', stepName: 'hold' }
+  );
+  // Only the give-up below may wake this wait, not the observer's first record.
+  await observed(store);
+  let attached = (): void => undefined;
+  const open = new Promise<void>(resolve => {
+    attached = resolve;
+  });
+  const waiting = waitForRunAttention(store, run.id, {
+    deadlineMs: 4000,
+    onAttached: () => attached(),
+  });
+  await open;
+
+  const writtenAt = Date.now();
+  await store.updateWorkflowRun(run.id, {
+    metadata: {
+      continuation_given_up: {
+        at: new Date().toISOString(),
+        attempts: 3,
+        path: '/tmp/gone',
+        cursor: { kind: 'wait', ...cursor },
+      },
+    },
+  });
+  expect(await waiting).toMatchObject({
+    kind: 'attention',
+    attention: { kind: 'unreadable', reason: 'continuation_given_up', runId: run.id },
+  });
+  expect(Date.now() - writtenAt).toBeLessThan(AT_ONCE_MS);
+});
 
 /** An open wait the run left on its item, due at `deadlineAt`. */
 async function openWait(runId: string, deadlineAt: Date): Promise<void> {
@@ -263,6 +340,13 @@ function operatorFeed(store: ReturnType<typeof createWorkflowStore>) {
     invokeOperation(attentionOperationEntries.attentionFeed, deps, input, operator, 'cli');
 }
 
+/** Put a file in place whole, so the observer never records it half written. */
+async function writeWhole(file: string, text: string): Promise<void> {
+  const draft = join(home, 'draft');
+  await writeFile(draft, text);
+  await rename(draft, file);
+}
+
 /**
  * Block a feed wait on the current list, run `happen`, and return the wait's answer with the
  * observer's record before and after. `happen` makes no write, so within the feed's 30 s only
@@ -274,12 +358,14 @@ async function blockedThen(
   store: ReturnType<typeof createWorkflowStore>,
   happen: () => Promise<void>
 ) {
-  const feed = operatorFeed(store);
+  const signalled = signalsReads(store);
+  const feed = operatorFeed(signalled.store);
   const before = await observed(store);
   const first = await feed({ all: true });
   if (!first.ok) throw new Error('the feed refused');
+  const read = signalled.nextRead();
   const waiting = feed({ after: first.result.cursor, timeout: 30, all: true });
-  await Bun.sleep(100);
+  await blocked(waiting, read);
   await happen();
   const waited = await waiting;
   return { waited, before: before.digest, recorded: await recordedObservation(before.hostId) };
@@ -289,7 +375,7 @@ test("an unreadable trigger file wakes a blocked feed on the observer's pass, wi
   const store = createWorkflowStore();
   const { waited, before, recorded } = await blockedThen(store, async () => {
     await mkdir(join(home, 'triggers'), { recursive: true });
-    await writeFile(join(home, 'triggers', 'broken.json'), '{ not json');
+    await writeWhole(join(home, 'triggers', 'broken.json'), '{ not json');
   });
   expect(waited).toMatchObject({
     ok: true,
@@ -302,14 +388,16 @@ test("an unreadable trigger file wakes a blocked feed on the observer's pass, wi
 test("a broken event file wakes a blocked feed on the observer's pass, with no write", async () => {
   const store = createWorkflowStore();
   const file = join(home, 'events', 'bindings', 'broken.json');
-  const { waited } = await blockedThen(store, async () => {
+  const { waited, before, recorded } = await blockedThen(store, async () => {
     await mkdir(join(home, 'events', 'bindings'), { recursive: true });
-    await writeFile(file, '{ not json');
+    await writeWhole(file, '{ not json');
   });
   expect(waited).toMatchObject({
     ok: true,
     result: { outcome: 'changed', items: [{ kind: 'event_sources', files: [{ file }] }] },
   });
+  expect(recorded).not.toBe(before);
+  expect(recorded).toBe(await observeHostAttention(store));
 });
 
 test('attention names the move command while the environment names the old sources file', async () => {
@@ -344,4 +432,38 @@ test("an owner gone wakes a blocked feed on the observer's pass, with no write",
   });
   expect(recorded).not.toBe(before);
   expect(recorded).toBe(await observeHostAttention(store));
+});
+
+test('a sub-run on another host changes what the observer sees once, when it goes quiet', async () => {
+  const store = createWorkflowStore();
+  const parent = await seedRun(store, 'issue-6');
+  const child = await store.createWorkflowRun({
+    workflow_name: 'item',
+    user_message: '',
+    parent_run_id: parent.id,
+  });
+  await store.claimPendingWorkflowRun(child.id);
+  await store.updateWorkflowRun(child.id, {
+    metadata: { execution_owner: { host: 'other-host', pid: 7 } },
+  });
+  await store.pauseWorkflowRunForWait(
+    parent.id,
+    {
+      owner: 'node',
+      nodeId: 'each',
+      kind: 'children',
+      pauseId: 'each-children',
+      waitingSince: new Date().toISOString(),
+      childRunIds: [child.id],
+    },
+    { kind: 'started', stepName: 'each' }
+  );
+  await store.recordOwnerSeen(child.id);
+  const seen = (minutes: number) =>
+    observeHostAttention(store, new Date(Date.now() + minutes * 60_000));
+  const healthy = await seen(0);
+  expect(await seen(4)).toBe(healthy);
+  const quiet = await seen(6);
+  expect(quiet).not.toBe(healthy);
+  expect(await seen(60)).toBe(quiet);
 });

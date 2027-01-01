@@ -4,11 +4,12 @@ import {
   createReleaseRepo,
   serveFixtureGit,
   fixtureGit as git,
+  pluginFolderEntries,
 } from '../test-support/plugin-fixture';
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { removeTempTree, trackTempRoots, testTimeout } from '@archon/paths/test-utils';
@@ -18,10 +19,11 @@ import { loadProviderPlugins } from '@archon/core/providers/load-provider-plugin
 import { providerPluginDescriptorSchema } from '@archon/provider-contract/plugin';
 import { codexDescriptor } from '@archon/providers';
 import { parseProviderRunModel } from '@archon/provider-contract';
+import type { DoctorReport } from './doctor';
 import { checkAssistantLogin } from './doctor-assistant-login';
 import { pluginCommand } from './plugin';
-import type { PluginCommandEnvironment } from './plugin-common';
-import { replacePlugin } from './plugin-install';
+import type { PluginCommandEnvironment } from '@archon/core/plugins/common';
+import { replacePlugin } from '@archon/core/plugins/install';
 import { captureCli } from '../test-support/command';
 import { readArchonDb } from '../test-support/archon-db';
 
@@ -190,9 +192,9 @@ async function spawnCli(
 async function cli(
   env: PluginCommandEnvironment,
   args: string[]
-): Promise<{ code: number; output: string }> {
-  const { status, output } = await captureCli(args, cliEnv(env));
-  return { code: status, output };
+): Promise<{ code: number; stdout: string; output: string }> {
+  const { status, stdout, output } = await captureCli(args, cliEnv(env));
+  return { code: status, stdout, output };
 }
 
 async function plugin(
@@ -213,7 +215,7 @@ async function plugin(
 
 async function snapshot(dir: string): Promise<Record<string, string>> {
   const result: Record<string, string> = {};
-  for (const entry of await readdir(dir, { recursive: true })) {
+  for (const entry of await pluginFolderEntries(dir)) {
     const file = Bun.file(join(dir, entry));
     if (await file.exists())
       result[entry] = createHash('sha256')
@@ -311,7 +313,7 @@ integration(
       'name: echo\ndescription: Provider plugin proof\nprovider: test-provider\nnodes:\n  - id: echo\n    prompt: release-provider-echo\n'
     );
     expect(await pluginCommand('update', [`${ID}@v2`], env)).toBe(0);
-    expect((await readReceipts(env.pluginsDir))[0].tag).toBe('v2');
+    expect((await readReceipts(env.pluginsDir))[0]).toMatchObject({ tag: 'v2' });
     expect((await plugin(env, 'list', [])).out).toContain('owner/repo  provider  v2');
     const beforeRemoval = count();
     const beforeWorktrees = await git(env.projectDir, 'worktree', 'list', '--porcelain');
@@ -418,13 +420,16 @@ integration(
 );
 
 /**
- * Refuses to rename the staged executable into place. The code is not one Windows uses for a
- * held file, so the failure is immediate on every platform.
+ * Refuses once to rename the staged executable into place, so the old one can still be moved back,
+ * from a name of the same form. The code is not one Windows uses for a held file, so the failure is
+ * immediate on every platform.
  */
 function refuseStagedBinary(): () => void {
   const realRename = fs.rename;
+  let refused = false;
   const rename = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
-    if (String(source).includes(`.${executable}.`)) {
+    if (!refused && String(source).includes(`.${executable}.`)) {
+      refused = true;
       throw Object.assign(new Error(`EIO: i/o error, rename '${String(source)}'`), { code: 'EIO' });
     }
     return realRename(source, target);
@@ -527,7 +532,7 @@ integration(
     ]);
     // The project selects test-provider and loads no bundled workflows, so doctor runs its
     // diagnostics because of this config, not because of workflows it happens to find.
-    // Doctor reads the process directory (it takes no `--cwd`), so the call runs there.
+    // Doctor reads the process directory, so the call runs there.
     await mkdir(join(env.projectDir, '.archon'), { recursive: true });
     await writeFile(
       join(env.projectDir, '.archon', 'config.yaml'),
@@ -535,16 +540,25 @@ integration(
     );
     const previousCwd = process.cwd();
     process.chdir(env.projectDir);
-    let doctor: { code: number; output: string };
+    let checks: DoctorReport['checks'];
     try {
-      doctor = await cli(env, ['doctor', '--json']);
+      const { stdout } = await cli(env, ['doctor', '--json']);
+      checks = (JSON.parse(stdout) as DoctorReport).checks;
     } finally {
       process.chdir(previousCwd);
     }
-    expect(doctor.output).toContain('✓ Installed providers:');
-    expect(doctor.output).toContain('test-provider: Configuration: Configuration inspected');
-    expect(doctor.output).not.toContain('opencode:');
-    expect(doctor.output).not.toContain('Plugin mutation locked');
+    expect(checks).toContainEqual(
+      expect.objectContaining({ check: 'installed-providers', status: 'pass' })
+    );
+    expect(checks).toContainEqual(
+      expect.objectContaining({
+        check: 'provider-test-provider',
+        label: 'test-provider: Configuration',
+        message: expect.stringContaining('Configuration inspected'),
+      })
+    );
+    expect(checks.filter(({ label }) => label.startsWith('opencode:'))).toEqual([]);
+    expect(checks.filter(({ message }) => message.includes('Plugin mutation locked'))).toEqual([]);
     expect((await spawnMutation('update', `${ID}@v2`))[0]).toBe(0);
     expect((await spawnMutation('remove', ID))[0]).toBe(0);
     expect(await readReceipts(env.pluginsDir)).toEqual([]);

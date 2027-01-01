@@ -6,12 +6,12 @@ import { findRegisteredCheckout } from '../services/codebase-checkout-resolver';
 import type { Codebase } from '../types';
 import type { IWorkflowHostStore } from '../workflows/host-store';
 import {
-  existingRegistration,
   existingRepository,
   inspectProjectBaseBranch,
   ProjectRegistrationError,
   registerFolder,
   registerRepository,
+  registrationResult,
   rejectExistingChoice,
   type CloneOptions,
   type RegisterResult,
@@ -41,13 +41,11 @@ export interface LocalProjectRequest {
  * says how to choose it (`projectAdd`'s `folder` input, `workflow run --folder`).
  */
 export type LocalProjectRegistration =
-  | { status: 'registered'; result: RegisterResult }
-  | { status: 'not_a_repository'; path: string };
+  { status: 'registered'; result: RegisterResult } | { status: 'not_a_repository'; path: string };
 
 /** Where an unregistered local path registers. */
 export type LocalProjectTarget =
-  | { kind: 'folder' | 'repo'; path: string }
-  | { kind: 'not_a_repository'; path: string };
+  { kind: 'folder' | 'repo'; path: string } | { kind: 'not_a_repository'; path: string };
 
 /**
  * Who holds a local path, or where it would go. An exact row answers first,
@@ -110,7 +108,7 @@ export async function registerLocalProject(
     // An exact row answers as it is; a checkout found through Git keeps its remote check.
     if (decision.exact) {
       rejectExistingChoice(codebase, options);
-      return { status: 'registered', result: existingRegistration(codebase) };
+      return { status: 'registered', result: registrationResult(codebase, true) };
     }
     return { status: 'registered', result: await existingRepository(codebase, options) };
   }

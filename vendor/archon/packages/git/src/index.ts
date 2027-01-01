@@ -1,4 +1,4 @@
-export { GitFailure } from './errors';
+export { CheckoutNotMovedError, GitFailure, RemoteUnreadableError } from './errors';
 export type { GitFailureKind } from './errors';
 // Types
 export type {
@@ -7,7 +7,6 @@ export type {
   WorktreePath,
   GitResult,
   GitError,
-  WorkspaceSyncMode,
   WorkspaceSyncState,
   WorkspaceSyncResult,
   WorktreeInfo,
@@ -26,6 +25,7 @@ export {
   isWorktreePath,
   removeWorktree,
   worktreeRemovalBlocker,
+  type WorktreeRemoval,
   type WorktreeRemovalBlocker,
   unlockWorktree,
   unlockWorktreeCommand,
@@ -48,6 +48,9 @@ export type {
   WorktreeLock,
 } from './worktree';
 
+// Commit lookups
+export { commitOf, isAncestor } from './commits';
+
 // Branch operations
 export {
   getDefaultBranch,
@@ -56,15 +59,14 @@ export {
   getCurrentBranch,
   getCurrentBranchStrict,
   localBranchExists,
-  countCommitsAhead,
   countCommitsNotReachedBy,
+  countCommitsOnNoRemoteBranch,
   hasUncommittedChanges,
   readRemovalWork,
   removalWorkReason,
   readIndexHiding,
   isBranchMerged,
   isPatchEquivalent,
-  isAncestorOf,
   isRevCoveredBy,
   getLastCommitDate,
 } from './branch';
@@ -86,7 +88,9 @@ export {
   chooseRemote,
   getDefaultRemote,
   listChildRepos,
+  fetchBaseBranch,
   syncWorkspace,
+  readLocalWork,
   fetchBranch,
   mergeBase,
   cloneRepository,
@@ -94,7 +98,7 @@ export {
   syncRepository,
 } from './repo';
 export { addSafeDirectory, removeSafeDirectory } from './safe-directory';
-export type { CloneCredentials, CloneRepositoryOptions, RemoteChoice } from './repo';
+export type { CloneCredentials, CloneRepositoryOptions, LocalWork, RemoteChoice } from './repo';
 export { trustRegisteredPath } from './registration-trust';
 
 export {

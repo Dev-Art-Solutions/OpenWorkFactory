@@ -52,8 +52,8 @@ export { recordWorktreeAdoption, registerWorktree } from './store';
 // --- Errors ---
 export {
   IsolationFailure,
+  MissingLocalBaseError,
   MissingProjectDirectoryError,
-  WorktreeLeftoverError,
   WorktreeUncommittedChangesError,
   classifyIsolationError,
 } from './errors';
@@ -70,10 +70,6 @@ export {
   baseBranchFix,
   type BaseBranchSource,
 } from './providers/worktree/create';
-
-// --- PR state lookup ---
-export { getPrState, getPrsForCommit } from './pr-state';
-export type { PrLookup } from './pr-state';
 
 // --- Worktree copy utility ---
 export { copyWorktreeFiles, copyWorktreeFile } from './worktree-copy';

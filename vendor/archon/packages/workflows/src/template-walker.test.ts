@@ -18,8 +18,7 @@ import {
 import { isRecord } from '@archon/paths/record';
 
 type StringFieldClassification =
-  | { kind: 'template'; slots: readonly TemplateSlotName[] }
-  | { kind: 'literal'; reason: string };
+  { kind: 'template'; slots: readonly TemplateSlotName[] } | { kind: 'literal'; reason: string };
 
 const HOOK_MATCHER_REASON = 'Hook matcher is an SDK regex, not execution template text';
 const HOOK_RESPONSE_REASON = 'Hook response is static provider configuration';
@@ -185,6 +184,7 @@ const STRING_FIELD_CLASSIFICATIONS = {
     kind: 'literal',
     reason: 'Recommendation confidence is a display enum',
   },
+  'wait.artifacts': { kind: 'template', slots: ['wait.artifacts', 'wait.artifacts.*'] },
   'wait.labels.*': { kind: 'template', slots: ['wait.labels.*'] },
   cancel: { kind: 'template', slots: ['cancel.reason'] },
   include: { kind: 'literal', reason: 'Include target is a workflow resource identifier' },

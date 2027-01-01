@@ -130,13 +130,60 @@ describe('a continue hand-off', () => {
       },
       lane: { kind: 'worktree', branch: handoff.branch },
       landing: undefined,
-      remoteEnv: async () => process.env,
+      remoteIdentity: async () => ({ env: process.env, user: 'none' }),
       codebase: { ...REPO, id: 'codebase', default_cwd: repo } as Codebase,
       cwd: repo,
       platformType: 'cli',
       setupExecutor: (async () => undefined) as never,
     });
     await expect(started).rejects.toThrow(handoff.runId);
+  });
+
+  // A missing branch is the refusal's own finding; a repository git cannot read is git's.
+  test.each([
+    ['moved', undefined],
+    ['missing', undefined],
+    ['unreadable', { name: 'GitFailure', code: 128 }],
+  ])('a hand-off whose branch is %s is refused, naming the run', async (state, cause) => {
+    const repo = track(realpathSync(mkdtempSync(join(tmpdir(), 'archon-handoff-'))));
+    git(repo, 'init', '-q');
+    git(
+      repo,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'a'
+    );
+    if (state !== 'missing') git(repo, 'branch', HANDOFF.branch);
+    if (state === 'unreadable') writeFileSync(join(repo, '.git', 'config'), '[invalid');
+
+    const refusal = await executionLane({} as WorkflowHost, {
+      run: {
+        id: 'started-run',
+        workflow_name: 'check',
+        user_id: null,
+        files_retired_at: null,
+        metadata: { checkout_handoff: { ...HANDOFF, lane: 'copy' } },
+      },
+      lane: { kind: 'in-place' },
+      landing: undefined,
+      remoteIdentity: async () => ({ env: process.env, user: 'none' }),
+      codebase: { ...REPO, id: 'codebase', default_cwd: repo } as Codebase,
+      cwd: repo,
+      platformType: 'cli',
+      setupExecutor: (async () => undefined) as never,
+    }).catch((error: unknown) => error);
+
+    if (!(refusal instanceof Error)) throw new Error('The hand-off was accepted');
+    expect(refusal.message).toContain(HANDOFF.branch);
+    expect(refusal.message).toContain(HANDOFF.runId);
+    if (cause) expect(refusal.cause).toMatchObject(cause);
+    else expect(refusal.cause).toBeUndefined();
   });
 });
 
@@ -185,7 +232,7 @@ describe("a start on a pull request's head", () => {
         },
         lane: { kind: 'worktree', fromBranch: read },
         landing: undefined,
-        remoteEnv: async () => process.env,
+        remoteIdentity: async () => ({ env: process.env, user: 'none' }),
         codebase: { ...REPO, id: 'codebase', default_cwd: repo } as Codebase,
         cwd: repo,
         platformType: 'cli',
@@ -367,7 +414,7 @@ describe("a conversation's checkout", () => {
       },
       lane: { kind: 'worktree', branch: 'thread-c1' },
       landing: undefined,
-      remoteEnv: async () => process.env,
+      remoteIdentity: async () => ({ env: process.env, user: 'none' }),
       codebase,
       cwd: codebase.default_cwd,
       platformType: 'slack',

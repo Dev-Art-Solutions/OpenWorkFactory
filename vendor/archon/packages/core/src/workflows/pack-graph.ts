@@ -10,13 +10,12 @@
  */
 import { loadStoreSelection } from '../config/store-selection';
 import { FileStoreUnsupportedError } from '@archon/workflows/file-store';
-import { existsSync } from 'node:fs';
-import { relative } from 'node:path';
 import {
   PackSettingsError,
-  projectPackSettingsPath,
+  packSettingsFile,
   readProjectPackSettings,
   validateProjectPackSettings,
+  type PackSettingsSource,
 } from '@archon/workflows/pack-settings';
 import { loadPackMetricViews } from '@archon/workflows/metric-views';
 import {
@@ -30,31 +29,44 @@ import {
   graphLink,
   nearestPackBindings,
   packCopies,
+  packStages,
   packWorkflowIdentities,
   packWorkflows,
   type InstalledArrow,
   type PackGraph,
 } from '@archon/workflows/pack-graph';
-import type { WorkflowLoadResult } from '@archon/workflows/schemas/workflow';
+import type { WorkflowPack } from '@archon/workflows/schemas/pack-settings';
+import type {
+  ResolvedWorkflow,
+  WorkflowLoadResult,
+  WorkflowWithSource,
+} from '@archon/workflows/schemas/workflow';
 import type { TriggerFileReport } from '@archon/workflows/schemas/run-metadata';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
-import { liveSourceRoots } from '@archon/workflows/workflow-source';
-import { asksSettledBindingCheck } from './asks-settled';
+import {
+  DEFAULT_WORKFLOW_SOURCE_CONFIG,
+  explicitSourceRoots,
+  type LiveWorkflowSourceRoots,
+  liveSourceRoots,
+  looseFilesOfPack,
+} from '@archon/workflows/workflow-source';
+import { missingCheckout } from './binding-acceptance';
 import { type BindingDefinitionsDeps, withOneDefinitionsRead } from './definition-source';
+import { type RunPackSettingsView, withRunPackSettings } from './run-pack-settings';
 import {
   bindingProjectKey,
   readOnBindings,
   type OnBinding,
   type RunEndedStartsDependencies,
 } from './run-ended';
-import { runEndedBindingCheck } from './run-ended-checks';
-import type { RunFailedBinding } from './trigger-files';
+import { onBindingCheck } from './on-binding-checks';
 
 type GraphDeps = BindingDefinitionsDeps &
   Pick<RunEndedStartsDependencies, 'triggersDirectory' | 'projectKeyOf'> & {
     /**
      * Live discovery from a root. A server passes `createDiscoveryCache`'s, which keeps the
      * result while the files discovery reads are unchanged; without it every read discovers.
+     * Not used for a `workflowSource` that is a pack folder.
      */
     discover?: (root: string) => Promise<WorkflowLoadResult>;
   };
@@ -75,21 +87,36 @@ function packCapacity(installed: readonly InstalledArrow[]): PackGraph['capacity
   });
 }
 
-/** The link a run-ended file starts its stage over, or null for a same-item start. */
-function installedLink(file: Exclude<OnBinding, RunFailedBinding>): InstalledArrow['linked'] {
-  return 'runEnded' in file ? graphLink(file.runEnded.linked, file.runEnded.inputs) : null;
-}
-
-/** Where an installed file's arrow starts, as the file spells it. */
-
-function installedFrom(file: Exclude<OnBinding, RunFailedBinding>): InstalledArrow['from'] {
-  return 'runEnded' in file
-    ? { stage: file.runEnded.workflowName, outcome: file.runEnded.outcome }
-    : {
-        stage: file.asksSettled.workflowName,
-        settled: file.asksSettled.settled,
-        ...(file.asksSettled.option === undefined ? {} : { option: file.asksSettled.option }),
+/**
+ * The arrow an installed file draws: where it starts, as the file spells it, and the link it
+ * starts its stage over, null for a same-item start. `readsRole` says whether what it starts
+ * may be no step of its item: an asks arrow starts on answers, so that role is never read. A
+ * run-failed file is the deployment's reaction to a failure, which no pack declares, so it
+ * draws none; `trigger check` lists it.
+ */
+function arrowOf(
+  file: OnBinding
+): (Pick<InstalledArrow, 'from' | 'linked'> & { readsRole: boolean }) | undefined {
+  switch (file.kind) {
+    case 'runEnded': {
+      const { workflowName, outcome, linked, inputs } = file.trigger;
+      return {
+        from: { stage: workflowName, outcome },
+        linked: graphLink(linked, inputs),
+        readsRole: true,
       };
+    }
+    case 'asksSettled': {
+      const { workflowName, settled, option } = file.trigger;
+      return {
+        from: { stage: workflowName, settled, ...(option === undefined ? {} : { option }) },
+        linked: null,
+        readsRole: false,
+      };
+    }
+    case 'runFailed':
+      return undefined;
+  }
 }
 
 /**
@@ -110,24 +137,22 @@ async function installedArrows(
       file => file.loose.on?.workflowName === undefined || touches(file.loose.on.workflowName)
     )
     .map(({ file, reason, fix }) => ({ file, reason, fix }));
-  // A run-failed file is the deployment's reaction to a failure, which no pack declares, so it
-  // draws no arrow; `trigger check` lists it.
-  const files = read.bindings.filter(
-    (file): file is Exclude<OnBinding, RunFailedBinding> => !('runFailed' in file)
-  );
-  if (files.length === 0) return { arrows: [], unread };
+  const drawn = read.bindings.flatMap(file => {
+    const arrow = arrowOf(file);
+    return arrow === undefined ? [] : [{ file, ...arrow }];
+  });
+  if (drawn.length === 0) return { arrows: [], unread };
   // The file store has no items, so a binding with `on` can never start anything there.
   if ((await loadStoreSelection()) === 'files')
     throw new FileStoreUnsupportedError(
-      `Run-ended and asks-settled triggers (${files.map(entry => entry.file).join(', ')})`
+      `Run-ended and asks-settled triggers (${drawn.map(({ file }) => file.file).join(', ')})`
     );
   // A path no project is registered at yet is a project of its own, as `trigger check`
   // counts it.
   const project = (await deps.projectKeyOf(cwd)) ?? cwd;
   const installed: InstalledArrow[] = [];
-  for (const file of files) {
+  for (const { file, from, linked, readsRole } of drawn) {
     const launchWorkflow = file.binding.launch.workflowName;
-    const from = installedFrom(file);
     if (!touches(from.stage) && !touches(launchWorkflow)) continue;
     const entry = {
       file: file.file,
@@ -136,80 +161,132 @@ async function installedArrows(
       capacity: file.binding.capacity ?? null,
       from,
       launchWorkflow,
-      linked: installedLink(file),
+      linked,
     };
     // A start from a missing checkout is in no project, so the end of a run never starts
     // it (`launchProjectKey`). Which project it was meant for cannot be known, so a file
     // about this pack is shown with the problem `trigger check` gives it, not hidden.
-    if (!existsSync(file.binding.launch.cwd)) {
+    const missing = await missingCheckout(file, deps.isKnownUser);
+    if (missing !== null) {
       installed.push({
         ...entry,
         startsStep: true,
-        problems: [
-          `binding.launch.cwd '${file.binding.launch.cwd}' does not exist, so this binding never starts; fix the path or remove the file`,
-        ],
+        problems: missing.map(({ problem }) => problem),
       });
       continue;
     }
     const launches = (await bindingProjectKey(file, deps)) ?? file.binding.launch.cwd;
     if (launches !== project) continue;
-    // The binding check: a binding with a problem refuses its own starts. An asks arrow
-    // starts on answers, so the role of what it starts is never read.
-    const reading =
-      'runEnded' in file
-        ? await runEndedBindingCheck(file, deps)
-        : { problems: await asksSettledBindingCheck(file, deps), startsStep: true };
-    installed.push({ ...entry, ...reading });
+    // The binding check: a binding with a problem refuses its own starts.
+    const { refusals, startsStep } = await onBindingCheck(file, deps);
+    const problems = refusals.map(({ problem }) => problem);
+    installed.push({ ...entry, startsStep: !readsRole || startsStep, problems });
   }
   return { arrows: installed, unread };
 }
 
 /**
- * The values the project sets, or none when its settings file does not read; that error is
+ * The values the project sets, or null when its settings file does not read; that error is
  * among the settings file's problems. A setting naming a missing file still shows its value.
  */
 async function projectValues(
-  cwd: string,
+  settings: PackSettingsSource,
   pack: Parameters<typeof readProjectPackSettings>[1]
-): Promise<Record<string, string>> {
+): Promise<Record<string, string> | null> {
   try {
-    return await readProjectPackSettings(cwd, pack);
+    return await readProjectPackSettings(settings, pack);
   } catch (error) {
-    if (error instanceof PackSettingsError) return {};
+    if (error instanceof PackSettingsError) return null;
     throw error;
   }
 }
 
-/** The pack's declared settings with the project's values, and its settings file. */
-async function packSettings(
-  cwd: string,
-  packKey: string,
-  workflows: ReturnType<typeof packWorkflows>
-): Promise<Pick<PackGraph, 'settings' | 'settingsFile'>> {
-  // Every workflow of a pack carries its declaration, and the nearest scope's wins.
-  const own = workflows.filter(entry => entry.workflow.pack?.key === packKey);
-  const pack = own[0]?.workflow.pack;
-  // A missing `file` setting is checked through the inputs of each workflow that reads it.
-  const problems = [
-    ...new Set(
-      (await Promise.all(own.map(entry => validateProjectPackSettings(cwd, entry.workflow)))).flat()
-    ),
-  ];
-  const values = pack === undefined ? {} : await projectValues(cwd, pack);
+/** A pack's settings as declared by `pack`, with the project's `values` when known, and their file. */
+function settingsView(
+  pack: { key: string } & Partial<WorkflowPack>,
+  values: Readonly<Record<string, string>> | null,
+  problems: string[]
+): Pick<PackGraph, 'settings' | 'settingsFile'> {
   return {
-    settings: Object.entries(pack?.settings ?? {}).map(([name, spec]) => ({
+    settings: Object.entries(pack.settings ?? {}).map(([name, spec]) => ({
       name,
       description: spec.description ?? null,
       type: spec.type,
       default: spec.default ?? null,
-      value: values[name] ?? null,
+      value: values?.[name] ?? null,
     })),
-    settingsFile: {
-      // With no workflow of the pack loaded, its published identity is unknown: name the key.
-      path: relative(cwd, projectPackSettingsPath(cwd, pack ?? { key: packKey })),
-      problems,
-    },
+    settingsFile: { path: packSettingsFile(pack), read: values !== null, problems },
   };
+}
+
+/** The settings of `stages`, one pack's workflows, as `settings` and `files` hold them. */
+async function settingsOf(
+  stages: readonly ResolvedWorkflow[],
+  packKey: string,
+  { settings, files }: Pick<RunPackSettingsView, 'settings' | 'files'>
+): Promise<Pick<PackGraph, 'settings' | 'settingsFile'>> {
+  // Every workflow of a pack carries its declaration, and the nearest scope's wins. With no
+  // workflow of the pack loaded, its published identity is unknown: name the key.
+  const pack = stages[0]?.pack;
+  // A missing `file` setting is checked through the inputs of each workflow that reads it.
+  const problems = await Promise.all(
+    stages.map(stage => validateProjectPackSettings(settings, files, stage))
+  );
+  const values = pack === undefined ? {} : await projectValues(settings, pack);
+  return settingsView(pack ?? { key: packKey }, values, [...new Set(problems.flat())]);
+}
+
+/**
+ * The pack's declared settings with the values its next run would use, and its settings
+ * file. A stage that runs in place reads the checkout; the others read the base branch with
+ * the checkout's uncommitted files on top (`withRunPackSettings`). When that base cannot be
+ * read, or has no such pack yet, no value is shown and the file's problems say why.
+ */
+async function packSettings(
+  cwd: string,
+  packKey: string,
+  workflows: readonly WorkflowWithSource[],
+  source: string | undefined,
+  deps: GraphDeps
+): Promise<Pick<PackGraph, 'settings' | 'settingsFile'>> {
+  const inWorktree = (entries: readonly WorkflowWithSource[]): ResolvedWorkflow[] =>
+    packStages(entries, packKey)
+      .map(entry => entry.workflow)
+      .filter(stage => stage.worktree?.enabled !== false);
+  const stages = packStages(workflows, packKey).map(entry => entry.workflow);
+  const pack = stages[0]?.pack;
+  if (pack?.settings === undefined || inWorktree(workflows).length === 0)
+    return settingsOf(stages, packKey, { settings: { root: cwd }, files: { root: cwd } });
+  const read = await withRunPackSettings(cwd, source, deps, async view => {
+    const own = inWorktree(view.discovered.workflows);
+    if (own.length > 0) return settingsOf(own, packKey, view);
+    return settingsView(pack, null, [
+      `the base branch has no workflow of pack '${packKey}' that loads and runs in a worktree, so no run can start it there yet`,
+    ]);
+  });
+  return 'value' in read ? read.value : settingsView(pack, null, [read.refused]);
+}
+
+/** The workflows in reach of the checkout `cwd`, or of an explicit `workflowSource`, and their roots. */
+async function discoverFor(
+  cwd: string,
+  workflowSource: string | undefined,
+  deps: GraphDeps
+): Promise<{ roots: LiveWorkflowSourceRoots; discovered: WorkflowLoadResult }> {
+  const discover =
+    deps.discover ?? ((root: string) => discoverWorkflowsWithConfig(root, deps.loadConfig));
+  if (workflowSource === undefined)
+    return {
+      roots: liveSourceRoots(cwd, DEFAULT_WORKFLOW_SOURCE_CONFIG),
+      discovered: await discover(cwd),
+    };
+  const roots = await explicitSourceRoots(workflowSource, deps.loadConfig);
+  // `deps.discover` takes no roots, so it cannot read a pack folder as a run copies it.
+  const discovered =
+    roots.packCopy === undefined
+      ? await discover(workflowSource)
+      : await discoverWorkflowsWithConfig(workflowSource, deps.loadConfig, roots);
+  return { roots, discovered };
 }
 
 export async function readPackGraph(
@@ -219,9 +296,9 @@ export async function readPackGraph(
   options: { workflowSource?: string } = {}
 ): Promise<PackGraph> {
   const source = options.workflowSource ?? cwd;
-  const discovered = await (deps.discover?.(source) ??
-    discoverWorkflowsWithConfig(source, deps.loadConfig));
-  const workflows = packWorkflows(discovered, packKey, source);
+  const { roots, discovered } = await discoverFor(cwd, options.workflowSource, deps);
+  const looseFiles = await looseFilesOfPack(roots, packKey);
+  const workflows = packWorkflows(discovered, packKey, source, looseFiles);
   const stages = workflows.map(entry => entry.workflow);
   const declared = nearestPackBindings(workflows);
   const own = packWorkflowIdentities(
@@ -229,7 +306,7 @@ export async function readPackGraph(
     declared
   );
   const touches = (name: string): boolean => own.has(name);
-  const copies = await packCopies(discovered, liveSourceRoots(source), packKey);
+  const copies = await packCopies(discovered, roots, packKey);
   const { arrows: installed, unread } = await installedArrows(cwd, touches, deps);
   const graph = buildPackGraph({
     packKey,
@@ -269,7 +346,7 @@ export async function readPackGraph(
           },
     metricViews: views === null ? null : { names: {}, cards: [], problem: null, ...views },
     groups: checked.groups,
-    ...(await packSettings(cwd, packKey, workflows)),
+    ...(await packSettings(cwd, packKey, workflows, options.workflowSource, deps)),
     capacity: packCapacity(installed),
     unreadTriggerFiles: unread,
   };

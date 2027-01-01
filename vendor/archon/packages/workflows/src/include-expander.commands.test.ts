@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { expandWorkflowIncludes } from './include-expander';
 import type { WorkflowDefinition } from './schemas';
-import { COMPILED_LOOP_COMMAND, type LoopWithCompiledCommand } from './compiled-command';
+import { readCompiledLoopCommand } from './compiled-command';
 import {
   wf,
   mapOf,
@@ -280,12 +280,9 @@ describe('expandWorkflowIncludes — included command compilation', () => {
       mapOf(block, parent),
       commandBodies([['ref-cmd', 'Use $INPUTS.v.']])
     );
-    // The block was proven hermetic before the caller's value was inserted, so the scan
-    // over the FLATTENED graph is the only one that can see this ref. Without it the
-    // binding reaches the executor and fails the node mid-run instead of at load.
     expect(workflows.has('parent')).toBe(false);
     expect(errors.find(error => error.filename === 'parent')?.error).toContain(
-      "add 'other' to 'inc__sync'.depends_on"
+      "Node 'sync' inside included workflow 'refblk' field 'with.v' references '$other.output', which is not an upstream dependency — add 'other' to 'inc'.depends_on"
     );
   });
 
@@ -352,12 +349,10 @@ describe('expandWorkflowIncludes — included command compilation', () => {
       commandBodies([['empty-loop-cmd', '  \n\t']])
     );
     expect(errors).toHaveLength(0);
-    const repeat = nodeById(workflows.get('parent')!, 'inc__repeat');
-    const compiled =
-      repeat && 'loop' in repeat
-        ? (repeat.loop as typeof repeat.loop & LoopWithCompiledCommand)[COMPILED_LOOP_COMMAND]
-        : undefined;
-    expect(compiled?.error).toContain('Command file is empty: empty-loop-cmd.md');
+    const repeat = nodeById(workflows.get('parent')!, 'inc__repeat')!;
+    expect(readCompiledLoopCommand(repeat)?.error).toContain(
+      'Command file is empty: empty-loop-cmd.md'
+    );
   });
 
   test('materializes a nested loop command and namespaces an enclosing top-level ref', () => {
@@ -365,6 +360,7 @@ describe('expandWorkflowIncludes — included command compilation', () => {
       { id: 'seed', bash: 'echo seed' },
       {
         id: 'group',
+        depends_on: ['seed'],
         loop_group: {
           until_bash: 'true',
           max_iterations: 1,
@@ -393,6 +389,7 @@ describe('expandWorkflowIncludes — included command compilation', () => {
       { id: 'seed', bash: 'echo seed' },
       {
         id: 'outer',
+        depends_on: ['seed'],
         loop_group: {
           until_bash: 'true',
           max_iterations: 1,
@@ -463,6 +460,7 @@ describe('expandWorkflowIncludes — included command compilation', () => {
             { id: 'seed', bash: 'echo seed' },
             {
               id: 'repeat',
+              depends_on: ['seed'],
               loop: { command: 'nested-local-cmd', until_bash: 'true', max_iterations: 1 },
             },
           ],

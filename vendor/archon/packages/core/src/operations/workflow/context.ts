@@ -26,8 +26,11 @@ export interface WorkflowOperationsDeps {
   getUserRole: (userId: string) => Promise<UserRole | undefined>;
   store: Pick<
     IWorkflowStore,
+    | 'canBeShared'
     | 'getWorkflowRun'
+    | 'getWorkflowRunsByIds'
     | 'findChildRuns'
+    | 'listUsageHistories'
     | 'getRunAncestry'
     | 'persistWorkflowEvent'
     | 'cancelWorkflowRun'
@@ -38,6 +41,7 @@ export interface WorkflowOperationsDeps {
     | 'answerAttentionWait'
     | 'cancelResumableRunsForConversation'
     | 'listResumableRunsForConversation'
+    | 'listUnfinishedRuns'
     | 'listWorkflowRuns'
     | 'findWorkflowRunsByIdPrefix'
     | 'getCodebase'

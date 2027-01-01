@@ -2,14 +2,33 @@ import { z } from 'zod';
 import type { ResourceBlocker } from '../resource-start-store';
 import { describeHolds, type Hold } from '../schemas/hold';
 import { describeRunLimit, type RunLimit } from '../schemas/run-limit';
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
+import { hostname } from 'node:os';
 import type { WorkflowRun, WorkflowRunStatus } from '../schemas/workflow-run';
+import { readParentRecord } from '../item-of-run';
+import { startAgainOf, type RunRecord } from '../schemas/restart-from';
+import { startWorkAgainWith } from '../run-failed-text';
 import { spellRunCommand, CLI_WORKFLOW_SURFACE } from '../deps';
+import type { IWorkflowStore } from '../store';
 
-/** Only a zero-row pause CAS produces this error; storage failures must propagate. */
-export class WorkflowRunPauseConflictError extends Error {
+/**
+ * A write refused because the run is missing or not in the state the write needs. Nothing was
+ * written. A storage failure is never this error.
+ */
+export class WorkflowRunStateError extends Error {
+  constructor(
+    public readonly runId: string,
+    message: string
+  ) {
+    super(message);
+    this.name = 'WorkflowRunStateError';
+  }
+}
+
+/** `pauseWorkflowRunForWait` refused a run that is no longer running. */
+export class WorkflowRunPauseConflictError extends WorkflowRunStateError {
   constructor(runId: string) {
-    super(`Workflow run not found or not in running state (id: ${runId})`);
+    super(runId, `Workflow run not found or not in running state (id: ${runId})`);
     this.name = 'WorkflowRunPauseConflictError';
   }
 }
@@ -23,7 +42,8 @@ export class WorkflowRunPauseConflictError extends Error {
 export class WorkflowNotResumableError extends Error {
   constructor(
     public readonly runId: string,
-    public readonly currentStatus: string
+    /** `unknown` when the run was gone by the time its status was read again. */
+    public readonly currentStatus: WorkflowRunStatus | 'unknown'
   ) {
     super(
       `Workflow run is not resumable (id: ${runId}, status: ${currentStatus}). ` +
@@ -61,8 +81,7 @@ export class WorkflowResourceBusyError extends Error {
 /**
  * Another run of the same workflow holds the item this run is on (`holdsItem`), so this run
  * cannot be claimed or resumed now. Thrown by `claimPendingWorkflowRun` and
- * `resumeWorkflowRun`; nothing was written. A pending run that gets it waits and asks again,
- * or is refused under `--no-wait`.
+ * `resumeWorkflowRun`; nothing was written. A pending run that gets it waits and asks again.
  */
 export class WorkflowItemHeldError extends Error {
   constructor(
@@ -78,15 +97,13 @@ export class WorkflowItemHeldError extends Error {
 
 /**
  * Another run holds the checkout this run would start in (`decideCheckout`). Thrown by
- * `claimPendingWorkflowRun`; nothing was written and the run is still pending. `heldByCaller`:
- * the holder is the run that started this one from a node, or one of its ancestors.
+ * `claimPendingWorkflowRun`; nothing was written and the run is still pending.
  */
 export class CheckoutHeldError extends Error {
   constructor(
     public readonly runId: string,
     public readonly holderRunId: string,
-    public readonly workingPath: string,
-    public readonly heldByCaller = false
+    public readonly workingPath: string
   ) {
     super(`Checkout '${workingPath}' is held by run ${holderRunId}.`);
     this.name = 'CheckoutHeldError';
@@ -128,7 +145,7 @@ export class ResumeCheckoutHeldError extends Error {
  * A hold keeps the start (`keepingHolds`), so admission does not admit it. Thrown by
  * `admitPendingRun`, by `claimPendingWorkflowRun` for a top-level run nothing admitted, and by
  * `resumeWorkflowRun` for a failed top-level run; nothing was written. A hand start that gets
- * it waits and asks again, or is refused under `--no-wait`. `holds` is every hold keeping it.
+ * it waits and asks again. `holds` is every hold keeping it.
  */
 export class StartHeldError extends Error {
   constructor(public readonly holds: readonly Hold[]) {
@@ -141,8 +158,7 @@ export class StartHeldError extends Error {
  * The install's run limit (`concurrency.runs`) is full and the run is not inside a tree that
  * already counts, so it is not admitted now. Thrown by `admitPendingRun`,
  * `claimPendingWorkflowRun` and `resumeWorkflowRun` (a hand start, or a failed tree's resume);
- * nothing was written. A hand start that gets it waits and asks again, or is refused under
- * `--no-wait`.
+ * nothing was written. A hand start that gets it waits and asks again.
  */
 export class RunLimitError extends Error {
   constructor(public readonly runLimit: RunLimit) {
@@ -206,22 +222,110 @@ const abandonStep = (runId: string): string =>
 const restartStep = (runId: string): string =>
   `runRestart (on the CLI: \`${restartRunCommand(runId)}\`)`;
 
+/** What the advice for a run that cannot resume reads of it. */
+type StartAgainRun = RunRecord & Pick<WorkflowRun, 'status'>;
+
+/** How work is started again, and the restart command the text names, if any. */
+export interface StartAgainAdvice {
+  text: string;
+  restartCommand?: string;
+}
+
+/** What to do with `run` once its checkout is gone ({@link startAgainAdvice}). */
+export const checkoutGoneAdvice = (
+  run: StartAgainRun,
+  parent: RunRecord | undefined,
+  options?: { commands?: boolean }
+): StartAgainAdvice => startAgainAdvice(run, parent, 'If the checkout is gone', options);
+
 /**
- * What to do with run `runId` in `status` once its checkout is gone. A `workflow:` sub-run
- * restarted alone would run outside its parent, and a resumed parent does not move it: it
- * waits on a paused child again, and a failed child meets the same refusal. So the parent is
- * ended and restarted.
+ * How to start the work of `run`, which cannot resume, again when `condition` holds ("If ..."), by
+ * the rule the restart decides by (`startAgainOf`). `parent` is the record of a sub-run's parent
+ * (`readParentRecord`), undefined when it was not read: a resumed parent does not move the sub-run,
+ * since it waits on a paused child again, and a failed child meets the same refusal.
+ * Without `commands` its end and restart steps name no operation or command, and the parent is
+ * named by its id.
  */
-export function checkoutGoneAdvice(
-  runId: string,
-  status: WorkflowRunStatus,
-  parentRunId: string | null
-): string {
-  if (parentRunId !== null)
-    return `It is a workflow: sub-run, and resuming its parent does not continue it. If the checkout is gone, end the parent with ${abandonStep(parentRunId)}, then start it again from its record with ${restartStep(parentRunId)} (if the parent is a sub-run too, do this with the top run)`;
-  return status === 'failed'
-    ? `If the checkout is gone, start the run again from its record with ${restartStep(runId)}`
-    : `If the checkout is gone, end it with ${abandonStep(runId)}, then start it again from its record with ${restartStep(runId)}`;
+export function startAgainAdvice(
+  run: StartAgainRun,
+  parent: RunRecord | undefined,
+  condition: string,
+  { commands = true }: { commands?: boolean } = {}
+): StartAgainAdvice {
+  const { id: runId, status } = run;
+  const by = stepWording(commands);
+  const end = status === 'failed' ? '' : `end it${by(abandonStep(runId))}, then `;
+  const again = startAgainOf(run);
+  switch (again.from) {
+    case 'parent': {
+      const { text, ...restart } = parentStartAgain(again.parentRunId, parent, { commands });
+      return {
+        text:
+          again.parentRunId === null
+            ? `It is a workflow: sub-run, and is not restarted alone. ${condition}, ${end}${text}`
+            : `It is a workflow: sub-run, and resuming its parent does not continue it. ${condition}, ${text}`,
+        ...restart,
+      };
+    }
+    case 'record':
+      return {
+        text: `${condition}, ${end}start ${status === 'failed' ? 'the run' : 'it'} again from its record${by(restartStep(runId))}`,
+        restartCommand: restartRunCommand(runId),
+      };
+    case 'binding':
+    case 'operator':
+    case 'superseding_run':
+      return {
+        text: `${condition}, ${end}${startWorkAgainWith(again.from, commands ? run : undefined)}`,
+      };
+  }
+}
+
+const stepWording =
+  (commands: boolean) =>
+  (step: string): string =>
+    commands ? ` with ${step}` : '';
+
+/**
+ * How the work of a sub-run is started again through its parent `parentRunId`, null once that was
+ * deleted, as a clause. `restartCommand` is the parent's, set only when the record of the parent
+ * lets it be restarted.
+ */
+export function parentStartAgain(
+  parentRunId: string | null,
+  parent: RunRecord | undefined,
+  { commands = true }: { commands?: boolean } = {}
+): StartAgainAdvice {
+  if (parentRunId === null)
+    return {
+      text: 'start the work again from the top run if one is left, or as a new run, since its parent was deleted',
+    };
+  const by = stepWording(commands);
+  const named = commands ? '' : ` (run ${parentRunId})`;
+  const end = `end the parent${named}${by(abandonStep(parentRunId))}`;
+  const top = 'if the parent is a sub-run too, do this with the top run';
+  if (parent === undefined)
+    return {
+      text: `${end}, which names its restart when its record allows one; otherwise start its work again as it was first started (the record was not read here; ${top})`,
+    };
+  const again = startAgainOf(parent);
+  switch (again.from) {
+    case 'record':
+      return {
+        text: `${end}, then start it again from its record${by(restartStep(parentRunId))} (${top})`,
+        restartCommand: restartRunCommand(parentRunId),
+      };
+    case 'binding':
+    case 'operator':
+    case 'superseding_run':
+      return {
+        text: `${end}, unless it has ended, then ${startWorkAgainWith(again.from, commands ? parent : undefined)}`,
+      };
+    case 'parent':
+      return {
+        text: `end the top run and start its work again, since the parent (run ${parentRunId}) is a sub-run too`,
+      };
+  }
 }
 
 /**
@@ -236,27 +340,29 @@ export function checkoutGoneAdvice(
  * parent.
  */
 export class ResumeCheckoutReleasedError extends Error {
-  /**
-   * The restart the message names: the run's own, or for a sub-run its parent's, which is
-   * ended first (the message says so). Never the sub-run's own: alone it runs outside its parent.
-   */
-  public readonly restartCommand: string;
+  public readonly runId: string;
+  public readonly status: WorkflowRunStatus;
+  /** The restart the message names, if any. */
+  public readonly restartCommand: string | undefined;
 
   constructor(
-    public readonly runId: string,
-    public readonly status: WorkflowRunStatus,
-    public readonly gone: boolean,
-    parentRunId: string | null
+    run: StartAgainRun,
+    parent: RunRecord | undefined,
+    public readonly gone: boolean
   ) {
+    const { id: runId, status } = run;
+    const advice = checkoutGoneAdvice(run, parent);
     super(
       (gone
         ? `Run ${runId} cannot resume: the worktree it runs in was removed. It stays ${status}. `
         : `Run ${runId} cannot resume: the worktree it runs in is being removed. It stays ${status}. ` +
           'Resuming again can work if the removal fails and leaves its checkout in place. ') +
-        checkoutGoneAdvice(runId, status, parentRunId)
+        advice.text
     );
     this.name = 'ResumeCheckoutReleasedError';
-    this.restartCommand = restartRunCommand(parentRunId ?? runId);
+    this.runId = runId;
+    this.status = status;
+    this.restartCommand = advice.restartCommand;
   }
 }
 
@@ -319,57 +425,85 @@ export class ResumeOutcomeUnknownError extends Error {
   }
 }
 
+/** Why a directory that was not found may still exist, and what continues the run then. */
+export const CHECKOUT_MAY_BE_ELSEWHERE =
+  'The directory may be on another host or on a disk that is not mounted: a resume, or the wake pass of a due wait, continues the run where the directory exists.';
+
 /**
- * A resume refused a run whose working path does not exist on this host. Unlike
- * `ResumeCheckoutReleasedError`, no record says it was removed: the directory is simply gone.
- * Nothing was written and the run keeps `status`.
+ * A resume refused a run whose working path is not a directory on this host. Unlike
+ * `ResumeCheckoutReleasedError`, no record says it was removed. Nothing was written and the run
+ * keeps `status`. A wake pass stores the message on the run, where another host may read it, so
+ * it names this one.
  */
 export class ResumeCheckoutMissingError extends Error {
+  public readonly runId: string;
   /** The restart the message names, as `ResumeCheckoutReleasedError.restartCommand`. */
-  public readonly restartCommand: string;
+  public readonly restartCommand: string | undefined;
 
   constructor(
-    public readonly runId: string,
-    public readonly path: string,
-    status: WorkflowRunStatus,
-    parentRunId: string | null
+    run: StartAgainRun,
+    parent: RunRecord | undefined,
+    public readonly path: string
   ) {
+    const advice = checkoutGoneAdvice(run, parent);
     super(
-      `Run ${runId} cannot resume: its working path no longer exists: ${path}. It stays ${status}. ` +
-        checkoutGoneAdvice(runId, status, parentRunId)
+      `Run ${run.id} cannot resume: its working directory does not exist on host ${hostname()}: ${path}. It stays ${run.status}. ` +
+        `${CHECKOUT_MAY_BE_ELSEWHERE} ${advice.text}`
     );
     this.name = 'ResumeCheckoutMissingError';
-    this.restartCommand = restartRunCommand(parentRunId ?? runId);
+    this.runId = run.id;
+    this.restartCommand = advice.restartCommand;
   }
 }
 
 /**
- * Refuse to resume `run` when its recorded working path is gone, before anything claims it.
- * Only absence refuses; any other stat failure (a permission error, a symlink loop) is the
- * operator's to fix and is thrown as it is.
+ * Whether the recorded working path of `run` is not a directory on this host. Any stat failure but
+ * absence (a permission error, a symlink loop) is the operator's to fix and is thrown as it is.
  */
-export function assertResumeCheckoutExists(
-  run: Pick<WorkflowRun, 'id' | 'status' | 'working_path' | 'parent_run_id'>
-): void {
-  if (!run.working_path || existsSync(run.working_path)) return;
-  // `existsSync` is false for any failure; only a stat tells absence from a denied read.
+export function isResumeCheckoutMissing(run: Pick<WorkflowRun, 'working_path'>): boolean {
+  if (!run.working_path) return false;
   try {
-    statSync(run.working_path);
+    return !statSync(run.working_path).isDirectory();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-    throw new ResumeCheckoutMissingError(run.id, run.working_path, run.status, run.parent_run_id);
+    return true;
   }
+}
+
+/** The refusal of a resume of `run` when {@link isResumeCheckoutMissing}, or undefined. */
+export async function missingResumeCheckout(
+  store: Pick<IWorkflowStore, 'getWorkflowRun'>,
+  run: StartAgainRun & Pick<WorkflowRun, 'working_path'>
+): Promise<ResumeCheckoutMissingError | undefined> {
+  if (!run.working_path || !isResumeCheckoutMissing(run)) return undefined;
+  return new ResumeCheckoutMissingError(run, await readParentRecord(store, run), run.working_path);
+}
+
+/** Refuse to resume `run` when {@link missingResumeCheckout} does, before anything claims it. */
+export async function assertResumeCheckoutExists(
+  ...resume: Parameters<typeof missingResumeCheckout>
+): Promise<void> {
+  const missing = await missingResumeCheckout(...resume);
+  if (missing) throw missing;
 }
 
 /**
  * A hold or allow write refused before anything was written, with the code a caller acts on:
  * `allowed` (a hold on a scope an allow opens), `held` (an allow on a scope that is held itself)
- * or `not_held` (an allow on a scope no broader hold keeps).
+ * `not_held` (an allow on a scope no broader hold keeps), `conditional` (an allow past a condition,
+ * which no allow excepts), `unknown_item` (a condition on an awaited item that does not exist) or
+ * `waits_on_itself` (a condition that would make items wait on each other).
  */
 export class HoldRefusedError extends Error {
   constructor(
-    readonly code: 'allowed' | 'held' | 'not_held',
+    readonly code:
+      | 'allowed'
+      | 'held'
+      | 'not_held'
+      | 'conditional'
+      | 'unknown_item'
+      | 'waits_on_itself',
     message: string
   ) {
     super(message);

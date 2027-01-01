@@ -23,6 +23,7 @@ import {
 } from './attention-watch';
 import type { WorkflowDeps } from './deps';
 import type { WorkflowExecutionResult } from './schemas';
+import { assertResumeRequirements } from './utils/workflow-requirements';
 import { requireTerminalStatusWrite } from './terminal-status-write';
 import { resolveRunExecutionMode } from './container-context';
 import {
@@ -73,7 +74,7 @@ export class InProcessWorkflowEngine implements IWorkflowEngine {
     rejectOptions(input.options, RESUME_FORBIDDEN_OPTIONS, 'resume');
     // Every surface resumes through here, so a run whose checkout is gone is refused once,
     // before anything claims it.
-    assertResumeCheckoutExists(input.run);
+    await assertResumeCheckoutExists(this.deps.store, input.run);
     const continuation = await resolveContinuationWorkflow(this.deps, input.run, input.cwd);
     let workflow = continuation?.workflow;
     if (!workflow) {
@@ -89,6 +90,7 @@ export class InProcessWorkflowEngine implements IWorkflowEngine {
       }
       workflow = input.legacyWorkflow;
     }
+    await assertResumeRequirements(this.deps, workflow, input.run);
     const at = await resolveCheckoutPath(this.deps.store, input.cwd, input.run.working_path);
     const hydrated = await hydrateResumableRun(this.deps, input.run, input.cursor, {
       ...checkoutUse(workflow),

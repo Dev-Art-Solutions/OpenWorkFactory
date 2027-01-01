@@ -7,14 +7,14 @@ import { trackTempRoots } from '@archon/paths/test-utils';
 import type { WorkflowWithSource } from '@archon/workflows/schemas/workflow';
 import { makeTestWorkflowWithSource } from '@archon/workflows/test-utils';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
-import { asksSettledBindingCheck } from './asks-settled';
 import {
+  BindingMissingInputsError,
   resolveBindingInputs,
   selectStartedWorkflow,
   startedWorkflowInputProblems,
 } from './binding-workflow';
-import { runEndedBindingCheck } from './run-ended-checks';
-import { WorkflowInputContractError } from '@archon/workflows/workflow-inputs';
+import { onBindingCheck } from './on-binding-checks';
+import { missingInputsText, WorkflowInputContractError } from '@archon/workflows/workflow-inputs';
 
 const track = trackTempRoots();
 
@@ -28,9 +28,7 @@ describe('selectStartedWorkflow', () => {
     const own = entry('build', 'project');
     expect(
       selectStartedWorkflow({ workflowName: 'build', discoveryCwd: SOURCE }, found(own))
-    ).toEqual({
-      workflow: own.workflow,
-    });
+    ).toEqual(own);
   });
 
   test.each(['global', 'bundled'] as const)(
@@ -85,9 +83,7 @@ describe('selectStartedWorkflow', () => {
 
   test('without a workflow source, the name resolves across every scope', () => {
     const global = entry('build', 'global');
-    expect(selectStartedWorkflow({ workflowName: 'build' }, found(global))).toEqual({
-      workflow: global.workflow,
-    });
+    expect(selectStartedWorkflow({ workflowName: 'build' }, found(global))).toEqual(global);
   });
 });
 
@@ -98,7 +94,9 @@ describe('trigger check refuses what a fire refuses', () => {
       assistants: { claude: {}, codex: {} },
       commands: {},
     }),
+    isKnownUser: async () => true,
     projectOf: async () => null,
+    githubDeps: () => ({ store: { getCodebase: async () => null } }),
   };
 
   test.each([
@@ -139,25 +137,29 @@ describe('trigger check refuses what a fire refuses', () => {
       const problems =
         kind === 'runEnded'
           ? (
-              await runEndedBindingCheck(
+              await onBindingCheck(
                 {
                   file: 'b.json',
                   sourceInstanceId: 'b',
                   binding,
-                  runEnded: { workflowName: 'plan', outcome: 'ready' },
+                  kind: 'runEnded',
+                  trigger: { workflowName: 'plan', outcome: 'ready' },
                 },
                 deps
               )
-            ).problems
-          : await asksSettledBindingCheck(
-              {
-                file: 'b.json',
-                sourceInstanceId: 'b',
-                binding,
-                asksSettled: { workflowName: 'plan', settled: 'any' },
-              },
-              deps
-            );
+            ).refusals.map(({ problem }) => problem)
+          : (
+              await onBindingCheck(
+                {
+                  file: 'b.json',
+                  sourceInstanceId: 'b',
+                  binding,
+                  kind: 'asksSettled',
+                  trigger: { workflowName: 'plan', settled: 'any' },
+                },
+                deps
+              )
+            ).refusals.map(({ problem }) => problem);
       expect(problems).toContainEqual(expect.stringContaining(workflowsDir));
       if (state === 'cannot load')
         expect(problems).toContainEqual(
@@ -176,7 +178,7 @@ describe('trigger check refuses what a fire refuses', () => {
     );
     const check = async (inputs: Record<string, string>, mapped: string[]) =>
       (
-        await runEndedBindingCheck(
+        await onBindingCheck(
           {
             file: 'b.json',
             sourceInstanceId: 'b',
@@ -189,7 +191,8 @@ describe('trigger check refuses what a fire refuses', () => {
               overlap: 'queue' as const,
               launch: { cwd: root, workflowName: 'build', inputs, isolation: { kind: 'default' } },
             },
-            runEnded: {
+            kind: 'runEnded',
+            trigger: {
               workflowName: 'plan',
               outcome: 'ready',
               inputs: Object.fromEntries(mapped.map(name => [name, { input: name }])),
@@ -197,7 +200,7 @@ describe('trigger check refuses what a fire refuses', () => {
           },
           deps
         )
-      ).problems;
+      ).refusals.map(({ problem }) => problem);
 
     expect(await check({ issue: '1', stale: 'x' }, ['plan'])).toContainEqual(
       expect.stringContaining("does not declare input 'stale'")
@@ -218,29 +221,32 @@ describe('trigger check refuses what a fire refuses', () => {
       join(workflowsDir, 'build.yaml'),
       'name: build\ndescription: build\nnodes:\n  - id: one\n    bash: echo one\n'
     );
-    const check = (option: string) =>
-      asksSettledBindingCheck(
-        {
-          file: 'b.json',
-          sourceInstanceId: 'b',
-          binding: {
-            bindingId: 'b',
-            bindingRevision: null,
-            hostId: 'host',
-            runAsUserId: 'operator',
-            resource: 'r',
-            overlap: 'queue' as const,
-            launch: {
-              cwd: root,
-              workflowName: 'build',
-              inputs: {},
-              isolation: { kind: 'default' },
+    const check = async (option: string) =>
+      (
+        await onBindingCheck(
+          {
+            file: 'b.json',
+            sourceInstanceId: 'b',
+            binding: {
+              bindingId: 'b',
+              bindingRevision: null,
+              hostId: 'host',
+              runAsUserId: 'operator',
+              resource: 'r',
+              overlap: 'queue' as const,
+              launch: {
+                cwd: root,
+                workflowName: 'build',
+                inputs: {},
+                isolation: { kind: 'default' },
+              },
             },
+            kind: 'asksSettled',
+            trigger: { workflowName: 'plan', settled: 'answered', option },
           },
-          asksSettled: { workflowName: 'plan', settled: 'answered', option },
-        },
-        deps
-      );
+          deps
+        )
+      ).refusals.map(({ problem }) => problem);
 
     await writeFile(
       join(workflowsDir, 'plan.yaml'),
@@ -249,6 +255,16 @@ describe('trigger check refuses what a fire refuses', () => {
     expect(await check('one-more-round')).toEqual([expect.stringContaining('one-more-round')]);
     expect(await check('land')).toEqual([]);
     expect(await check('other')).toEqual([]);
+
+    // With `other` closed, no answer chooses it either.
+    await writeFile(
+      join(workflowsDir, 'plan.yaml'),
+      asking(
+        ', options: [{ id: land, does: d, cost: c }, { id: send-back, does: d, cost: c }], other: false'
+      )
+    );
+    expect(await check('other')).toEqual([expect.stringContaining("'other'")]);
+    expect(await check('land')).toEqual([]);
 
     await writeFile(join(workflowsDir, 'plan.yaml'), asking(''));
     expect(await check('one-more-round')).toEqual([]);
@@ -274,4 +290,52 @@ test('CHECK-12 INTEG-3 rejects trigger binding and fire for a session-input bloc
   expect(startedWorkflowInputProblems({ workflow }, undefined, 'at-fire')).toEqual([
     expect.stringMatching(error),
   ]);
+});
+
+describe('a workflow that needs a message', () => {
+  const { workflow } = makeTestWorkflowWithSource(
+    { name: 'fix', inputs: { task: { required: true, from: 'message', description: 'The bug' } } },
+    'project'
+  );
+  const text = missingInputsText(workflow, ['task'], () => '');
+  const start = (
+    inputs: Record<string, string>,
+    startOverrides?: { message?: string; restart?: { runId: string } }
+  ) =>
+    resolveBindingInputs(
+      { launch: { inputs }, ...(startOverrides && { startOverrides }) },
+      workflow
+    );
+
+  test('takes the message of a start, and refuses one with none or with both', () => {
+    expect(start({}, { message: 'the bug' })).toEqual({ task: 'the bug' });
+    for (const message of [undefined, '', ' \n'])
+      expect(() => start({}, { message })).toThrow(
+        new BindingMissingInputsError(workflow, ['task'], { restart: false })
+      );
+    expect(() => start({}, {})).toThrow(text);
+    expect(() => start({ task: 'a' }, { message: 'b' })).toThrow('gives both');
+  });
+
+  test('a trigger fills the input itself, and its check reports a binding that does not', () => {
+    expect(start({ task: 'the bug' })).toEqual({ task: 'the bug' });
+    expect(startedWorkflowInputProblems({ workflow }, {}, { mapped: [] })).toEqual([text]);
+    expect(startedWorkflowInputProblems({ workflow }, { task: ' ' }, { mapped: [] })).toEqual([
+      text,
+    ]);
+    expect(startedWorkflowInputProblems({ workflow }, {}, { mapped: ['task'] })).toEqual([]);
+    expect(startedWorkflowInputProblems({ workflow }, {}, 'at-fire')).toEqual([]);
+  });
+
+  test('a restart replays the input and the message together, or says a new start is needed', () => {
+    const restart = { runId: 'old' };
+    expect(start({ task: 'the bug' }, { message: 'the bug', restart })).toEqual({
+      task: 'the bug',
+    });
+    // A run recorded before the workflow declared the input.
+    expect(start({}, { message: 'the bug', restart })).toEqual({ task: 'the bug' });
+    expect(() => start({}, { message: ' ', restart })).toThrow(
+      `A restart repeats the old start, which had no message: start the workflow anew with one. ${text}`
+    );
+  });
 });

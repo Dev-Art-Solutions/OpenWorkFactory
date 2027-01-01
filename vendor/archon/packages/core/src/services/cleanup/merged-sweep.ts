@@ -1,14 +1,15 @@
-import type { IsolationEnvironmentRow, PrLookup } from '@archon/isolation';
+import type { IsolationEnvironmentRow } from '@archon/isolation';
 import { toBranchName, toRepoPath, toWorktreePath } from '@archon/git';
 import type { RepoPath } from '@archon/git';
+import type { ReadBranchPullRequests } from '@archon/workflows/pull-request-read';
 import { loadRepoConfig } from '../../config/config-loader';
+import { branchPullRequestReads } from '../branch-pull-requests';
 import { getRegisteredPlatformPolicies, unknownPlatformReason } from '../../platforms/registry';
 import * as isolationEnvDb from '../../db/isolation-environments';
 import {
   judgeBranchForRemoval,
   NO_MERGE_REMOTE_REASON,
   resolveMergeRemote,
-  skipReasonFor,
   type MergeVerdict,
 } from './merge-verdict';
 import {
@@ -26,6 +27,7 @@ import { checkoutExists } from './checkout-presence';
 import { reconcileGhosts } from './ghosts';
 import { keptGoneCheckouts, releaseGoneCheckouts } from './repository-gone';
 import { getLog } from './log';
+import { cleanupFailureMessage } from './unverified-checkout';
 import type { CleanupOperationResult, MergedCleanupOutcome, ReleasedFailedRun } from './reports';
 
 function recordCleanupRemoval(
@@ -55,13 +57,26 @@ function recordCleanupRemoval(
   }
 }
 
+async function recordCleanupFailure(
+  env: IsolationEnvironmentRow,
+  sweep: MergedSweep,
+  error: Error,
+  prefix = ''
+): Promise<void> {
+  sweep.result.errors.push({
+    branchName: env.branch_name,
+    error: prefix + (await cleanupFailureMessage(env, sweep.repoPath, error)),
+  });
+}
+
 /** What every environment in one merged sweep is judged against. */
 interface MergedSweep {
   repoPath: RepoPath;
   mainRepoPath: string;
   remote: string;
   includeClosed: boolean;
-  prStateCache: Map<string, PrLookup>;
+  /** Asks forge plugins, found once per sweep (branchPullRequestReads). */
+  readBranchPullRequests: ReadBranchPullRequests;
   remoteTips: RemoteTipsReader;
   result: CleanupOperationResult;
 }
@@ -158,7 +173,7 @@ async function openMergedSweep(
     repoPath,
     mainRepoPath,
     remote,
-    prStateCache: new Map<string, PrLookup>(),
+    readBranchPullRequests: branchPullRequestReads(),
     remoteTips: sweepRemoteTips(),
     ...shared,
   };
@@ -169,43 +184,40 @@ async function sweepMergedEnvironment(
   sweep: MergedSweep
 ): Promise<void> {
   const verdict = await judgeMergedEnvironment(env, sweep);
-  if (verdict === 'merged' || verdict === 'pr-closed') {
-    await removeMergedEnvironment(env, verdict, sweep);
-    return;
-  }
   if (!verdict) return;
-  // Only `unmerged`: every tip was found and no open PR was seen. Under `unknown-commit` a
-  // commit the repository lacks is on none of its refs, so nothing here could remove it.
-  if (verdict === 'unmerged' && (await removeOnRemoteEnvironment(env, sweep))) {
+  if (verdict.kind === 'merged' || verdict.kind === 'pr-closed') {
+    await removeMergedEnvironment(env, verdict.kind, sweep);
     return;
   }
-  const reason =
-    verdict === 'unmerged' ? 'no cleanup evidence covers all local tips' : skipReasonFor(verdict);
-  if (reason) sweep.result.skipped.push({ branchName: env.branch_name, reason });
+  if (verdict.kind !== 'unmerged') {
+    sweep.result.skipped.push({ branchName: env.branch_name, reason: verdict.reason });
+    return;
+  }
+  const unread = verdict.unread === undefined ? '' : `; ${verdict.unread}`;
+  const kept = await removeOnRemoteEnvironment(env, sweep);
+  if (kept !== null)
+    sweep.result.skipped.push({ branchName: env.branch_name, reason: kept + unread });
 }
 
 /**
- * An unmerged run-owned worktree: removed, or skipped with what keeps it. False when the
- * worktree is not run-owned, leaving the merge verdict's reason. Nothing about the branch
- * is merged, so its remote branch is not touched.
+ * Removes an unmerged worktree when a run owns it and the remote holds its work, and otherwise
+ * answers with what keeps it. Null when the removal ran or failed, which is then recorded.
+ * Nothing about the branch is merged, so its remote branch is not touched.
  */
 async function removeOnRemoteEnvironment(
   env: IsolationEnvironmentRow,
   sweep: MergedSweep
-): Promise<boolean> {
+): Promise<string | null> {
   try {
     const check = await checkOnRemoteRemoval(env, sweep.repoPath, sweep.remoteTips);
-    if (!check) return false;
-    if (check.blocker) {
-      sweep.result.skipped.push({ branchName: env.branch_name, reason: check.blocker.display });
-      return true;
-    }
+    if (!check) return 'no cleanup evidence covers all local tips';
+    if (check.blocker) return check.blocker.display;
     const removeResult = await removeEnvironment(env, { release: check.release });
     recordCleanupRemoval(sweep.result, env.branch_name, removeResult, check.released);
   } catch (error) {
-    sweep.result.errors.push({ branchName: env.branch_name, error: (error as Error).message });
+    await recordCleanupFailure(env, sweep, error as Error);
   }
-  return true;
+  return null;
 }
 
 /** The environment's merge verdict, or null when the check failed and is recorded as an error. */
@@ -219,7 +231,8 @@ async function judgeMergedEnvironment(
     return await judgeBranchForRemoval({
       repoPath: sweep.repoPath,
       branchName: toBranchName(env.branch_name),
-      prStateCache: sweep.prStateCache,
+      codebaseId: env.codebase_id,
+      readBranchPullRequests: sweep.readBranchPullRequests,
       remote: sweep.remote,
       includeClosed: sweep.includeClosed,
       worktreePath: toWorktreePath(env.working_path),
@@ -230,10 +243,7 @@ async function judgeMergedEnvironment(
       { err, branchName: env.branch_name, repoPath: sweep.mainRepoPath },
       'cleanup.merge_check_failed'
     );
-    sweep.result.errors.push({
-      branchName: env.branch_name,
-      error: `merge check failed: ${err.message}`,
-    });
+    await recordCleanupFailure(env, sweep, err, 'merge check failed: ');
     return null;
   }
 }
@@ -260,7 +270,6 @@ async function removeMergedEnvironment(
       if (retained) sweep.result.notes.push({ branchName: env.branch_name, message: retained });
     }
   } catch (error) {
-    const err = error as Error;
-    sweep.result.errors.push({ branchName: env.branch_name, error: err.message });
+    await recordCleanupFailure(env, sweep, error as Error);
   }
 }

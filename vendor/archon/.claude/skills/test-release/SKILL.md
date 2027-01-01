@@ -215,7 +215,7 @@ Each test should capture the full command output for the final report. If a test
 
 **Common failures:**
 
-- Exit code non-zero → pino-pretty crash (#960) or similar startup failure
+- Exit code non-zero → startup failure
 - Wrong version reported → binary is stale or the build script failed to update `bundled-build.ts`
 - `Build: source (bun)` → `BUNDLED_IS_BINARY` was not set to `true` during the build (regression of #979)
 - No `Git commit:` line → build script did not capture the commit
@@ -238,7 +238,7 @@ git commit -q --allow-empty -m init
 **Pass criteria:**
 
 - Exit code 0
-- Output lists the bundled `sdlc` pack workflows: archon-triage, archon-investigate, archon-plan, archon-implement, archon-pr, archon-review, archon-deliver, archon-ship
+- Output lists the bundled `sdlc-reference` pack workflows: sdlc-triage, sdlc-plan, sdlc-build, sdlc-review, sdlc-land
 - No errors about missing workflow files or JSON parse failures
 
 **Common failures:**
@@ -254,7 +254,7 @@ binary from `CLAUDE_BIN_PATH`, then `assistants.claude.claudeBinaryPath` in
 `~/.archon/config.yaml`, then the native installer's path (`~/.local/bin/claude`), then `claude` on PATH. Run
 `"$BINARY" provider add claude` first (see Test 2).
 
-Use a one-node workflow in `$TESTREPO`, not a bundled one: every bundled `sdlc` workflow needs
+Use a one-node workflow in `$TESTREPO`, not a bundled one: every bundled `sdlc-reference` workflow needs
 a forge remote and refuses a repository without one (`no_forge_remote`), which is not what
 this test is about.
 
@@ -283,7 +283,6 @@ cd "$TESTREPO"
 - `Claude Code not found` → no binary at any of the three places above. Install Claude Code or set `CLAUDE_BIN_PATH`.
 - `Module not found "/Users/runner/..."` → regression of #1210: the resolver was bypassed and the SDK's `import.meta.url` fallback leaked a build-host path. Investigate `packages/providers/src/claude/provider.ts` and the resolver.
 - `Credential preflight failed` / `Credit balance is too low` → the login, not the binary: check `archon doctor`
-- `unable to determine transport target for "pino-pretty"` → #960 regression, binary crashes on TTY
 - `package.json not found (bad installation?)` → #961 regression, `isBinaryBuild` detection broken
 
 ### Test 3b — The resolver says where it found Claude
@@ -413,7 +412,7 @@ This catches regressions in the isolation subsystem that would not surface from 
 ### Test 5b — The forge plugin from this release installs and serves GitHub
 
 The release workflow builds `archon-forge-github` for every platform and attaches it to the
-release, but no other test runs it. Every bundled `sdlc` workflow and the software factory
+release, but no other test runs it. Every bundled `sdlc-reference` workflow and the software factory
 pack reach GitHub only through it. Pin the tag: without one, `plugin add` installs the
 latest release's plugin, which is not the one under test when you check an older release.
 
@@ -523,7 +522,7 @@ Binary path:  /opt/homebrew/Cellar/archon/0.3.1/bin/archon
 Dev binary:   /Users/rasmus/.bun/bin/archon → ../install/.../cli.ts (unchanged)
 
   [PASS]  Test 1  version reports 0.3.1, Build: binary, commit abc1234
-  [PASS]  Test 2  workflow list returned 21 bundled workflows
+  [PASS]  Test 2  workflow list returned 5 bundled workflows
   [PASS]  Test 3  workflow run hello produced output
   [PASS]  Test 4  env-leak guard stripped exactly the planted key
   [PASS]  Test 5  isolation list executed without errors

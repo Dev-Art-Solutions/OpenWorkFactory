@@ -5,79 +5,177 @@
  * projection to this shape. A surface that continues a run in another process (the CLI's
  * detached owner) carries its outcome across with {@link runContinuationSchema}.
  *
- * `final` says whether resuming again can work without something else changing the run first:
- * `true` when the run must be answered, restarted from its record or abandoned instead, or
- * continued on another host; `false` when the refusal clears on its own, as a busy resource,
- * a held item, a full run limit, a lost claim or a live owner does once that work ends.
+ * `final` ({@link FINAL}) is `false` when the refusal clears on its own, as a busy resource, a
+ * held item, a full run limit, a lost claim or a live owner does once that work ends, or, as for a
+ * hold, a missing connection or login or an unlinked worktree, once something outside the run changes.
  */
 import { CLI_WORKFLOW_SURFACE, spellRunCommand } from '@archon/workflows/deps';
 import { holdSchema } from '@archon/workflows/schemas/hold';
-import { resumeRefusedStateSchema } from '@archon/workflows/store';
+import { workflowRequirementSchema } from '@archon/workflows/schemas/workflow';
+import type { RunRecord } from '@archon/workflows/schemas/restart-from';
+import { resumeRefusedStateSchema, startAgainAdvice } from '@archon/workflows/store';
 import { z } from 'zod';
+import type { DeclaredRefusal } from './operation';
+import type { ContinuationAdmission } from '../workflows/continuation-resume';
 import type { ResumeRefusal } from './workflow/resume-refusal';
+
+const FINAL =
+  'True when resuming again cannot work until something else changes the run: it must be answered, restarted or abandoned instead, or resumed on another host';
 
 const refused = <Code extends string, Final extends boolean>(code: Code, final: Final) => ({
   code: z.literal(code),
   message: z.string(),
-  final: z.literal(final),
+  final: z.literal(final).describe(FINAL),
 });
 
 export const runResumeStateRefusalSchema = z.discriminatedUnion('code', [
-  /** The run's status or record cannot continue; `restartCommand` starts it again when it can be. */
   z.object({ ...refused('not_resumable', true), restartCommand: z.string().optional() }),
-  /** The run is paused at an attention wait that needs an answer. */
   z.object(refused('awaiting_answer', true)),
-  /** The process that executes the run answers on this host. */
   z.object(refused('live_owner', false)),
-  /** Nobody here can tell whether the run's owner is gone: it is on another host or did not answer. */
   z.object(refused('owner_unreachable', false)),
-  /** Another process claimed the run first and is executing it. */
   z.object(refused('already_continuing', false)),
-  /**
-   * The run's resource is full; `holderRunId` when a run holds it. `state` is what the run
-   * stays as: `waiting` keeps its place as a capacity waiter, and is continued once the
-   * resource has room.
-   */
   z.object({
     ...refused('resource_busy', false),
     holderRunId: z.string().optional(),
     state: resumeRefusedStateSchema,
   }),
-  /** Another run of the same workflow holds the run's item. */
   z.object({ ...refused('item_held', false), holderRunId: z.string() }),
-  /** Another run took the run's checkout after it failed. */
   z.object({ ...refused('checkout_held', false), holderRunId: z.string() }),
-  /** The install's run limit is full. */
   z.object(refused('run_limit_full', false)),
-  /** Holds keep the failed run from starting its work again; `holds` are each of them. */
   z.object({ ...refused('held', false), holds: z.array(holdSchema) }),
-  /** Retention retired the run's source snapshot, artifacts and log. */
   z.object(refused('run_files_retired', true)),
-  /**
-   * The run's worktree was removed (`gone`, final) or is being removed, which clears only if
-   * that removal fails. `restartCommand` starts the run, or its parent, again.
-   */
   z.object({
     code: z.literal('checkout_released'),
     message: z.string(),
-    final: z.boolean(),
+    final: z.boolean().describe(FINAL),
     gone: z.boolean(),
-    restartCommand: z.string(),
+    restartCommand: z.string().optional(),
   }),
-  /** The run's working path does not exist on this host. */
-  z.object({ ...refused('checkout_missing', true), path: z.string(), restartCommand: z.string() }),
-  /** An automatic claim found a failure whose outcome is unknown; a resume by hand continues it. */
-  z.object(refused('outcome_unknown', false)),
-  /**
-   * The run's stored workflow source (its store entry or its link to it) is gone: the resume
-   * failed the run with stop reason `source_unavailable`, or found it failed.
-   * `restartCommand` starts it again when it can be.
-   */
+  z.object({
+    ...refused('checkout_missing', true),
+    path: z.string(),
+    restartCommand: z.string().optional(),
+  }),
+  z.object(refused('checkout_unlinked', false)),
+  z.object(refused('checkout_unverified', false)),
+  z.object(refused('ai_not_ready', false)),
   z.object({ ...refused('source_unavailable', true), restartCommand: z.string().optional() }),
-  /** This surface cannot continue the run (`reason`); the message names where it can be. */
+  z.object({ ...refused('other_home', true), host: z.string().optional() }),
+  z.object(refused('source_home_unknown', true)),
+  z.object({
+    ...refused('requirement_unmet', false),
+    requirement: workflowRequirementSchema,
+    runAsUserId: z.string(),
+  }),
   z.object({ ...refused('not_continuable_here', true), reason: z.string() }),
 ]);
 export type RunResumeStateRefusal = z.infer<typeof runResumeStateRefusalSchema>;
+
+export const runResumeStateRefusals = {
+  not_resumable: {
+    kind: 'conflict',
+    meaning:
+      "The run's status or record does not allow a resume. restartCommand, when present, starts the run again from its record.",
+  },
+  awaiting_answer: {
+    kind: 'conflict',
+    meaning:
+      'The run is paused at a question that needs an answer. Answer it instead of resuming the run.',
+  },
+  live_owner: {
+    kind: 'conflict',
+    meaning:
+      'A process on this host still holds the run: it executes it, is pausing or ending it, or is another resume of it. Resume again once that process lets the run go.',
+  },
+  owner_unreachable: {
+    kind: 'conflict',
+    meaning:
+      "The run's process is on another host, runs as another user or could not be reached, so it may still be running. The message says what to do.",
+  },
+  already_continuing: {
+    kind: 'conflict',
+    meaning: 'Another process claimed the run first and is continuing it.',
+  },
+  resource_busy: {
+    kind: 'conflict',
+    meaning:
+      "The run's resource is full, or a queued start has priority on it. holderRunId names the run that holds it, when one does. state says what the run stays as: waiting keeps its place and continues by itself once there is room.",
+  },
+  item_held: {
+    kind: 'conflict',
+    meaning:
+      "Another run of the same workflow, which holderRunId names, holds the run's item. Resume again once that run lets it go.",
+  },
+  checkout_held: {
+    kind: 'conflict',
+    meaning:
+      "Another run, which holderRunId names, took the run's checkout after it failed. Resume again once that run ends.",
+  },
+  run_limit_full: {
+    kind: 'conflict',
+    meaning: "The install's run limit is full. Resume again once another run ends.",
+  },
+  held: {
+    kind: 'conflict',
+    meaning:
+      'Holds keep the failed run from starting its work again. holds lists each one; withdraw them, or allow the project or item through.',
+  },
+  run_files_retired: {
+    kind: 'conflict',
+    meaning:
+      "Retention removed the run's workflow source, artifacts and log, so it cannot be resumed. A restart needs only its record.",
+  },
+  checkout_released: {
+    kind: 'conflict',
+    meaning:
+      "The run's worktree was removed (gone is true) or is being removed (gone is false), and a resume can work again only if that removal fails. restartCommand, when present, starts the run, or its parent, again once it has ended; message says what else does.",
+  },
+  checkout_missing: {
+    kind: 'conflict',
+    meaning:
+      "The run's working path, which path names, does not exist on this host. restartCommand, when present, starts the run, or its parent, again once it has ended; message says what else does.",
+  },
+  checkout_unlinked: {
+    kind: 'conflict',
+    meaning:
+      "Git does not link the run's worktree to the project's repository: the project's folder moved, the link broke, or the project points at another clone. The run is unchanged. message says how to repair it; then resume again.",
+  },
+  checkout_unverified: {
+    kind: 'conflict',
+    meaning:
+      "Whether the run's worktree belongs to the project's repository could not be checked, as when git timed out. The run is unchanged. message gives the cause; resume again.",
+  },
+  ai_not_ready: {
+    kind: 'conflict',
+    meaning:
+      "The run's AI configuration cannot be used, or a login it needs is missing. The run is unchanged. message gives the cause; resume again once it is repaired.",
+  },
+  source_unavailable: {
+    kind: 'conflict',
+    meaning:
+      "The run's stored workflow source is gone or cannot be used, so the run cannot be resumed. A paused or running run is now failed. restartCommand, when present, starts it again.",
+  },
+  other_home: {
+    kind: 'conflict',
+    meaning:
+      'The run belongs to another Archon home on the same database, which has its workflow files. The run is unchanged. host, when present, names the machine it last ran on; resume it there.',
+  },
+  source_home_unknown: {
+    kind: 'conflict',
+    meaning:
+      "The run's workflow files are not on this machine, and the run, which an older version started, does not say which machine has them. The run is unchanged. Resume it on the machine that started it, or abandon it if the files are gone.",
+  },
+  requirement_unmet: {
+    kind: 'conflict',
+    meaning:
+      "The run's workflow requires a connection, which requirement names, and the user the run runs as, runAsUserId, has no usable one. The run is unchanged. Resume again once that user has connected.",
+  },
+  not_continuable_here: {
+    kind: 'conflict',
+    meaning:
+      'This surface cannot continue the run; reason says why. The run is unchanged. message says what to do: when the server answers this, resume the run on the host that runs it; when the CLI does, fix the cause and resume again, or start the run again.',
+  },
+} as const satisfies Record<RunResumeStateRefusal['code'], DeclaredRefusal>;
 
 /** How a surface's continuation of an admitted resume ended: the run continues, or it was refused. */
 export const runContinuationSchema = z.discriminatedUnion('ok', [
@@ -101,15 +199,28 @@ export function resumeStateRefusal(refusal: ResumeRefusal): RunResumeStateRefusa
         final: true,
         ...(refusal.restartCommand === undefined ? {} : { restartCommand: refusal.restartCommand }),
       };
+    case 'other_home':
+      return {
+        code: 'other_home',
+        message,
+        final: true,
+        ...(refusal.host === undefined ? {} : { host: refusal.host }),
+      };
     case 'awaiting_answer':
     case 'run_files_retired':
+    case 'source_home_unknown':
       return { code: refusal.kind, message, final: true };
     case 'live_owner':
     case 'owner_unreachable':
     case 'already_continuing':
     case 'run_limit_full':
-    case 'outcome_unknown':
+    case 'checkout_unlinked':
+    case 'checkout_unverified':
+    case 'ai_not_ready':
       return { code: refusal.kind, message, final: false };
+    case 'outcome_unknown':
+      // Refuses only an automatic claim; an operator's resume is a claim by hand (`isAutomaticClaim`).
+      throw new Error(`A resume by hand was refused as an automatic claim: ${message}`);
     case 'resource_busy':
       return {
         code: 'resource_busy',
@@ -123,13 +234,21 @@ export function resumeStateRefusal(refusal: ResumeRefusal): RunResumeStateRefusa
       return { code: refusal.kind, message, final: false, holderRunId: refusal.holderRunId };
     case 'held':
       return { code: 'held', message, final: false, holds: [...refusal.holds] };
+    case 'requirement_unmet':
+      return {
+        code: 'requirement_unmet',
+        message,
+        final: false,
+        requirement: refusal.requirement,
+        runAsUserId: refusal.userId,
+      };
     case 'checkout_released':
       return {
         code: 'checkout_released',
         message,
         final: refusal.gone,
         gone: refusal.gone,
-        restartCommand: refusal.restartCommand,
+        ...(refusal.restartCommand === undefined ? {} : { restartCommand: refusal.restartCommand }),
       };
     case 'checkout_missing':
       return {
@@ -137,7 +256,7 @@ export function resumeStateRefusal(refusal: ResumeRefusal): RunResumeStateRefusa
         message,
         final: true,
         path: refusal.path,
-        restartCommand: refusal.restartCommand,
+        ...(refusal.restartCommand === undefined ? {} : { restartCommand: refusal.restartCommand }),
       };
     default: {
       const unhandled: never = refusal;
@@ -146,14 +265,45 @@ export function resumeStateRefusal(refusal: ResumeRefusal): RunResumeStateRefusa
   }
 }
 
-/** The refusal of a surface that cannot continue run `runId`, for `reason`. */
-export function notContinuableHere(runId: string, reason: string): RunResumeStateRefusal {
-  return {
-    code: 'not_continuable_here',
-    message:
-      `The server cannot resume run ${runId}: ${reason}. Resume it on the host that runs it ` +
-      `(on the CLI: \`${spellRunCommand(CLI_WORKFLOW_SURFACE, 'resume', runId)}\`).`,
-    final: true,
+/** The server's refusal of run `runId`, which it cannot continue, for `reason`. */
+export const notContinuableOnServer = (runId: string, reason: string): RunResumeStateRefusal =>
+  notContinuableHere(
     reason,
-  };
-}
+    cause =>
+      `The server cannot resume run ${runId}: ${cause}. Resume it on the host that runs it ` +
+      `(on the CLI: \`${spellRunCommand(CLI_WORKFLOW_SURFACE, 'resume', runId)}\`).`
+  );
+
+/**
+ * The CLI's refusal of `run`, which it cannot continue. No other surface is left to send the
+ * operator to, so it names the repair and the fresh start (`parent` as `startAgainAdvice` takes
+ * it). A run's stored source is shared by every run of the same definitions, so a restart can open
+ * the same unusable files.
+ */
+export const notContinuableOnCli = (
+  run: Parameters<typeof startAgainAdvice>[0],
+  parent: RunRecord | undefined,
+  { reason, sourceError }: Omit<Extract<ContinuationAdmission, { kind: 'unavailable' }>, 'kind'>
+): RunResumeStateRefusal => {
+  const { text, restartCommand } = startAgainAdvice(run, parent, 'If it cannot be fixed');
+  return notContinuableHere(
+    reason,
+    cause =>
+      `Run ${run.id} cannot resume: ${cause}. It stays ${run.status}. ` +
+      `Once that is fixed, resume it again. ${text}.` +
+      (sourceError === undefined || restartCommand === undefined
+        ? ''
+        : " A restart can be refused for the same cause while the project's definitions are unchanged.")
+  );
+};
+
+/** `message` gets the reason without its full stop, which some reasons carry. */
+const notContinuableHere = (
+  reason: string,
+  message: (cause: string) => string
+): RunResumeStateRefusal => ({
+  code: 'not_continuable_here',
+  message: message(reason.replace(/\.$/, '')),
+  final: true,
+  reason,
+});

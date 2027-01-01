@@ -11,7 +11,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createReleaseRepo, serveFixtureGit } from '../test-support/plugin-fixture';
-import * as plugin from './plugin-install';
+import * as plugin from '@archon/core/plugins/install';
 
 mock.module('@archon/paths', () => ({ ...paths, BUNDLED_IS_BINARY: true }));
 const { collectAIConfig } = await import('./setup-ai');
@@ -84,7 +84,7 @@ for await (const line of console) {
       spies.push(spyOn(prompts.log, 'info').mockImplementation(() => undefined));
       spies.push(spyOn(prompts.log, 'warning').mockImplementation(() => undefined));
       const config = await collectAIConfig(
-        { repoPath: root, providers: ['codex'] },
+        { repoPath: root, providers: ['codex'], inheritedEnv: {} },
         undefined,
         async () => []
       );

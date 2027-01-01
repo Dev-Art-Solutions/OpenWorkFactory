@@ -73,10 +73,7 @@ export interface RedriveResumeCursor {
 
 /** Every cursor `IWorkflowStore.resumeWorkflowRun` accepts. */
 export type ResumeClaimCursor =
-  | WorkflowResumeCursor
-  | OwnerlessResumeCursor
-  | ChildResumeCursor
-  | RedriveResumeCursor;
+  WorkflowResumeCursor | OwnerlessResumeCursor | ChildResumeCursor | RedriveResumeCursor;
 
 /** A cursor a caller carries to a resume before it holds the run's live-owner lease. */
 export type ResumeRequestCursor = WorkflowResumeCursor | OwnerlessResumeCheck;
@@ -105,7 +102,11 @@ export function requireOwnerlessLease(id: string, cursor: ResumeClaimCursor | un
   }
 }
 
-/** How long an unaccepted continuation, or a run released for unreadable source, waits before the next claim. */
+/**
+ * How long an unaccepted continuation, or a run released for unreadable source, waits before the
+ * next claim. One refused because its slot is full waits for the slot instead
+ * (`IWorkflowStore.listDueWorkflowContinuations`).
+ */
 export const CONTINUATION_RETRY_MS = 60_000;
 
 /**
@@ -223,4 +224,18 @@ export function pauseCursorMatches(
         current.resumeAt === cursor.resumeAt &&
         current.pauseId === cursor.pauseId
     : cursor.kind === 'pause' && current.pauseId === cursor.pauseId;
+}
+
+/** The first `limit` of `due` that `takes` accepts, for a due list (`listDueWorkflowContinuations`). */
+export async function takeDue(
+  due: readonly WorkflowRun[],
+  limit: number,
+  takes: (run: WorkflowRun) => Promise<boolean> = async () => true
+): Promise<WorkflowRun[]> {
+  const taken: WorkflowRun[] = [];
+  for (const run of due) {
+    if (taken.length >= limit) break;
+    if (await takes(run)) taken.push(run);
+  }
+  return taken;
 }

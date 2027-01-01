@@ -30,7 +30,7 @@ import { execFileAsync } from '@archon/git';
  * pending run exactly as the executor does, so the claim fence stays the real one.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
-import { mkdir, mkdtemp, realpath, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { OpenAPIHono } from '@hono/zod-openapi';
@@ -51,6 +51,11 @@ import {
   drainResourceStartHost,
   startAdmittedResourceStart,
 } from '@archon/core/workflows/resource-start-host';
+import { drainFailedItems } from '@archon/workflows/drain-failed-items';
+import { startNamed } from '@archon/core/workflows/start-state';
+import * as runSource from '@archon/workflows/run-source';
+import * as engineFingerprint from '@archon/paths/engine-fingerprint';
+import { registerSecret } from '@archon/paths/credential-redaction';
 import { captureLogLines, removeTempTree } from '@archon/paths/test-utils';
 import type { IWorkflowEngine, WorkflowEngineSubmitInput } from '@archon/workflows/engine-port';
 import { RESOURCE_START_METADATA_KEY } from '@archon/workflows/schemas/resource-start';
@@ -59,11 +64,14 @@ import { registerWebhookSourceRoutes } from '../routes/webhooks';
 import { createServerResourceStartHost } from './resource-start-hosting';
 import type { RunDeliveryPlatform, RunDeliveryPlatforms } from './run-delivery';
 import type { WorkflowMessageMetadata } from '@archon/workflows/deps';
+import { projectRefForCodebase } from '@archon/core/operations/attention-queue';
 import { getConversationById } from '@archon/core/db/conversations';
 import {
   loadTestSourceHost,
   writeEventFiles,
 } from '@archon/core/workflows/event-files.test-fixture';
+import { readAwaitedPullRequests } from '@archon/core/workflows/awaited-pull-requests';
+import type { PullRequestAnswer } from '@archon/workflows/pull-request-read';
 import {
   startWorkflowContinuationScheduler,
   stopWorkflowContinuationScheduler,
@@ -291,6 +299,7 @@ async function receiptIdOf(delivery: string): Promise<string> {
 
 async function bindingOf(delivery: string): Promise<{
   status: string;
+  error: string | null;
   disposition: { status: string; requestId: string } | null;
 }> {
   const receipt = await getStartReceipt(await receiptIdOf(delivery));
@@ -373,6 +382,158 @@ describe('server resource-start host', () => {
       refusedStarts: [{ receiptId: await receiptIdOf('refused'), bindingId: 'hosted' }],
       failures: [],
     });
+  });
+
+  test('a replaced server starts what it can, leaves the rest once for the installed version, and says once that it is older', async () => {
+    const { deliver, engine } = await fixture(false);
+    const sqlHost = createSqlWorkflowHost();
+    let reasonsWritten = 0;
+    const host = createServerResourceStartHost(
+      [HOST_ID],
+      {
+        ...sqlHost,
+        engine,
+        deps: {
+          ...sqlHost.deps,
+          store: {
+            ...sqlHost.deps.store,
+            resetStartBindingPreparation: input => {
+              reasonsWritten += 1;
+              return sqlHost.deps.store.resetStartBindingPreparation(input);
+            },
+          },
+        },
+      },
+      new Map()
+    );
+    const launch = {
+      cwd: join(root, 'project'),
+      workflowName: 'from-the-new-version',
+      inputs: {},
+      isolation: { kind: 'in-place' },
+    };
+    await deliver('unknown-here', 'queue', { launch, resource: 'repo:new' });
+    await deliver('known-here', 'queue');
+    const changed = spyOn(engineFingerprint, 'engineChangedSinceLoad').mockReturnValue(true);
+    const logged = captureLogLines();
+    try {
+      await host.requestDrain();
+      expect((await host.requestDrain()).failures).toEqual([]);
+      await until(() => engine.claimed[0]);
+      expect(engine.claimed).toHaveLength(1);
+      expect(await bindingOf('unknown-here')).toMatchObject({
+        status: 'pending',
+        error: expect.stringContaining('Left pending for a process on the installed engine'),
+      });
+      expect(reasonsWritten).toBe(1);
+      expect(
+        logged.lines.filter(line => line.msg === 'resource_start.server_older_than_installed')
+      ).toHaveLength(1);
+
+      // The installed version, as a restarted server or a wake pass, knows the workflow.
+      changed.mockReturnValue(false);
+      await writeFile(
+        join(root, 'project', '.archon', 'workflows', 'new.yaml'),
+        'name: from-the-new-version\ndescription: New.\nnodes:\n  - id: one\n    bash: echo one\n'
+      );
+      await getDatabase().query(
+        "UPDATE remote_agent_workflow_runs SET status = 'completed' WHERE id = $1",
+        [engine.claimed[0]]
+      );
+      const started: string[] = [];
+      await drainResourceStartHost({
+        ...sqlHost,
+        hostId: HOST_ID,
+        startAdmitted: async id => {
+          started.push(id);
+          return null;
+        },
+      });
+      expect(started).toHaveLength(1);
+      expect(await bindingOf('unknown-here')).toMatchObject({
+        error: null,
+        disposition: { status: 'admitted', requestId: started[0] },
+      });
+    } finally {
+      logged.restore();
+      changed.mockRestore();
+    }
+  });
+
+  test('a queued start a replaced server cannot load waits for the installed version, listed with the reason once it has room', async () => {
+    const { deliver, engine, host } = await fixture(false);
+    const workflows = join(root, 'project', '.archon', 'workflows');
+    const newerFile = join(workflows, 'newer.yaml');
+    const newerYaml = 'name: newer\ndescription: New.\nnodes:\n  - id: one\n    bash: echo one\n';
+    await writeFile(newerFile, newerYaml);
+    await deliver('blocker', 'queue');
+    const blockerId = await admitWithoutStarting();
+    const launch = {
+      cwd: join(root, 'project'),
+      workflowName: 'newer',
+      inputs: {},
+      isolation: { kind: 'in-place' },
+    };
+    // Prepared by a process on the installed version, both behind the blocker.
+    await deliver('newer', 'queue', { launch });
+    await deliver('known', 'queue');
+    await host.requestDrain();
+    const newer = (await bindingOf('newer')).disposition?.requestId ?? '';
+    const known = (await bindingOf('known')).disposition?.requestId ?? '';
+    const { store } = createSqlWorkflowHost().deps;
+    const statusOf = async (id: string) => (await store.getResourceStartRequest(id))?.status;
+    expect([await statusOf(newer), await statusOf(known)]).toEqual(['queued', 'queued']);
+    const end = async (id: string): Promise<void> => {
+      await store.claimPendingWorkflowRun(id);
+      await store.completeWorkflowRun(id, { duration_ms: 1 });
+    };
+    await end(blockerId);
+
+    // This process's code reads the workflow neither as the installed version froze it nor anew.
+    await rm(newerFile);
+    const realLoad = runSource.resolveContinuationWorkflow;
+    const load = spyOn(runSource, 'resolveContinuationWorkflow').mockImplementation(
+      async (deps, run, cwd) => {
+        if (run.workflow_name === 'newer') throw new Error('unknown field');
+        return realLoad(deps, run, cwd);
+      }
+    );
+    const changed = spyOn(engineFingerprint, 'engineChangedSinceLoad').mockReturnValue(true);
+    try {
+      await host.requestDrain();
+      await until(() => engine.claimed[0]);
+      // The start behind it took the room, so it waits for its resource, as any queued start.
+      await host.requestDrain();
+      expect(await statusOf(newer)).toBe('queued');
+      expect(await drainFailedItems(store, await store.listFailedHostDrains(), [])).toEqual([]);
+
+      await end(known);
+      await host.requestDrain();
+      const reason = expect.stringMatching(
+        /Restart `archon serve`.* What failed: workflow 'newer' is not in this project$/
+      );
+      expect((await startNamed(store, newer))?.start).toMatchObject({
+        status: 'pending',
+        problem: reason,
+      });
+      // Later passes neither fail nor try it again.
+      expect((await host.requestDrain()).failures).toEqual([]);
+      expect(await drainFailedItems(store, await store.listFailedHostDrains(), [])).toMatchObject([
+        { starts: [{ startId: newer, reason }] },
+      ]);
+      expect(load.mock.calls.filter(([, run]) => run.id === newer)).toHaveLength(1);
+      expect(engine.claimed).toEqual([known]);
+      expect(await getWorkflowRun(newer)).toBeNull();
+    } finally {
+      load.mockRestore();
+      changed.mockRestore();
+    }
+    // The installed version, as a restarted server or a wake pass.
+    await writeFile(newerFile, newerYaml);
+    await host.requestDrain();
+    await until(() => engine.claimed[1]);
+    expect(engine.claimed).toEqual([known, newer]);
+    expect(await drainFailedItems(store, await store.listFailedHostDrains(), [])).toEqual([]);
   });
 
   test('a version-1 queued launch delivers output and metadata to its real conversation', async () => {
@@ -683,6 +844,137 @@ describe('server resource-start host', () => {
       tick();
       await until(() => (engine.claimed.includes(request!.id) ? true : undefined));
       expect((await bindingOf('foreign')).disposition).toMatchObject({ status: 'admitted' });
+    } finally {
+      stopWorkflowContinuationScheduler();
+      timer.mockRestore();
+    }
+  });
+  test('scheduler starts a delivery on an item held until another landed, once, with nobody acting', async () => {
+    const { deliver, engine, host } = await fixture(false, { kind: 'in-place' }, false);
+    const workflowHost = createSqlWorkflowHost();
+    const { store } = workflowHost.deps;
+    const { codebaseId } = await registerFolder(await realpath(join(root, 'project')));
+    const site = await workflowHost.records.codebases.getCodebase(codebaseId);
+    if (site === null) throw new Error('Expected the project registered');
+    const { key: projectKey } = projectRefForCodebase(site);
+    await store.recordItemTitle({ projectKey, key: 'issue-8', title: 'Awaited' });
+    await store.setCondition({
+      target: { scope: 'item', projectKey, key: 'issue-7' },
+      until: { kind: 'item_landed', key: 'issue-8' },
+      setBy: 'stage',
+      reason: null,
+    });
+    expect((await deliver('waits', 'queue', { itemKey: 'issue-7' })).status).toBe(200);
+    let tick = (): void => {
+      throw new Error('scheduler did not register its tick');
+    };
+    const nativeSetInterval = globalThis.setInterval;
+    const timer = spyOn(globalThis, 'setInterval').mockImplementation((callback: () => void) => {
+      tick = callback;
+      return nativeSetInterval(callback, 60_000);
+    });
+    try {
+      startWorkflowContinuationScheduler({
+        wake: { host: workflowHost },
+        onTick: () => void host.requestDrain(),
+      });
+      tick();
+      await host.requestDrain();
+      expect((await bindingOf('waits')).status).toBe('pending');
+
+      const landing = {
+        projectKey,
+        key: 'issue-8',
+        change: 'https://example.com/pull/8',
+        commit: null,
+        at: new Date().toISOString(),
+        via: 'cli',
+        fromRun: null,
+      } as const;
+      await store.recordItemMerge(landing);
+      await store.recordItemMerge(landing);
+      tick();
+      await until(() => engine.claimed[0]);
+      tick();
+      await host.requestDrain();
+      expect(engine.submitted).toHaveLength(1);
+      expect((await store.listHolds()).holds).toEqual([]);
+    } finally {
+      stopWorkflowContinuationScheduler();
+      timer.mockRestore();
+    }
+  });
+  test('scheduler starts a webhook delivery held until a pull request merges, once, with nobody acting', async () => {
+    const { deliver, engine, host } = await fixture(false, { kind: 'in-place' }, false);
+    const workflowHost = createSqlWorkflowHost();
+    const { store } = workflowHost.deps;
+    const { codebaseId } = await registerFolder(await realpath(join(root, 'project')));
+    const site = await workflowHost.records.codebases.getCodebase(codebaseId);
+    if (site === null) throw new Error('Expected the project registered');
+    const { key: projectKey } = projectRefForCodebase(site);
+    const pullRequest = 'https://forge.test/acme/app/pull/8';
+    await store.setCondition({
+      target: { scope: 'item', projectKey, key: 'issue-7' },
+      until: {
+        kind: 'pull_request_merged',
+        pullRequest,
+        answer: { state: 'open', url: pullRequest },
+      },
+      setBy: 'stage',
+      reason: null,
+    });
+    expect((await deliver('waits-pr', 'queue', { itemKey: 'issue-7' })).status).toBe(200);
+    let answer: PullRequestAnswer = { state: 'open', url: pullRequest };
+    const readAs: string[] = [];
+    const reads = {
+      store,
+      openReads: () => async (_url: string, codebase: string) => {
+        readAs.push(codebase);
+        return answer;
+      },
+    };
+    let minutes = 0;
+    const read = async () => {
+      minutes += 2;
+      const at = new Date(Date.now() + minutes * 60_000);
+      if ((await readAwaitedPullRequests(reads, () => at)).merged) void host.requestDrain();
+    };
+    let tick = (): void => {
+      throw new Error('scheduler did not register its tick');
+    };
+    const nativeSetInterval = globalThis.setInterval;
+    const timer = spyOn(globalThis, 'setInterval').mockImplementation((callback: () => void) => {
+      tick = callback;
+      return nativeSetInterval(callback, 60_000);
+    });
+    try {
+      startWorkflowContinuationScheduler({
+        wake: { host: workflowHost },
+        onTick: () => void read(),
+      });
+      await until(() => readAs[0]);
+      await host.requestDrain();
+      expect((await bindingOf('waits-pr')).status).toBe('pending');
+      expect(readAs).toEqual([codebaseId]);
+
+      answer = {
+        state: 'merged',
+        url: pullRequest,
+        merge: {
+          change: pullRequest,
+          commit: '0'.repeat(40),
+          at: new Date().toISOString(),
+          branch: 'main',
+        },
+      };
+      tick();
+      await until(() => engine.claimed[0]);
+      tick();
+      await host.requestDrain();
+      expect(engine.submitted).toHaveLength(1);
+      expect((await store.listHolds()).holds).toEqual([]);
+      // Nothing waits for it any more, so the forge is not asked again.
+      expect(readAs).toHaveLength(2);
     } finally {
       stopWorkflowContinuationScheduler();
       timer.mockRestore();
@@ -1165,12 +1457,156 @@ describe('server resource-start host', () => {
     expect((await bindingOf('second')).disposition?.status).toBe('admitted');
   });
 
-  // What git returned reaches the run record `workflow get` reads, for an exit and a timeout.
+  test('a checkout_handoff launch failure observes a merged pull request using the run credential and leaves attention', async () => {
+    const { deliver, engine } = await fixture(false, { kind: 'worktree' });
+    expect((await deliver('merged-outside', 'queue', { itemKey: 'issue-8469' })).status).toBe(200);
+    const requestId = await admitWithoutStarting();
+    const run = await getWorkflowRun(requestId);
+    if (!run || !run.item_id || !run.codebase_id)
+      throw new Error('Expected admitted run on item and project');
+    const base = createSqlWorkflowHost();
+    const host = {
+      ...base,
+      deps: {
+        ...base.deps,
+        isPerUserGitHubEnabled: () => true,
+        getUserGithubToken: async () => 'run-user-token',
+      },
+      engine,
+    };
+    await getDatabase().query(
+      'UPDATE remote_agent_codebases SET repository_url = $1 WHERE id = $2',
+      ['https://forge.test/o/r', run.codebase_id]
+    );
+    const priorRun = await host.deps.store.createWorkflowRun({
+      workflow_name: 'build',
+      user_message: '',
+      codebase_id: run.codebase_id,
+      item_key: 'issue-8469',
+    });
+    const nowMs = Date.now();
+    const priorStartedAt = new Date(nowMs - 180_000).toISOString();
+    const priorCompletedAt = new Date(nowMs - 120_000).toISOString();
+    const mergedAt = new Date(nowMs - 60_000).toISOString();
+    const createdAt = new Date(nowMs - 150_000).toISOString();
+    await getDatabase().query(
+      "UPDATE remote_agent_workflow_runs SET status = 'completed', started_at = $1, completed_at = $2 WHERE id = $3",
+      [priorStartedAt, priorCompletedAt, priorRun.id]
+    );
+    await getDatabase().query(
+      'UPDATE remote_agent_workflow_runs SET started_at = $1 WHERE id = $2',
+      [new Date(nowMs).toISOString(), requestId]
+    );
+    await host.deps.store.updateWorkflowRun(requestId, {
+      metadata: {
+        ...run.metadata,
+        checkout_handoff: {
+          runId: priorRun.id,
+          branch: 'feat/merged-outside',
+          commit: 'a'.repeat(40),
+          lane: 'continue',
+        },
+      },
+    });
+    const fakeCli = join(root, 'fake-archon-forge.ts');
+    const prUrl = 'https://forge.test/o/r/pull/42';
+    const mergeCommit = 'c'.repeat(40);
+    await writeFile(
+      fakeCli,
+      `
+import { readFileSync } from 'node:fs';
+if (process.env.GH_TOKEN !== 'run-user-token') process.exit(1);
+const args = process.argv.slice(2);
+const sub = args[1];
+const dataFile = args[args.indexOf('--data-file') + 1];
+const req = JSON.parse(readFileSync(dataFile, 'utf8'));
+const repo = { host: 'forge.test', path: 'o/r' };
+if (sub === 'resolve') {
+  console.log(JSON.stringify({
+    operationId: 'op-resolve',
+    ok: true,
+    result: { op: 'resolve', value: { kind: 'resolved', forge: 'test', repo, plugin: { name: 'test', version: '1' } } },
+  }));
+} else if (sub === 'pr.view' && req.selector?.kind === 'head' && req.selector.head === 'feat/merged-outside' && req.selector.state === 'any') {
+  console.log(JSON.stringify({
+    operationId: 'op-view',
+    ok: true,
+    result: {
+      op: 'pr.view',
+      value: {
+        pr: {
+          schemaVersion: 1,
+          repo,
+          number: 42,
+          url: ${JSON.stringify(prUrl)},
+          head: 'feat/merged-outside',
+          base: 'main',
+          is_draft: false,
+          state: 'merged',
+          head_repo: repo,
+          head_revision: null,
+          base_revision: null,
+          maintainer_can_modify: null,
+        },
+        title: 'Merged outside Archon',
+        body: '',
+        timestamps: { created_at: ${JSON.stringify(createdAt)}, merged_at: ${JSON.stringify(mergedAt)}, closed_at: ${JSON.stringify(mergedAt)} },
+        merge_commit: ${JSON.stringify(mergeCommit)},
+      },
+    },
+  }));
+} else {
+  process.exit(1);
+}
+`
+    );
+    const previousCliCommand = process.env.ARCHON_CLI_COMMAND;
+    process.env.ARCHON_CLI_COMMAND = JSON.stringify([process.execPath, fakeCli]);
+    try {
+      await expect(
+        startAdmittedResourceStart({
+          requestId,
+          hostId: HOST_ID,
+          host,
+          createDelivery: async (admittedRun, conversationId) => ({
+            platform: new HeadlessPlatform(),
+            conversationId,
+            run: admittedRun,
+          }),
+        })
+      ).rejects.toThrow();
+    } finally {
+      if (previousCliCommand === undefined) delete process.env.ARCHON_CLI_COMMAND;
+      else process.env.ARCHON_CLI_COMMAND = previousCliCommand;
+    }
+    expect(engine.submitted).toHaveLength(0);
+    expect(await getWorkflowRun(requestId)).toMatchObject({
+      status: 'failed',
+      metadata: { stop_reason: { reason: 'launch_failed' } },
+    });
+    expect(await host.deps.store.getItemMerge(run.item_id)).toMatchObject({
+      change: prUrl,
+      commit: mergeCommit,
+      at: mergedAt,
+      via: 'engine',
+    });
+    expect(await host.deps.store.getItemLanding(run.item_id)).toMatchObject({
+      branch: 'main',
+    });
+    const attention = await listAttentionQueue(
+      attentionQueueSource(host.deps.store, host.records.isolation)
+    );
+    expect(attention.map(entry => ('ref' in entry ? entry.ref : entry))).not.toContain(
+      runFailedRef(requestId)
+    );
+  });
+
+  // What git returned, for an exit and a timeout, is shown with any credential in it masked.
   test.each([
     ['a non-zero exit', ['exited with code 128', 'does not appear to be a git repository']],
     ['a timeout', ['timed out after 10s']],
   ] as const)(
-    "a landing branch read that fails with %s records git's evidence on the failed launch",
+    "a landing branch read that fails with %s shows git's evidence in attention, with no credential",
     async (mode, evidence) => {
       const { deliver, engine } = await fixture(false, { kind: 'worktree' });
       expect((await deliver('landed', 'queue', { itemKey: 'issue-7' })).status).toBe(200);
@@ -1185,13 +1621,16 @@ describe('server resource-start host', () => {
         fromRun: null,
       });
       const project = join(root, 'project');
+      // Git repeats the remote's path on stderr, so its evidence quotes this value.
+      const secret = 'planted-landing-8493';
+      registerSecret(secret);
       await execFileAsync('git', [
         '-C',
         project,
         'remote',
         'set-url',
         'origin',
-        join(root, 'gone'),
+        join(root, secret),
       ]);
       // A killed read, as `execFileAsync` reports one; the 10 s limit itself is not waited out.
       const real = git.execFileAsync;
@@ -1207,29 +1646,28 @@ describe('server resource-start host', () => {
           });
           throw new git.GitFailure('timeout', killed.message, killed);
         });
+      let result: Awaited<ReturnType<typeof startAdmittedResourceStart>>;
       try {
-        await expect(
-          startAdmittedResourceStart({
-            requestId,
-            hostId: HOST_ID,
-            host: { ...createSqlWorkflowHost(), engine },
-            createDelivery: async (run, conversationId) => ({
-              platform: new HeadlessPlatform(),
-              conversationId,
-              run,
-            }),
-          })
-        ).rejects.toThrow();
+        result = await startAdmittedResourceStart({
+          requestId,
+          hostId: HOST_ID,
+          host: { ...createSqlWorkflowHost(), engine },
+          createDelivery: async (run, conversationId) => ({
+            platform: new HeadlessPlatform(),
+            conversationId,
+            run,
+          }),
+        });
       } finally {
         read.mockRestore();
       }
+      if (result.success) throw new Error('Expected the landing refusal');
       expect(engine.submitted).toHaveLength(0);
-      const run = await getWorkflowRun(requestId);
-      expect(run).toMatchObject({
-        status: 'failed',
-        metadata: { stop_reason: { reason: 'launch_failed' } },
-      });
-      for (const text of evidence) expect(String(run?.metadata.error)).toContain(text);
+      expect((await getWorkflowRun(requestId))?.status).toBe('failed');
+      for (const text of evidence) expect(result.error).toContain(text);
+      expect(result.error).not.toContain(secret);
+      // Attention says exactly this message, so neither holds the planted value.
+      await expectRefusalShown(requestId, result.error);
     }
   );
 
@@ -1415,7 +1853,7 @@ describe('server resource-start host', () => {
       const runId = (await bindingOf('first')).disposition?.requestId;
       expect(line).toMatchObject({
         runId,
-        recoveryCommand: `archon trigger inspect ${runId ?? ''}`,
+        recoveryCommand: `archon start inspect ${runId ?? ''}`,
       });
     } finally {
       logged.restore();
@@ -1582,7 +2020,10 @@ async function expectRefusalShown(runId: string, message: string): Promise<void>
   const { deps, records } = createSqlWorkflowHost();
   const items = await listAttentionQueue(attentionQueueSource(deps.store, records.isolation));
   expect(items).toContainEqual(
-    expect.objectContaining({ ref: runFailedRef(runId), failed: { error: message } })
+    expect.objectContaining({
+      ref: runFailedRef(runId),
+      failed: expect.objectContaining({ error: message }),
+    })
   );
 }
 

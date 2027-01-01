@@ -3,14 +3,13 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { replaceFileAsync } from '@archon/paths/replace-file';
 import {
+  assertReadsAsRegistered,
   getTriggersPath,
   isTriggerFileName,
   readTriggerJson,
 } from '@archon/core/workflows/trigger-files';
-import {
-  rememberTriggerFileHosts,
-  type RecordedHostsStore,
-} from '@archon/core/workflows/trigger-host';
+import { rememberFileHosts, type RecordedHostsStore } from '@archon/core/workflows/trigger-host';
+import { refused } from '../utils/print-refusal';
 
 /** Files to place, by name and text, and names in the directory to remove. */
 export interface TriggerFileChange {
@@ -21,7 +20,7 @@ export interface TriggerFileChange {
 /**
  * Changes the files in `ARCHON_HOME/triggers`: places every `place` file, then removes every
  * `remove` name. Every CLI command that changes a registered trigger file does it here, because
- * the hosts the files name are recorded (`rememberTriggerFileHosts`) in a fixed order:
+ * the hosts the files name are recorded (`rememberFileHosts`) in a fixed order:
  *
  * - Before a file is replaced or removed. It may be the only one naming its host, unrecorded
  *   when it was placed by hand or by an older Archon, and a start a run caused on that host is
@@ -37,7 +36,10 @@ export interface TriggerFileChange {
  * (`handOffIncomplete`). So `replaceFileAsync` stages the file under a `.tmp` name, which the
  * loader skips, and renames it into place within the directory: a completing run sees the
  * old file or the whole new one, never part of one, and overlapping adds of one name never
- * share a staged copy. The file's contents are left to the loader and `archon trigger check`.
+ * share a staged copy. A file that already holds the text is left as it is, because a clock rule
+ * counts from its file's last change: a container that adds its files at every start would
+ * otherwise drop the time it missed while it was down. The contents are the caller's to check
+ * (`addTriggerFile`).
  */
 export async function changeTriggerFiles(
   store: RecordedHostsStore,
@@ -50,18 +52,35 @@ export async function changeTriggerFiles(
       throw new Error(
         `${name} does not end in .json; the engine reads only trigger files that do, so it would never apply.`
       );
-  if (placed.some(({ target }) => existsSync(target))) await rememberTriggerFileHosts(store);
+  if (placed.some(({ target }) => existsSync(target))) await rememberFileHosts(store);
   if (placed.length > 0) await mkdir(directory, { recursive: true });
-  for (const { text, target } of placed) await replaceFileAsync(target, text);
-  await rememberTriggerFileHosts(store);
+  for (const { text, target } of placed)
+    if (!(await holds(target, text))) await replaceFileAsync(target, text);
+  await rememberFileHosts(store);
   // Gone already means nothing is left to remove.
   for (const name of remove) await rm(join(directory, name), { force: true });
 }
 
-/** Places one trigger file under its own name (`changeTriggerFiles`) and returns where it went. */
+async function holds(target: string, text: string): Promise<boolean> {
+  try {
+    return (await readFile(target, 'utf8')) === text;
+  } catch {
+    // Missing, or not readable: the write decides, and reports what is wrong.
+    return false;
+  }
+}
+
+/**
+ * Places one trigger file under its own name (`changeTriggerFiles`) and returns where it went.
+ * A file that would not read once there (`assertReadsAsRegistered`) is refused and nothing
+ * changes. Whether a file that reads can start is `archon trigger check`'s to say.
+ */
 export async function addTriggerFile(store: RecordedHostsStore, file: string): Promise<string> {
   const name = basename(file);
-  await changeTriggerFiles(store, { place: [{ name, text: await readFile(file, 'utf8') }] });
+  const text = await readFile(file, 'utf8');
+  // A name the engine never reads is `changeTriggerFiles`' to refuse, whatever the file holds.
+  if (isTriggerFileName(name)) await assertReadsAsRegistered(file, name, text);
+  await changeTriggerFiles(store, { place: [{ name, text }] });
   return join(getTriggersPath(), name);
 }
 
@@ -75,7 +94,7 @@ export async function addTriggerFile(store: RecordedHostsStore, file: string): P
  * The removal is a single unlink: a completing run reads the whole file or does not find it,
  * and a file listed but gone by its read counts as never listed (`readListedFile`). An
  * admitted start runs as before. A waiting start a run caused, on a host this install drains
- * (which keeps every host its trigger files have named until the operator releases it), is
+ * (which keeps every host its files have named until the operator releases it), is
  * refused on its item at its next drain (`startFile`); other starts keep the binding their
  * receipt recorded.
  */
@@ -86,13 +105,15 @@ export async function removeTriggerFile(store: RecordedHostsStore, id: string): 
   );
   const [only, ...others] = matches;
   if (only === undefined)
-    throw new Error(
-      `No trigger file in ${directory} has binding id '${id}'. \`archon trigger check\` lists each registered file with its bindingId.`
-    );
+    throw refused('trigger remove', {
+      code: 'unknown_binding',
+      message: `No trigger file in ${directory} has binding id '${id}'. \`archon trigger check\` lists each registered file with its bindingId.`,
+    });
   if (others.length > 0)
-    throw new Error(
-      `${String(matches.length)} trigger files in ${directory} have binding id '${id}': ${matches.join(', ')}. Nothing was removed; move the one you mean out of the directory.`
-    );
+    throw refused('trigger remove', {
+      code: 'binding_ambiguous',
+      message: `${String(matches.length)} trigger files in ${directory} have binding id '${id}': ${matches.join(', ')}. Nothing was removed; move the one you mean out of the directory.`,
+    });
   await changeTriggerFiles(store, { remove: [basename(only)] });
   return only;
 }

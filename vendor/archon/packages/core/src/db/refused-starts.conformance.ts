@@ -2,24 +2,31 @@
  * Conformance for whether a refused start still stops its item (`refusalStanding`), run by
  * the SQLite and PostgreSQL integration tests. Each refusal writer records the runs the
  * refusal saw; work it did not see moves the item on, by run identity and execution claim,
- * never by clock. A timestamp is set only to pin the clock a case is about.
+ * never by clock. A timestamp is set only to pin the clock a case is about. Then which refused
+ * hand starts on no item are listed, by what their caller was answered (`answerStart`), and how
+ * messages a source refused are one entry per binding and fault.
  */
 import { expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { projectKeyForCodebase } from '@archon/paths/archon-paths';
+import type { MappingFault } from '@archon/workflows/schemas/mapping-fault';
 import { observesItemMetadata } from '@archon/workflows/schemas/item-role';
 import {
+  OPERATOR_START_BINDING_ID,
+  OPERATOR_START_SOURCE_ACTOR,
   RESOURCE_START_METADATA_KEY,
   RUN_ENDED_SOURCE_ACTOR,
   RUN_FAILED_SOURCE_ACTOR,
+  TIMER_SOURCE_ACTOR,
 } from '@archon/workflows/schemas/resource-start';
 import {
   CONFORMANCE_CODEBASE_ID,
   CONFORMANCE_CONVERSATION_ID,
   resourceStartFixtures,
 } from '@archon/workflows/store-conformance';
+import { answerStart } from '../operations/start-read-back';
 import { ask, completeWithAsks, type Harness } from './item-asks.conformance';
-import { refusalStanding } from './refused-starts';
+import { refusalStanding, refusedMessagesUpTo } from './refused-starts';
 import { starts } from './start-limits.conformance';
 
 const ONCE = { limit: { name: 'once', starts: 1 } };
@@ -82,8 +89,8 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
         [receiptId, step.id]
       );
       expect(await standing(harness, receiptId, itemId)).toEqual({
-        state: 'moved_on',
-        runId: step.id,
+        state: 'replaced',
+        by: step.id,
       });
     }));
 
@@ -105,9 +112,9 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
       const itemId = failedFirst.item_id ?? '';
       expect(await standing(harness, receiptId, itemId)).toEqual({ state: 'outstanding' });
       await harness.store.resumeWorkflowRun(failedFirst.id);
-      expect(await standing(harness, receiptId, itemId)).toMatchObject({
-        state: 'moved_on',
-        runId: failedFirst.id,
+      expect(await standing(harness, receiptId, itemId)).toEqual({
+        state: 'replaced',
+        by: failedFirst.id,
       });
     }));
 
@@ -342,7 +349,7 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
       const other = await startOne(harness, 'webhook', ended.id, null, false);
       await finish(harness, other);
       expect(await standing(harness, refused.receiptId, itemId)).toMatchObject({
-        state: 'moved_on',
+        state: 'replaced',
       });
     }));
 
@@ -364,7 +371,7 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
         await startOne(harness, 'review-file', `${failed.id}:2`, failed, false)
       );
       expect(await standing(harness, refused.receiptId, itemId)).toMatchObject({
-        state: 'moved_on',
+        state: 'replaced',
       });
     }));
 
@@ -439,6 +446,164 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
       ]);
     }));
 
+  test('a hand start on no item refused after its caller was answered is listed by itself until it is retried', () =>
+    withHarness(async harness => {
+      const [first, second, told] = [
+        await handStart(harness),
+        await handStart(harness),
+        await handStart(harness),
+      ];
+      for (const waiting of [first, second]) await answered(harness, waiting);
+      for (const start of [first, second, told]) await refuseStart(harness, start);
+      // The caller of `told` waited for the answer, and reads the refusal in it.
+      await answered(harness, told);
+      expect(await listedReceipts(harness)).toEqual([first, second].sort());
+
+      // A retry takes only the refusal it retries off the list. Refused at once, its caller is
+      // told; held and refused later, it is listed itself.
+      const retried = await handStart(harness, { retries: first });
+      expect(await listedReceipts(harness)).toEqual([second]);
+      await refuseStart(harness, retried);
+      await answered(harness, retried);
+      expect(await listedReceipts(harness)).toEqual([second]);
+      const held = await handStart(harness, { retries: second });
+      await answered(harness, held);
+      await refuseStart(harness, held);
+      expect(await listedReceipts(harness)).toEqual([held]);
+
+      // Shown the refusal since, as a follow shows it, its caller is owed nothing.
+      await harness.store.recordAnswerOwed(held, false);
+      expect(await listedReceipts(harness)).toEqual([]);
+    }));
+
+  test('a refused start on no item that is withdrawn leaves the list alone, and brings no earlier refusal back', () =>
+    withHarness(async harness => {
+      const withdraw = async (receiptId: string, bindingId: string) =>
+        expect(
+          await harness.store.withdrawStartBinding({
+            receiptId,
+            bindingId,
+            from: 'refused',
+            act: { via: 'cli', by: null, byProof: null, fromRun: null },
+          })
+        ).toBe(true);
+      const [dropped, other] = [await handStart(harness), await handStart(harness)];
+      for (const start of [dropped, other]) {
+        await answered(harness, start);
+        await refuseStart(harness, start);
+      }
+      await withdraw(dropped, OPERATOR_START_BINDING_ID);
+      expect(await listedReceipts(harness)).toEqual([other]);
+      await withdraw(other, OPERATOR_START_BINDING_ID);
+
+      await refusedTick(harness, 1);
+      const newest = await refusedTick(harness, 2);
+      expect(await listedReceipts(harness)).toEqual([newest]);
+      await withdraw(newest, 'tick');
+      expect(await listedReceipts(harness)).toEqual([]);
+      const next = await refusedTick(harness, 3);
+      expect(await listedReceipts(harness)).toEqual([next]);
+    }));
+
+  test('messages refused on no item are one entry per source, binding and fault, a resent one once, beside the refusal of a schedule', () =>
+    withHarness(async harness => {
+      const tick = await refusedTick(harness, 0);
+      const first = await refusedMessage(harness, 1);
+      const second = await refusedMessage(harness, 2);
+      await refusedMessage(harness, 3, { fault: { ...NO_SERVICE, field: '/name' } });
+      await refusedMessage(harness, 4, { bindingId: 'other' });
+      await refusedMessage(harness, 5, { source: 'mail' });
+      const entries = async () =>
+        (await harness.store.listRefusedStarts()).map(({ receiptId, messages }) => [
+          receiptId,
+          messages?.count,
+          messages?.firstReceivedAt,
+          messages?.lastReceivedAt,
+        ]);
+      const one = (minute: number) => [expect.any(String), 1, at(minute), at(minute)];
+      const others = [one(3), one(4), one(5)];
+      const listed = await entries();
+      expect(listed).toHaveLength(5);
+      expect(listed).toEqual(
+        expect.arrayContaining([
+          [tick, undefined, undefined, undefined],
+          [second, 2, at(1), at(2)],
+          ...others,
+        ])
+      );
+
+      // Sent again twice and refused each time, the first message is still one, from when it came.
+      const again = await refusedMessage(harness, 6, { retries: first });
+      const last = await refusedMessage(harness, 7, { retries: again });
+      expect(await entries()).toContainEqual([last, 2, at(1), at(2)]);
+      // Refused for another fault once its rule was partly fixed, it is in that fault's entry.
+      const moved = await refusedMessage(harness, 8, {
+        retries: last,
+        fault: { ...NO_SERVICE, field: '/name' },
+      });
+      const after = await entries();
+      expect(after).toHaveLength(5);
+      expect(after).toContainEqual([second, 1, at(2), at(2)]);
+      expect(after).toContainEqual([moved, 2, at(1), at(3)]);
+    }));
+
+  test('the messages up to a named one are those of its entry received no later, also once it left', () =>
+    withHarness(async harness => {
+      const first = await refusedMessage(harness, 1);
+      const second = await refusedMessage(harness, 2);
+      await refusedMessage(harness, 2, { bindingId: 'other' });
+      const later = await refusedMessage(harness, 3);
+      const upTo = (receiptId: string, bindingId = 'alerts') =>
+        refusedMessagesUpTo({ receiptId, bindingId });
+      expect(await upTo(second)).toEqual([first, second]);
+      await refusedMessage(harness, 4, { retries: second });
+      expect(await upTo(second)).toEqual([first]);
+      expect(await upTo(later)).toEqual([first, later]);
+      expect(await upTo(await refusedTick(harness, 5), 'tick')).toBeNull();
+    }));
+
+  test('an answer leaves its caller owed the outcome unless it refuses the start or names its run', () =>
+    withHarness(async harness => {
+      const { launch } = resourceStartFixtures(
+        CONFORMANCE_CODEBASE_ID,
+        CONFORMANCE_CONVERSATION_ID
+      );
+      const admission = async () => {
+        const receiptId = await handStart(harness);
+        const identity = { receiptId, bindingId: OPERATOR_START_BINDING_ID, ownerId: 'owner' };
+        await harness.store.claimStartBindingPreparation(identity);
+        const result = await harness.store.completeStartBindingPreparation({
+          ...identity,
+          launch: launch(),
+        });
+        return [receiptId, result?.status] as const;
+      };
+      const owed = async (receiptId: string) => {
+        await answered(harness, receiptId);
+        const { rows } = await harness.db.query<{ answer_owed: unknown }>(
+          'SELECT answer_owed FROM remote_agent_start_receipts WHERE id = $1',
+          [receiptId]
+        );
+        return Boolean(rows[0]?.answer_owed);
+      };
+
+      const [admitted, admittedStatus] = await admission();
+      const [queued, queuedStatus] = await admission();
+      expect([admittedStatus, queuedStatus]).toEqual(['admitted', 'queued']);
+      const refused = await handStart(harness);
+      await refuseStart(harness, refused);
+      const unreadable = await handStart(harness);
+      await harness.db.query(
+        `UPDATE remote_agent_start_receipt_bindings SET intent = '"damaged"' WHERE receipt_id = $1`,
+        [unreadable]
+      );
+      expect(await owed(admitted)).toBe(false);
+      expect(await owed(refused)).toBe(false);
+      expect(await owed(queued)).toBe(true);
+      expect(await owed(await handStart(harness))).toBe(true);
+      expect(await owed(unreadable)).toBe(true);
+    }));
+
   test('reads inside a caller transaction through its query alone', () =>
     withHarness(async harness => {
       const { receiptId, itemId, firstRun } = await refusedOn(harness, 'pr-9');
@@ -452,6 +617,128 @@ export function describeRefusalStandingConformance(makeHarness: () => Promise<Ha
         })
       ).toEqual({ state: 'moved_on', runId: firstRun });
     }));
+
+  /** An operator's start on no item, or its retry; its receipt. */
+  async function handStart(
+    harness: Harness,
+    { retries }: { retries?: string } = {}
+  ): Promise<string> {
+    const id = randomUUID();
+    await harness.store.acceptStartReceipt({
+      receipt: {
+        id,
+        sourceInstanceId: OPERATOR_START_SOURCE_ACTOR,
+        deliveryId: retries === undefined ? null : `${retries}:${OPERATOR_START_BINDING_ID}`,
+        contentDigest: retries ?? id,
+        receivedAt: new Date().toISOString(),
+        occurredAt: null,
+        sourceActor: { source: OPERATOR_START_SOURCE_ACTOR, id },
+        ...(retries === undefined ? {} : { retries }),
+      },
+      outcome: 'matched',
+      bindings: [
+        {
+          bindingId: OPERATOR_START_BINDING_ID,
+          bindingRevision: null,
+          hostId: 'host',
+          runAsUserId: 'operator',
+          resource: 'hand',
+          overlap: 'queue',
+          launch: { cwd: '/c', workflowName: 'plan', inputs: {}, isolation: { kind: 'in-place' } },
+        },
+      ],
+    });
+    return id;
+  }
+
+  /** The `minute`th tick of timer binding `tick`, on no item, refused at the hand-off; its receipt. */
+  async function refusedTick(harness: Harness, minute: number): Promise<string> {
+    const id = randomUUID();
+    await harness.store.acceptStartReceipt({
+      receipt: {
+        id,
+        sourceInstanceId: 'schedule',
+        deliveryId: id,
+        contentDigest: id,
+        receivedAt: new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString(),
+        occurredAt: null,
+        sourceActor: { source: TIMER_SOURCE_ACTOR, id: 'tick' },
+      },
+      outcome: 'unmatched',
+      bindings: [],
+      evaluatedBindings: [
+        {
+          bindingId: 'tick',
+          bindingRevision: null,
+          status: 'rejected',
+          reason: 'its workflow is gone',
+          refused: { workflow: 'gone', reason: 'workflow_unknown' },
+        },
+      ],
+    });
+    return id;
+  }
+
+  const NO_SERVICE = {
+    kind: 'input',
+    input: 'service',
+    field: '/service',
+    problem: 'missing',
+  } as const satisfies MappingFault;
+
+  const at = (minute: number): string => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+
+  /** A message a source refused on no item in `minute`, or its resend; its receipt. */
+  async function refusedMessage(
+    harness: Harness,
+    minute: number,
+    {
+      fault = NO_SERVICE,
+      bindingId = 'alerts',
+      source = 'pager',
+      retries,
+    }: { fault?: MappingFault; bindingId?: string; source?: string; retries?: string } = {}
+  ): Promise<string> {
+    const id = randomUUID();
+    await harness.store.acceptStartReceipt({
+      receipt: {
+        id,
+        sourceInstanceId: source,
+        deliveryId: id,
+        contentDigest: id,
+        receivedAt: at(minute),
+        occurredAt: null,
+        sourceActor: null,
+        ...(retries === undefined ? {} : { retries }),
+      },
+      outcome: 'unmatched',
+      bindings: [],
+      evaluatedBindings: [
+        { bindingId, bindingRevision: id, status: 'rejected', reason: 'did not fit', fault },
+      ],
+    });
+    return id;
+  }
+
+  /** Preparation refuses the start `receiptId` records: its workflow is gone. */
+  async function refuseStart(harness: Harness, receiptId: string): Promise<void> {
+    const identity = { receiptId, bindingId: OPERATOR_START_BINDING_ID, ownerId: 'owner' };
+    await harness.store.claimStartBindingPreparation(identity);
+    await harness.store.failStartBindingPreparation({
+      ...identity,
+      error: 'workflow_unknown',
+      refusal: 'workflow_unknown',
+    });
+  }
+
+  /** The operation that wrote the start answers its caller now. */
+  const answered = (harness: Harness, receiptId: string) =>
+    answerStart({ hostWaking: 'wakes_none', drainsHost: () => false }, harness.store, receiptId, {
+      outcome: 'matched',
+    });
+
+  const listedReceipts = async (harness: Harness) =>
+    (await harness.store.listRefusedStarts()).map(start => start.receiptId).sort();
 
   /**
    * A start of one binding (`binding`, limited, or `sibling`) on item `pr-7`, received from

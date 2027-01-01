@@ -27,6 +27,8 @@ export interface WorkflowInput {
   required: NonNullable<WorkflowInputSpec['required']>;
   default: string | null;
   description: NonNullable<WorkflowInputSpec['description']> | null;
+  /** The run's message fills this input (`from: message`), so a form asks for it there. */
+  fromMessage: boolean;
 }
 
 export interface Workflow {
@@ -45,6 +47,8 @@ export interface Workflow {
    * was ignored, which can include a gate the author believed they had.
    */
   parseWarnings: NonNullable<components['schemas']['WorkflowListEntry']['parseWarnings']>;
+  /** Runs only when another workflow includes it, so the start form does not offer it. */
+  includeOnly: components['schemas']['WorkflowListEntry']['includeOnly'];
   /** Declared `inputs:` in declaration order; empty when the workflow declares none. */
   inputs: WorkflowInput[];
 }
@@ -53,10 +57,11 @@ type RawWorkflowShape = Pick<components['schemas']['WorkflowListDefinition'], 'n
   Partial<
     Pick<components['schemas']['WorkflowListDefinition'], 'description' | 'inputs' | 'returns'>
   >;
-type RawWorkflowEntry = Pick<components['schemas']['WorkflowListEntry'], 'parseWarnings'> & {
-  workflow: RawWorkflowShape;
-  source: Workflow['source'];
-};
+type RawWorkflowEntry = Pick<components['schemas']['WorkflowListEntry'], 'parseWarnings'> &
+  Partial<Pick<components['schemas']['WorkflowListEntry'], 'includeOnly'>> & {
+    workflow: RawWorkflowShape;
+    source: Workflow['source'];
+  };
 
 export function toWorkflow(raw: RawWorkflowEntry): Workflow {
   // Pass the raw source through verbatim. Three distinct sources matter for
@@ -79,12 +84,14 @@ export function toWorkflow(raw: RawWorkflowEntry): Workflow {
           ? spec.default
           : (JSON.stringify(spec.default) ?? null),
     description: spec?.description ?? null,
+    fromMessage: spec?.from === 'message',
   }));
   return {
     name: raw.workflow.name,
     description: raw.workflow.description ?? null,
     source: src,
     parseWarnings: raw.parseWarnings ?? [],
+    includeOnly: raw.includeOnly === true,
     inputs,
   };
 }

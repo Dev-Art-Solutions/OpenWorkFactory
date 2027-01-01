@@ -120,10 +120,9 @@ export interface ReturnsCheckout {
  * Sample the checkout the moment the top-level `returns:` node completes: the checkout its
  * result was given at. A node of a loop body or fan-out instance (a non-empty step prefix)
  * is never the run's `returns:` node, and a node replayed from an earlier pass is never
- * sampled: its checkout then is not observed. When another node of its concurrent phase
- * `mayRun` (it was dispatched, or its admission has not yet settled), it is not sampled
- * either: that sibling may have moved the checkout while it judged, and the engine cannot
- * tell that commit from one the node made itself.
+ * sampled: its checkout then is not observed. When another node of its concurrent phase may run
+ * (`besideOthers`), it is not sampled either: that sibling may have moved the checkout while it
+ * judged, and the engine cannot tell that commit from one the node made itself.
  */
 export async function observeReturnsCheckout(
   ctx: {
@@ -134,11 +133,11 @@ export async function observeReturnsCheckout(
   },
   nodeId: string,
   output: { state: string },
-  mayRun: ReadonlySet<string> | undefined
+  besideOthers: boolean
 ): Promise<void> {
   const held = ctx.returnsCheckout;
   if (held?.nodeId !== nodeId || ctx.stepNamePrefix !== '' || output.state !== 'completed') return;
-  held.observed = [...(mayRun ?? [])].some(id => id !== nodeId)
+  held.observed = besideOthers
     ? { concurrent: true }
     : await observeReturns(ctx.cwd, ctx.execContext);
 }
@@ -280,6 +279,8 @@ export interface LatestResult {
 
 /** An ask a run left, as a `history_of` entry holds it. */
 export type RunHistoryAsk = {
+  /** The name its workflow gave the ask (`returns.names`); absent on an ask without one. */
+  name?: string;
   question: string;
   recommendation: { option: string; why: string } | null;
   /**
@@ -310,8 +311,7 @@ export type RunHistory = {
 };
 
 export type ItemInputRead =
-  | ({ kind: 'result' } & LatestResult)
-  | ({ kind: 'history' } & RunHistory);
+  ({ kind: 'result' } & LatestResult) | ({ kind: 'history' } & RunHistory);
 
 type ItemInputStore = Pick<IWorkflowStore, 'getItemRuns' | 'listEventsForRuns' | 'listItemAsks'>;
 
@@ -508,6 +508,7 @@ function historyEntry(
     completed_at: new Date(Number(run.completed_at)).toISOString(),
     result: result.kind === 'result' ? result.value : null,
     asks: asks.map(({ ask, closed }) => ({
+      ...(ask.name === undefined ? {} : { name: ask.name }),
       question: ask.question,
       recommendation:
         ask.recommendation === null

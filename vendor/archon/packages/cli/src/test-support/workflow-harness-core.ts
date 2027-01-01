@@ -1,5 +1,6 @@
 /** Fakes for `@archon/core`'s config, registration and provider seams. */
 import { mock } from 'bun:test';
+import type { ComposedDefinitions } from '@archon/core/workflows/definition-source';
 
 mock.module('@archon/core/services/provider-admission', () => ({
   getAgentProvider: () => ({
@@ -24,13 +25,6 @@ mock.module('@archon/core/config/run-config', () => ({
   },
 }));
 mock.module('@archon/core/db/env-vars', () => ({ getCodebaseEnvVars: async () => ({}) }));
-mock.module('@archon/core/workflows/branch-launch-source', () => ({
-  withBranchLaunchSource: async (
-    _repo: string,
-    _branch: string,
-    prepare: (path: string) => Promise<unknown>
-  ) => prepare('/adopted/snapshot'),
-}));
 
 /**
  * The base-branch composition, faked: the checkout is passed through as the composed root.
@@ -42,10 +36,24 @@ mock.module('@archon/core/workflows/definition-source', () => ({
   DefinitionSourceError: class DefinitionSourceError extends Error {},
   withLayeredDefinitions: async (
     input: { checkout: string },
-    use: (composed: { root: string; definitions: unknown }) => Promise<unknown>
-  ) => use({ root: input.checkout, definitions: mockLayeredDefinitions.definitions }),
-  discoverBindingWorkflows: async () => {
-    throw new Error('discoverBindingWorkflows is not mocked here');
+    use: (composed: ComposedDefinitions) => Promise<unknown>
+  ) =>
+    use({
+      root: input.checkout,
+      definitions: mockLayeredDefinitions.definitions as ComposedDefinitions['definitions'],
+      packSettings: {
+        root: input.checkout,
+        record: { branch: 'main', commit: 'c0', checkout: input.checkout, local_files: [] },
+      },
+    }),
+  withBasePackSettings: async () => {
+    throw new Error('withBasePackSettings is not mocked here');
+  },
+  readOnce: async () => {
+    throw new Error('readOnce is not mocked here');
+  },
+  isConfigFault: () => {
+    throw new Error('isConfigFault is not mocked here');
   },
   bindingDefinitionsPlan: () => {
     throw new Error('bindingDefinitionsPlan is not mocked here');
@@ -57,8 +65,6 @@ mock.module('@archon/core/workflows/definition-source', () => ({
     throw new Error('readBindingDefinitions is not mocked here');
   },
   withOneDefinitionsRead: <T>(deps: T): T => deps,
-  baseRefName: (base: { remote?: string; branch: string }) =>
-    base.remote === undefined ? base.branch : `${base.remote}/${base.branch}`,
   resolveDefinitionsBase: async () => {
     throw new Error('resolveDefinitionsBase is not mocked here');
   },
@@ -75,7 +81,6 @@ mock.module('@archon/core', () => ({
       name: 'test/repo',
       repositoryUrl: null,
       defaultCwd: '/test/path',
-      commandCount: 0,
       alreadyExisted: false,
     })
   ),
@@ -86,7 +91,6 @@ mock.module('@archon/core', () => ({
       repositoryUrl: null,
       defaultCwd: '/test/path',
       defaultBranch: null,
-      commandCount: 0,
       alreadyExisted: false,
     })
   ),
@@ -117,14 +121,14 @@ mock.module('@archon/core/config/config-loader', () => ({
 }));
 // The registration operation answers a row that already holds the path with these.
 const {
-  existingRegistration,
+  registrationResult,
   existingRepository,
   registeredAfterFailure,
   rejectExistingChoice,
   validateBaseBranch,
 } = await import('@archon/core/handlers/clone');
 mock.module('@archon/core/handlers/clone', () => ({
-  existingRegistration,
+  registrationResult,
   existingRepository,
   registeredAfterFailure,
   rejectExistingChoice,
@@ -138,11 +142,9 @@ mock.module('@archon/core/handlers/clone', () => ({
   ProjectRegistrationError: MockProjectRegistrationError,
 }));
 
-const realWorkflowAdoption = await import('@archon/core/operations/workflow-adoption');
 mock.module('@archon/core/operations/workflow-adoption', () => ({
   // No test adopts unless it opts in; a loud default keeps an unexpected lane from
   // silently falling through to a fresh run.
   resolveWorkflowAdoption: mock(() => Promise.reject(new Error('adoption not expected'))),
   WorkflowAdoptionError: class WorkflowAdoptionError extends Error {},
-  assertAdoptionWorktreePolicy: realWorkflowAdoption.assertAdoptionWorktreePolicy,
 }));

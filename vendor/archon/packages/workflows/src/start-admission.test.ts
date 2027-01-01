@@ -4,7 +4,13 @@ import { itemHoldKey } from './item-hold';
 import { heldCheckouts, type ResourceSlotOccupancy } from './resource-start-store';
 import { type PreparedWorkflowLaunch } from './schemas/resource-start';
 import { START_PROVIDERS_METADATA_KEY } from './schemas/prepared-launch';
-import { decideStart, storedBlocker, type StartFacts, type StartHeldBy } from './start-admission';
+import {
+  decideStart,
+  resumeRunHolder,
+  storedBlocker,
+  type StartFacts,
+  type StartHeldBy,
+} from './start-admission';
 
 const NO_USAGE_LIMITS: UsageLimits = { limits: [], choices: NO_STORED_CREDENTIALS };
 
@@ -48,10 +54,11 @@ test('a start held by every step reports them in the one order, each in turn', (
         setAt: '2026-12-08T00:00:00.000Z',
         reason: null,
         setId: 'set-1',
+        until: null,
       },
     ],
     resource: { slot, launch: start, hostId: 'host', itemId: 'item' },
-    runLimit: { limit: 1, live: 1, oldest: 'tree' },
+    runLimit: { limit: 1, trees: ['tree', 'newer-tree'] },
   };
   const held = () => {
     const blocker = decideStart(facts);
@@ -92,7 +99,8 @@ test('a start held by every step reports them in the one order, each in turn', (
   facts.runLimit = full;
   expect(decideStart(facts)).toEqual({
     holds: 'run-limit',
-    runLimit: { limit: 1, live: 1 },
+    runLimit: { limit: 1, live: 2 },
+    trees: ['tree', 'newer-tree'],
     blocker: { kind: 'run', id: 'tree' },
   });
   facts.runLimit = undefined;
@@ -116,7 +124,7 @@ test("a claim's or resume's facts follow the same order, the run limit last", ()
     itemHolder: 'item-run',
     checkoutHolder: 'checkout-run',
     resume: { slot, run: { id: 'failed', status: 'failed', metadata: {} } },
-    runLimit: { limit: 1, live: 1, oldest: 'tree' },
+    runLimit: { limit: 1, trees: ['tree', 'newer-tree'] },
   };
   const held = () => {
     const blocker = decideStart(facts);
@@ -149,11 +157,12 @@ test('the run limit holds a priority start only for an older priority start, not
   const ahead = [{ id: 'ordinary-older', itemId: 'plain' }];
   const facts = (itemId: string | null): StartFacts => ({
     resource: { slot, launch: launch('start', { kind: 'in-place' }), hostId: 'host', itemId },
-    runLimit: { limit: 2, live: 1, ahead },
+    runLimit: { limit: 2, trees: ['tree'], ahead },
   });
   const heldByOrdinary: StartHeldBy = {
     holds: 'run-limit',
     runLimit: { limit: 2, live: 1 },
+    trees: ['tree'],
     blocker: { kind: 'request', id: 'ordinary-older' },
   };
 
@@ -166,6 +175,24 @@ test('the run limit holds a priority start only for an older priority start, not
   expect(decideStart(facts('urgent'))).toEqual({
     holds: 'run-limit',
     runLimit: { limit: 2, live: 1 },
+    trees: ['tree'],
     blocker: { kind: 'request', id: 'urgent-older' },
   });
+});
+
+test('a waiting run is kept out by an earlier one only when that leaves it no room', () => {
+  const [a, b] = ['a', 'b'].map((id, i) => ({ id, since: `2026-12-28T21:39:2${String(i)}.000Z` }));
+  const holder = (capacity: number, holders: string[], waiter: { id: string; since: string }) =>
+    resumeRunHolder(
+      { capacity, holders: holders.map(id => ({ id })), waiters: [a, b] },
+      { id: waiter.id, status: 'paused', metadata: { capacity_wait: { since: waiter.since } } }
+    );
+  expect(holder(1, [], b)).toEqual({ kind: 'run', id: 'a' });
+  expect(holder(1, [], a)).toBeNull();
+  expect(holder(2, [], b)).toBeNull();
+  expect(holder(2, ['h'], b)).toEqual({ kind: 'run', id: 'a' });
+  expect(holder(2, ['h'], a)).toBeNull();
+  expect(holder(1, ['h'], b)).toEqual({ kind: 'run', id: 'h' });
+  // It never gave its own slot back.
+  expect(holder(1, ['b'], b)).toBeNull();
 });

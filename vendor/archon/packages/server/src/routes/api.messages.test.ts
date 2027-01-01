@@ -114,9 +114,13 @@ mock.module('@archon/paths', () => ({
 mockAllWorkflowModules();
 
 mock.module('@archon/git', () => ({
+  RemoteUnreadableError: class RemoteUnreadableError extends Error {},
   unlockWorktreeCommand: mock(() => 'git worktree unlock'),
+  fetchBaseBranch: mock(async () => 'main'),
   fetchBranch: mock(async () => undefined),
   mergeBase: mock(async () => null),
+  commitOf: mock(async () => undefined),
+  isAncestor: mock(async () => false),
   removeSafeDirectory: mock(async () => undefined),
   removeWorktree: mock(async () => {}),
   toRepoPath: (p: string) => p,
@@ -184,10 +188,6 @@ mock.module('@archon/core/db/workflow-events', () => ({
 mock.module('@archon/core/db/messages', () => ({
   addMessage: mockAddMessage,
   listMessages: mockListMessages,
-}));
-
-mock.module('@archon/core/utils/commands', () => ({
-  findCommandFiles: mock(async () => []),
 }));
 
 import { registerApiRoutes } from './api';

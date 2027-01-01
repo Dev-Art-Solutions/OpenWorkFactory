@@ -1,15 +1,13 @@
 /**
- * Resume of workflow runs: finding a chat conversation's resumable run, the resume compare-and-swap,
+ * Resume of workflow runs: finding a chat conversation's resumable runs, the resume compare-and-swap,
  * fan-out child recovery and paused-run slot release. Re-exported from the
  * `./workflows` entry.
  */
-import { STOP_REQUEST_METADATA_KEY } from '@archon/workflows/schemas/run-stop-request';
 import { CANCELLED_REASON_METADATA_KEY } from '@archon/workflows/schemas/run-metadata';
 import { resumeTransition } from '@archon/workflows/resume-transition';
 import { toHydratedTimestamp } from './timestamps';
 import {
   RunFilesRetiredError,
-  assertRunFilesNotRetired,
   RESUMABLE_WORKFLOW_STATUSES,
   isResumableRunStatus,
   isTerminalRunStatus,
@@ -18,7 +16,6 @@ import {
 } from '@archon/workflows/schemas/workflow-run';
 import {
   CAPACITY_WAIT_METADATA_KEY,
-  TOOL_CALL_ATTENTION_METADATA_KEY,
   readCapacityWait,
   workflowRunStatusSchema,
 } from '@archon/workflows/schemas/workflow-run';
@@ -27,15 +24,15 @@ import { decideStart, type ResumeFacts } from '@archon/workflows/start-admission
 import type { Hold } from '@archon/workflows/schemas/hold';
 import {
   EXECUTION_CLAIM_METADATA_KEY,
-  currentExecutionOwner,
   FAN_OUT_CANCEL_REASONS,
   StartHeldError,
   WorkflowNotResumableError,
+  WorkflowRunStateError,
   WorkflowItemHeldError,
   WorkflowResourceBusyError,
   RunLimitError,
   ResumeCheckoutHeldError,
-  ResumeCheckoutReleasedError,
+  type ResumeCheckoutReleasedError,
   ResumeOutcomeUnknownError,
   movedCheckoutRefusal,
   type LiveUnknownOutcome,
@@ -47,7 +44,6 @@ import {
   type CheckoutUse,
   type ResumeClaimCursor,
 } from '@archon/workflows/store';
-import { EXECUTION_OWNER_METADATA_KEY } from '@archon/workflows/schemas/run-metadata';
 import { claimCheckout } from './checkout-claim';
 import { readHoldCover } from './holds';
 import { recordedText } from './item-step';
@@ -67,6 +63,7 @@ import {
 import { loadAdmissionConfig, type AdmissionConfig } from '../config/concurrency-config';
 import { readItemHold, runLimitFact } from './start-facts';
 import { insertWorkflowEvent } from './workflow-events';
+import { closeRefusalsMovedOnBy, refusedItemOf } from './replaced-starts';
 import { EVENT_DATA_AS_TEXT, runEventsSql } from './run-events-sql';
 import { sqlInList } from './sql-in-list';
 import {
@@ -80,7 +77,9 @@ import {
   getLog,
   normalizeMetadata,
   runCheckoutReleased,
+  storeFailure,
 } from './workflow-run-shared';
+import { readWorkflowRunStatus } from './workflow-run-status';
 
 /**
  * The runs `cancelResumableRunsForConversation` (`/reset`) would cancel now, newest first,
@@ -101,46 +100,8 @@ export async function listResumableRunsForConversation(
   return result.rows.map(run => normalizeWorkflowRun(run));
 }
 
-/**
- * List every resumable (failed/paused) run of a workflow scoped to (parent conversation,
- * codebase). The orchestrator (all platforms) continues one only when it is the single run a
- * chat message could continue; with more than one it continues none and lists them. Codebase
- * scope prevents cross-project resume on persistent chat conversation IDs (chat_id,
- * Slack thread, etc.).
- *
- * The order (paused first, then newest within a status) only orders that listing.
- */
-export async function listResumableRunsByParentConversation(
-  workflowName: string,
-  parentConversationId: string,
-  codebaseId: string
-): Promise<WorkflowRun[]> {
-  try {
-    const params: unknown[] = [workflowName, parentConversationId, codebaseId];
-    const result = await pool.query<WorkflowRunRow>(
-      `SELECT *, CAST(origin AS TEXT) AS origin FROM remote_agent_workflow_runs
-       WHERE workflow_name = $1
-         AND parent_conversation_id = $2
-         AND codebase_id = $3
-         AND status IN (${sqlInList(params, RESUMABLE_WORKFLOW_STATUSES)})
-       ORDER BY CASE WHEN status = $${String(params.push(workflowRunStatusSchema.enum.paused))} THEN 0 ELSE 1 END, started_at DESC`,
-      params
-    );
-    return result.rows.map(normalizeWorkflowRun);
-  } catch (error) {
-    const err = error as Error;
-    getLog().error(
-      { err, workflowName, parentConversationId, codebaseId },
-      'db.workflow_run_list_resumable_by_parent_failed'
-    );
-    throw new Error(`Failed to list resumable runs by parent conversation: ${err.message}`);
-  }
-}
-
-type PriorRunRow = Pick<
-  WorkflowRunRow,
-  'status' | 'metadata' | 'files_retired_at' | 'working_path'
-> & {
+type PriorRunRow = Pick<WorkflowRunRow, 'metadata' | 'files_retired_at' | 'working_path'> & {
+  status: WorkflowRun['status'];
   resource_key?: string | null;
   item_id?: string | null;
   parent_run_id?: string | null;
@@ -149,7 +110,7 @@ type PriorRunRow = Pick<
 
 /** Pin the run row (and its admitted resource request, if any) for the resume transaction. */
 async function lockPriorRun(query: TransactionQuery, id: string): Promise<PriorRunRow | undefined> {
-  const priorRows = await query<PriorRunRow>(
+  const priorRows = await query<Omit<PriorRunRow, 'status'> & { status: string }>(
     `SELECT w.status, w.metadata, q.resource_key, w.item_id, w.files_retired_at, w.working_path,
             w.parent_run_id, w.codebase_id
        FROM remote_agent_workflow_runs w
@@ -158,7 +119,18 @@ async function lockPriorRun(query: TransactionQuery, id: string): Promise<PriorR
       WHERE w.id = $1${getDialect().rowLock('w')}`,
     [id]
   );
-  return priorRows.rows[0];
+  const row = priorRows.rows[0];
+  return row && { ...row, status: readWorkflowRunStatus(id, row.status) };
+}
+
+/** The refusal of a pinned run that cannot go on at all: its files were retired. */
+function priorRetired(id: string, prior: PriorRunRow): RunFilesRetiredError | undefined {
+  const retired = runFilesRetiredMessage({
+    id,
+    files_retired_at:
+      prior.files_retired_at == null ? null : toHydratedTimestamp(prior.files_retired_at),
+  });
+  return retired === undefined ? undefined : new RunFilesRetiredError(retired);
 }
 
 function priorMatchesCursor(
@@ -170,7 +142,7 @@ function priorMatchesCursor(
     cursor === undefined ||
     resumeCursorMatches(
       {
-        status: workflowRunStatusSchema.parse(prior.status),
+        status: prior.status,
         metadata: normalizeMetadata(prior.metadata, { workflowRunId: id }),
       },
       cursor
@@ -271,7 +243,7 @@ async function admitResume(
   | { busy: WorkflowResourceBusyError | WorkflowItemHeldError | RunLimitError }
   | { checkout: Pick<CheckoutClaimedRun, 'checkoutShared'> }
 > {
-  const status = workflowRunStatusSchema.parse(prior.status);
+  const { status } = prior;
   const failed = status === 'failed';
   // Read before this resume takes the admission lock (`lockAdmission`).
   const config = await loadAdmissionConfig();
@@ -304,9 +276,11 @@ async function admitResume(
 /**
  * Start a new active phase without changing the run's creation time: listings order by it.
  *
- * Compare-and-swap guard: flip to 'running' only if the row is STILL resumable. A
- * failed or paused run is. A 'running' run is only with an `ownerless` cursor, and only
- * while its execution claim is still the one the caller read. Every resume mints a new
+ * Compare-and-swap guard: flip to 'running' only if the row is STILL resumable. `from`
+ * names the state it must be in. A failed or paused run is resumable. A 'running' run is
+ * only with an `ownerless` cursor, and only while its execution claim is still the one the
+ * caller read. A 'cancelled' run is only with `fan_out_cancel`, and only while it holds a
+ * fan-out cancel reason and its files are not retired. Every resume mints a new
  * claim (`resumeTransition`), so of two concurrent resumers the second misses and gets
  * rowCount 0. Without it two callers (web Resume + a chat re-dispatch, or two CLI
  * resumes of a killed run) could both start an executor for the same run and
@@ -331,13 +305,13 @@ async function casResumeRun(
   query: TransactionQuery,
   id: string,
   prior: PriorRunRow,
-  cursor: ResumeClaimCursor | undefined,
+  from: ResumeClaimCursor | 'fan_out_cancel' | undefined,
   workingPath: string | null = null
 ): Promise<WorkflowRun | undefined> {
   const dialect = getDialect();
   const { metadataPatch, events } = resumeTransition({
     id,
-    status: workflowRunStatusSchema.parse(prior.status),
+    status: prior.status,
     metadata: normalizeMetadata(prior.metadata, { workflowRunId: id }),
   });
 
@@ -345,14 +319,19 @@ async function casResumeRun(
   // The status the resume sets, and the one an ownerless resume claims the run in.
   const running = `$${String(params.push(workflowRunStatusSchema.enum.running))}`;
   let resumable: string;
-  if (cursor?.kind !== 'ownerless') {
+  if (from === 'fan_out_cancel') {
+    const cancelled = `$${String(params.push(workflowRunStatusSchema.enum.cancelled))}`;
+    const reason = recordedText('metadata', CANCELLED_REASON_METADATA_KEY);
+    resumable = `status = ${cancelled} AND files_retired_at IS NULL
+       AND ${reason} IN (${sqlInList(params, FAN_OUT_CANCEL_REASONS)})`;
+  } else if (from?.kind !== 'ownerless') {
     resumable = `status IN (${sqlInList(params, RESUMABLE_WORKFLOW_STATUSES)})`;
   } else {
     const claim = recordedText('metadata', EXECUTION_CLAIM_METADATA_KEY);
     resumable =
-      cursor.executionClaim === null
+      from.executionClaim === null
         ? `status = ${running} AND ${claim} IS NULL`
-        : `status = ${running} AND ${claim} = $${String(params.push(cursor.executionClaim))}`;
+        : `status = ${running} AND ${claim} = $${String(params.push(from.executionClaim))}`;
     resumable += ` AND (
          NOT EXISTS (
            SELECT 1 FROM remote_agent_resource_start_requests q
@@ -385,12 +364,14 @@ async function casResumeRun(
 
   if (result.rowCount === 0) return undefined;
   for (const event of events) await insertWorkflowEvent(query, event);
-  const selected = await query<WorkflowRunRow>(
-    'SELECT *, CAST(origin AS TEXT) AS origin FROM remote_agent_workflow_runs WHERE id = $1',
+  const selected = await query<WorkflowRunRow & { refused_item_id: string | null }>(
+    `SELECT w.*, CAST(w.origin AS TEXT) AS origin, ${refusedItemOf('w')} AS refused_item_id
+       FROM remote_agent_workflow_runs w WHERE w.id = $1`,
     [id]
   );
-  const row = selected.rows[0];
-  if (!row) throw new Error(`Workflow run vanished after update (id: ${id})`);
+  if (!selected.rows[0]) throw new Error(`Workflow run vanished after update (id: ${id})`);
+  const { refused_item_id: refusedItem, ...row } = selected.rows[0];
+  await closeRefusalsMovedOnBy(query, refusedItem);
   return normalizeWorkflowRun(row);
 }
 
@@ -410,7 +391,7 @@ async function resumeRefusalBeforeAdmission(
 ): Promise<Error | undefined> {
   const { workingPath } = use;
   const moved = movedCheckoutRefusal({ id, working_path: prior.working_path }, workingPath, use);
-  if (moved && canResume(workflowRunStatusSchema.parse(prior.status))) return moved;
+  if (moved && canResume(prior.status)) return moved;
   return runCheckoutReleased(query, id, workingPath);
 }
 
@@ -437,7 +418,6 @@ export async function resumeWorkflowRun(
   let updateResult:
     | { rowCount: 0 }
     | { busy: WorkflowResourceBusyError | WorkflowItemHeldError | RunLimitError }
-    | { retired: string }
     | { refused: Error }
     | { admitted: CheckoutClaimedRun };
   try {
@@ -447,18 +427,13 @@ export async function resumeWorkflowRun(
       if (!prior) return { rowCount: 0 };
       // Refused before any admission write: its frozen source is gone. The row lock holds
       // the marker still against a retention claim racing this resume.
-      const retired = runFilesRetiredMessage({
-        id,
-        files_retired_at:
-          prior.files_retired_at == null ? null : toHydratedTimestamp(prior.files_retired_at),
-      });
-      if (retired) return { retired };
+      const retired = priorRetired(id, prior);
+      if (retired) return { refused: retired };
       if (!priorMatchesCursor(id, prior, cursor)) return { rowCount: 0 };
-      const status = workflowRunStatusSchema.parse(prior.status);
       // An automatic claim never continues a run holding a live unknown outcome.
       const unknown = isAutomaticClaim(cursor) ? await liveUnknownOutcomesOf(query, id, prior) : [];
       if (unknown.length > 0)
-        return { refused: new ResumeOutcomeUnknownError(id, status, unknown) };
+        return { refused: new ResumeOutcomeUnknownError(id, prior.status, unknown) };
       // Refused before any write, so the run keeps its status.
       const refused = await resumeRefusalBeforeAdmission(query, id, prior, use);
       if (refused) return { refused };
@@ -468,12 +443,11 @@ export async function resumeWorkflowRun(
       return admitted ? { admitted: { ...admitted, ...decided.checkout } } : { rowCount: 0 };
     });
   } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, workflowRunId: id }, 'db.workflow_run_resume_failed');
-    throw new Error(`Failed to resume workflow run: ${err.message}`);
+    throw storeFailure(error, 'db.workflow_run_resume_failed', 'Failed to resume workflow run', {
+      workflowRunId: id,
+    });
   }
   if ('busy' in updateResult) throw updateResult.busy;
-  if ('retired' in updateResult) throw new RunFilesRetiredError(updateResult.retired);
   if ('refused' in updateResult) throw updateResult.refused;
 
   if ('rowCount' in updateResult) {
@@ -489,15 +463,19 @@ export async function resumeWorkflowRun(
       );
       probeRows = probe.rows;
     } catch (error) {
-      const err = error as Error;
-      getLog().error({ err, workflowRunId: id }, 'db.workflow_run_resume_probe_failed');
-      throw new Error(`Failed to resume workflow run: ${err.message}`, { cause: err });
+      throw storeFailure(
+        error,
+        'db.workflow_run_resume_probe_failed',
+        'Failed to resume workflow run',
+        { workflowRunId: id }
+      );
     }
-    const currentStatus = probeRows[0]?.status;
-    if (currentStatus === undefined) {
+    const probed = probeRows[0];
+    if (!probed) {
       getLog().warn({ workflowRunId: id }, 'db.workflow_run_resume_not_found');
-      throw new Error(`Workflow run not found (id: ${id})`);
+      throw new WorkflowRunStateError(id, `Workflow run not found (id: ${id})`);
     }
+    const currentStatus = readWorkflowRunStatus(id, probed.status);
     getLog().info({ workflowRunId: id, currentStatus }, 'db.workflow_run_resume_not_resumable');
     throw new WorkflowNotResumableError(id, currentStatus);
   }
@@ -516,17 +494,12 @@ export async function recoverCancelledFanOutRun(
   id: string,
   use?: CheckoutUse
 ): Promise<CheckoutClaimedRun> {
-  const dialect = getDialect();
-  const cancelledReason = recordedText('metadata', CANCELLED_REASON_METADATA_KEY);
-  const metadataWithoutCancelledReason = dialect.jsonRemove(
-    'metadata',
-    CANCELLED_REASON_METADATA_KEY
-  );
-  const eventReason = dialect.jsonText('data', 'reason');
+  const eventReason = getDialect().jsonText('data', 'reason');
 
   try {
     return await getDatabase().withTransaction(async query => {
       nameTransaction(query, 'admission.fan_out_recovery');
+      const prior = await lockPriorRun(query, id);
       const released = await runCheckoutReleased(query, id);
       if (released) throw released;
       // Decided before the write (`decideStart`): a child recovered after its whole tree ended
@@ -540,39 +513,14 @@ export async function recoverCancelledFanOutRun(
         runLimit: await runLimitFact(query, config, id),
       });
       if (held?.holds === 'run-limit') throw new RunLimitError(held.runLimit);
-      // The reasons are bound from their list, so a new fan-out cancel reason needs no SQL edit.
-      const recoverParams: unknown[] = [
-        id,
-        JSON.stringify({
-          [TOOL_CALL_ATTENTION_METADATA_KEY]: null,
-          [STOP_REQUEST_METADATA_KEY]: null,
-          [EXECUTION_CLAIM_METADATA_KEY]: crypto.randomUUID(),
-          [EXECUTION_OWNER_METADATA_KEY]: currentExecutionOwner(),
-        }),
-      ];
-      const result = await mergeMetadata(
-        { table: 'remote_agent_workflow_runs', id },
-        `UPDATE remote_agent_workflow_runs
-         SET status = 'running',
-             completed_at = NULL,
-             active_phase_started_at = ${dialect.now()},
-             last_activity_at = ${dialect.now()},
-             metadata = ${dialect.jsonMerge(metadataWithoutCancelledReason, 2)}
-         WHERE id = $1
-           AND status = 'cancelled'
-           AND files_retired_at IS NULL
-           AND ${cancelledReason} IN (${sqlInList(recoverParams, FAN_OUT_CANCEL_REASONS)})`,
-        recoverParams,
-        { query }
-      );
-      if ((result.rowCount ?? 0) === 0) {
-        const current = await query<WorkflowRunRow>(
-          'SELECT *, CAST(origin AS TEXT) AS origin FROM remote_agent_workflow_runs WHERE id = $1',
-          [id]
+      const recovered = prior && (await casResumeRun(query, id, prior, 'fan_out_cancel'));
+      if (!recovered) {
+        const retired = prior && priorRetired(id, prior);
+        if (retired) throw retired;
+        throw new WorkflowRunStateError(
+          id,
+          `Workflow run is not an engine-cancelled fan-out child (id: ${id})`
         );
-        const row = current.rows[0];
-        if (row) assertRunFilesNotRetired(normalizeWorkflowRun(row));
-        throw new Error(`Workflow run is not an engine-cancelled fan-out child (id: ${id})`);
       }
       // A refusal rolls the write back.
       if (held?.holds === 'checkout') throw new ResumeCheckoutHeldError(id, 'cancelled', held.id);
@@ -584,27 +532,15 @@ export async function recoverCancelledFanOutRun(
            AND ${eventReason} IN (${sqlInList(deleteParams, FAN_OUT_CANCEL_REASONS)})`,
         deleteParams
       );
-      await insertWorkflowEvent(query, { workflow_run_id: id, event_type: 'workflow_resumed' });
-      const recovered = await query<WorkflowRunRow>(
-        'SELECT *, CAST(origin AS TEXT) AS origin FROM remote_agent_workflow_runs WHERE id = $1',
-        [id]
-      );
-      const row = recovered.rows[0];
-      if (!row) throw new Error(`Workflow run not found after fan-out recovery (id: ${id})`);
-      return { ...normalizeWorkflowRun(row), ...checkout };
+      return { ...recovered, ...checkout };
     });
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith('Workflow run ')) throw error;
-    if (
-      error instanceof RunLimitError ||
-      error instanceof RunFilesRetiredError ||
-      error instanceof ResumeCheckoutHeldError ||
-      error instanceof ResumeCheckoutReleasedError
-    )
-      throw error;
-    const err = error as Error;
-    getLog().error({ err, workflowRunId: id }, 'db.workflow_run_fan_out_recover_failed');
-    throw new Error(`Failed to recover cancelled fan-out run: ${err.message}`);
+    throw storeFailure(
+      error,
+      'db.workflow_run_fan_out_recover_failed',
+      'Failed to recover cancelled fan-out run',
+      { workflowRunId: id }
+    );
   }
 }
 
@@ -631,7 +567,7 @@ export async function releasePausedRunSlot(
       !row?.resource_key ||
       !pauseCursorMatches(
         {
-          status: workflowRunStatusSchema.parse(row.status),
+          status: readWorkflowRunStatus(id, row.status),
           metadata: normalizeMetadata(row.metadata, { workflowRunId: id }),
         },
         cursor

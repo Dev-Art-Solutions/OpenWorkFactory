@@ -5,12 +5,13 @@ import type { MessageRow } from '@archon/core/schemas/message';
 import type { DashboardWorkflowRun, RunOwnerObservation } from '@archon/core/schemas/workflow-run';
 import { maskRemoteCredentials } from '@archon/paths/git-remote';
 import { eventWaitRef } from '@archon/workflows/attention-queue';
-import { operatorPause } from '@archon/workflows/schemas/operator-pause';
+import { operatorPause, operatorPauseWho } from '@archon/workflows/schemas/operator-pause';
 import { runStopRequest } from '@archon/workflows/schemas/run-stop-request';
 import { SUBRUN_METADATA_KEYS } from '@archon/workflows/schemas/run-metadata';
 import type { RunProgress } from '@archon/workflows/schemas/run-progress';
 import { runCostMetadataShape } from '@archon/workflows/schemas/run-usage';
 import {
+  displayedRunOutcome,
   readSuppliedRunInputs,
   recordedResumeRefusal,
   runAttention,
@@ -58,22 +59,10 @@ export function toApiConversation(row: Conversation): ApiConversation {
 }
 
 export function toApiCodebase(row: Codebase): ApiCodebase {
-  const { storage_key: _storageKey, ...project } = row;
-  let commands = row.commands;
-  if (typeof commands === 'string') {
-    try {
-      commands = JSON.parse(commands) as Record<string, { path: string; description: string }>;
-    } catch (parseErr) {
-      getLog().error({ err: parseErr as Error, codebaseId: row.id }, 'corrupted_commands_json');
-      // Fallback: empty map keeps the API response valid and prevents the endpoint
-      // from crashing. The corruption is already logged above for operator attention.
-      commands = {};
-    }
-  }
+  const { storage_key: _storageKey, commands: _commands, ...project } = row;
   return {
     ...project,
     repository_url: row.repository_url && maskRemoteCredentials(row.repository_url),
-    commands,
     created_at: toISOString(row.created_at),
     updated_at: toISOString(row.updated_at),
   };
@@ -104,6 +93,11 @@ function toApiRunAttention(row: WorkflowRun): ApiWorkflowRun['attention'] {
     : attention;
 }
 
+function toApiOperatorPause(row: WorkflowRun): ApiWorkflowRun['operator_pause'] {
+  const pause = operatorPause(row);
+  return pause && { ...pause, who: operatorPauseWho(pause.requested) };
+}
+
 function toApiRunMetadata(metadata: WorkflowRun['metadata']): ApiWorkflowRun['metadata'] {
   const projected = { ...metadata };
   for (const [key, schema] of Object.entries(runCostMetadataShape)) {
@@ -122,14 +116,15 @@ function toApiRunMetadataSummary(
   return projected;
 }
 
-function toApiRunFields<T extends WorkflowRun>(row: T) {
+function toApiRunFields<T extends WorkflowRun>({ owner_seen_at: _ownerSeenAt, ...row }: T) {
   return {
     ...row,
     attention: toApiRunAttention(row),
-    operator_pause: operatorPause(row),
+    operator_pause: toApiOperatorPause(row),
     stop_request: runStopRequest(row) ?? null,
     event_wait_ref: eventWaitRef(row) ?? null,
     resume_refusal: recordedResumeRefusal(row) ?? null,
+    displayed_outcome: displayedRunOutcome(row),
     started_at: toISOString(row.started_at),
     active_phase_started_at: toISOString(row.active_phase_started_at),
     completed_at: toISOString(row.completed_at),

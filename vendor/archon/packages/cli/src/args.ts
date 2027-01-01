@@ -28,7 +28,6 @@ const commandArgOptions = {
   'base-branch': { type: 'string' },
   'workflow-source': { type: 'string' },
   folder: { type: 'boolean' },
-  open: { type: 'boolean' },
   spawn: { type: 'boolean' },
   providers: { type: 'string' },
   quiet: { type: 'boolean', short: 'q' },
@@ -51,7 +50,6 @@ const commandArgOptions = {
   data: { type: 'string' },
   'data-file': { type: 'string' },
   reason: { type: 'string' },
-  occurrence: { type: 'string' },
   // Repeatable: `--choose a --choose b` answers a multi_select attention wait with both.
   choose: { type: 'string', multiple: true },
   // `workflow answer --recommended`: answer with the option the pause recommends.
@@ -84,7 +82,6 @@ const commandArgOptions = {
   all: { type: 'boolean' },
   // `workflow status --lost`: only the runs whose recorded owner does not answer.
   lost: { type: 'boolean' },
-  status: { type: 'string' },
   limit: { type: 'string' },
   'if-revision': { type: 'string' },
   prefix: { type: 'string' },
@@ -136,6 +133,8 @@ const commandArgOptions = {
   // `workflow try --source <dir>`: the local checkout the start reads its workflow from.
   source: { type: 'string' },
   binding: { type: 'string' },
+  // `trigger fire --rule <pack>/<rule>`: a registered rule in place of its file.
+  rule: { type: 'string' },
   config: { type: 'string' },
   host: { type: 'string' },
   'delivery-id': { type: 'string' },
@@ -203,10 +202,16 @@ export type CliFlag = keyof typeof commandArgOptions | DeclaredFlag;
 export const GLOBAL_FLAGS = [
   'cwd',
   'help',
-  'json',
   'quiet',
   'verbose',
 ] as const satisfies readonly CliFlag[];
+
+/**
+ * The flags that mean the same wherever they are accepted, so they select no mode and help
+ * lists them once, in the global index. `--json` is accepted only where `accepted-flags.ts`
+ * lists it.
+ */
+export const SHARED_FLAGS = [...GLOBAL_FLAGS, 'json'] as const satisfies readonly CliFlag[];
 
 const FLAG_OPTIONS: Record<CliFlagKind, CliArgOption> = {
   string: { type: 'string' },
@@ -228,11 +233,12 @@ export function inputFlagName(key: string, input: CliInputFlag): string {
 
 /**
  * Each flag an operation's CLI address declares, with its kind: its input flags (a pairs
- * flag's `files` flag beside it), its mode flag and its switches.
+ * flag's `files` flag beside it), its mode flag and its switches. The input its word gives
+ * (`CliAddress.word`) has no flag.
  */
 export function declaredFlags({ cli }: Pick<OperationDeclaration, 'cli'>): [string, CliFlagKind][] {
   const flags = Object.entries(cli.input).flatMap(([key, input]): [string, CliFlagKind][] => {
-    if (input === undefined) return [];
+    if (input === undefined || key === cli.word) return [];
     const files: [string, CliFlagKind][] =
       input.files !== undefined ? [[input.files.flag, 'pairs']] : [];
     return [[inputFlagName(key, input), input.kind], ...files];

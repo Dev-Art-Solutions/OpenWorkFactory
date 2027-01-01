@@ -11,6 +11,7 @@ import type { worktreeConfigSchema } from './worktree-config';
 import { isDeepStrictEqual } from 'node:util';
 import type { RepoPath, BranchName, WorktreeProject } from '@archon/git';
 import type { ExecutionContext } from '@archon/provider-contract';
+import type { ProjectCheckoutIdentity } from '@archon/paths';
 import type { ProcessOwner } from '@archon/paths/process-owner';
 import type {
   OverlayMode,
@@ -38,8 +39,11 @@ interface IsolationRequestBase {
   /** Database ID for the codebase */
   codebaseId: string;
 
-  /** The project's name and recorded storage identity, which places its worktrees. */
-  project: WorktreeProject;
+  /**
+   * The project's name and recorded storage identity, which place its worktrees, and its
+   * remote, which helps tell a clone Archon made from a checkout registered by path.
+   */
+  project: WorktreeProject & Pick<ProjectCheckoutIdentity, 'repository_url'>;
 
   /**
    * Absolute, resolved filesystem path to a registered repository checkout.
@@ -87,8 +91,7 @@ interface IsolationRequestBase {
 
   /**
    * The landing branch of the item a fresh run is on, which outranks `baseOverride` as the
-   * base of the cut. An Archon-managed clone's own checkout is only fetched for it, never
-   * reset onto it: the branch belongs to one item, not to the clone.
+   * base of the cut.
    */
   landing?: BranchName;
 
@@ -222,8 +225,9 @@ export type WorktreeCreationEnvironment = WorktreeEnvironment<
   /** Transient reporting base; absent when the original base of a reused branch is unknown. */
   resolvedBaseBranch?: string;
   /**
-   * What the usable worktree still needs from the operator. The run started in it reports
-   * each one as a start notice.
+   * What the operator should know about the usable worktree: work the clone it was cut from
+   * still holds, configured files it goes without, and what it still needs from them. The run started in it reports each one as a
+   * start notice.
    */
   warnings?: string[];
 };

@@ -1734,6 +1734,7 @@
               ]
             }
           ],
+          "items": false,
           "minItems": 1,
           "maxItems": 1
         }
@@ -2002,7 +2003,8 @@
             "type": "string",
             "enum": [
               "project",
-              "user"
+              "user",
+              "local"
             ]
           }
         },

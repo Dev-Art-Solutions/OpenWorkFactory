@@ -15,10 +15,10 @@ import type { z } from '@hono/zod-openapi';
 // attempt and must not load the isolation providers.
 import { validateWorktreeConfig } from '@archon/isolation/worktree-config';
 import { retiredQuotaPolicyError } from '@archon/workflows/schemas/run-config';
-import { configSchemas as piConfigSchemas } from '@archon/providers/pi/config';
 import { createLogger } from '@archon/paths';
 import { type ConfigFileScope, configFileSchemas, globalConfigFileSchema } from './config-schema';
 import type { GlobalConfig, RepoConfig } from './config-types';
+import { retiredPiCapError } from './retired-pi-cap';
 import {
   ConfigParseError,
   InvalidConfigError,
@@ -34,8 +34,11 @@ export { ConfigParseError, InvalidConfigError };
 export interface ConfigWarning {
   /** Dotted key path, such as `concurrency.maxConversationz`. */
   key: string;
-  /** `unknown`: no reader knows it. `other-scope`: only the other config file reads it. */
-  kind: 'unknown' | 'other-scope';
+  /**
+   * `unknown`: no reader knows it. `other-scope`: only the other config file reads it.
+   * `no-streaming`: a `streaming` entry for a platform that declares no streaming setting.
+   */
+  kind: 'unknown' | 'other-scope' | 'no-streaming';
 }
 
 export interface ConfigFileRead<C> {
@@ -143,8 +146,11 @@ export function validateConfigMapping(
   const shape = objectShape(configFileSchemas[scope]) ?? {};
   const input = withoutEmptyBlocks(raw, shape);
   const retired = retiredQuotaPolicyError(input.workflows);
-  if (retired)
-    throw new InvalidConfigError('Invalid workflows config', configPath, retired, { scope });
+  if (retired) throw new InvalidConfigError('Invalid workflows config', configPath, retired);
+  const retiredPiCap = retiredPiCapError(input.assistants);
+  if (retiredPiCap) {
+    throw new InvalidConfigError('Invalid assistants config', configPath, retiredPiCap);
+  }
   const result = configFileSchemas[scope].safeParse(input);
   if (!result.success) {
     const first = result.error.issues[0]?.path[0];
@@ -153,14 +159,12 @@ export function validateConfigMapping(
       .filter(issue => issue.path[0] === first)
       .map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
       .join('; ');
-    throw new InvalidConfigError(blockLabel(top), configPath, detail, { scope });
+    throw new InvalidConfigError(blockLabel(top), configPath, detail);
   }
   const config = result.data;
 
-  if (scope === 'global') {
-    checkPiCap(config, configPath);
-    validateAssistantDefaults(config, configPath, scope);
-  } else validateRepositoryAssistantDefaults(config, configPath);
+  if (scope === 'global') validateAssistantDefaults(config, configPath);
+  else validateRepositoryAssistantDefaults(config, configPath);
   // The schema types each worktree field; this adds the repository's checks across fields.
   if (scope === 'repo') checkWorktree(config.worktree, configPath);
 
@@ -169,34 +173,12 @@ export function validateConfigMapping(
   return { config, warnings };
 }
 
-/**
- * A present `assistants.pi.maxConcurrent`, checked by Pi's own install schema field whether or
- * not Pi is registered: admission reads this cap either way. The rest of an unregistered Pi
- * block stays opaque, like any unregistered provider's.
- */
-function checkPiCap(config: GlobalConfig, configPath: string): void {
-  const pi: unknown = config.assistants?.pi;
-  if (!isConfigRecord(pi) || !Object.hasOwn(pi, 'maxConcurrent')) return;
-  const result = piConfigSchemas.install.shape.maxConcurrent.safeParse(pi.maxConcurrent);
-  if (!result.success) {
-    const reason = result.error.issues.map(issue => issue.message).join('; ');
-    throw new InvalidConfigError(
-      'Invalid assistants config',
-      configPath,
-      `assistants.pi.maxConcurrent: ${reason}`
-    );
-  }
-}
-
 function checkWorktree(worktree: RepoConfig['worktree'], configPath: string): void {
   try {
     validateWorktreeConfig(worktree);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new InvalidConfigError('Invalid worktree config', configPath, detail, {
-      cause: error,
-      scope: 'repo',
-    });
+    throw new InvalidConfigError('Invalid worktree config', configPath, detail, { cause: error });
   }
 }
 
@@ -384,10 +366,16 @@ export async function readStoreSetting(configPath: string): Promise<GlobalConfig
 
 /** Describe a warning for an operator: the key path and why it does nothing. */
 export function describeConfigWarning(warning: ConfigWarning, scope: ConfigFileScope): string {
-  if (warning.kind === 'unknown') return `unknown key '${warning.key}' is ignored`;
-  return scope === 'global'
-    ? `'${warning.key}' is read only from a repository's .archon/config.yaml, not here`
-    : `'${warning.key}' is read only from ~/.archon/config.yaml, not here`;
+  switch (warning.kind) {
+    case 'unknown':
+      return `unknown key '${warning.key}' is ignored`;
+    case 'other-scope':
+      return scope === 'global'
+        ? `'${warning.key}' is read only from a repository's .archon/config.yaml, not here`
+        : `'${warning.key}' is read only from ~/.archon/config.yaml, not here`;
+    case 'no-streaming':
+      return `'${warning.key}' has no effect: this platform has no streaming setting`;
+  }
 }
 
 const loggedWarnings = new Set<string>();
@@ -395,7 +383,7 @@ const loggedWarnings = new Set<string>();
 /**
  * Log a file's warnings once per process for each file and key: the loaders run per run
  * and per discovery, and the same file would otherwise repeat them. `archon doctor`
- * reports every warning on every run through `readConfigFileAt`.
+ * reports every warning on every run through `inspectConfig`.
  */
 export function logConfigWarnings(
   configPath: string,

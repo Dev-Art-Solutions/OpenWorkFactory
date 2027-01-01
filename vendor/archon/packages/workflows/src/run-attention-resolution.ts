@@ -1,7 +1,8 @@
 /**
  * Resolve what a run's sub-run tree needs now, without waiting: the attention a waiter
  * would report, or whether the tree still needs a live owner. A parent blocked on
- * children is never an item of its own; the walk reports the child that is. Shared by
+ * children is never an item of its own; the walk reports the child that is. Each run is read
+ * through `rowQueuedAttention`, so a run the hosts gave up on is one that needs someone. Shared by
  * `workflow wait` (`waitForRunAttention`, @archon/core) and the attention queue's list and
  * single read, so they cannot disagree about which run an answer belongs to.
  */
@@ -18,6 +19,9 @@ import {
 } from './schemas/workflow-run';
 import { runStopRequest } from './schemas/run-stop-request';
 import type { IWorkflowStore } from './store';
+import { rowQueuedAttention } from './given-up-attention';
+import { readParentRecord } from './item-of-run';
+import { readContinuationGiveUp } from './schemas/continuation-give-up';
 
 export type RunAttentionReadStore = Pick<IWorkflowStore, 'getWorkflowRun'>;
 
@@ -157,8 +161,8 @@ export async function runExecutor(
  * run a resume or abandon moves. A running run does, and so does a pending one, and a paused
  * run asked to stop, which its executor has to record cancelled. A paused
  * parent does only once its children released it and one of their processes has to continue
- * it. While a child is unfinished the child is the one reported: resuming the parent would
- * only pause it on that child again.
+ * it. While a child is unfinished the child is the one reported: it is what has to move, and
+ * its process continues the parent when it ends.
  */
 export async function needsOwnProcess(
   store: RunAttentionReadStore,
@@ -175,6 +179,28 @@ export async function needsOwnProcess(
       active => active.parent_run_id === run.id && isTerminalRunStatus(active.status)
     )
   );
+}
+
+/**
+ * The run in the tree under `run` that a lost process is reported under: the first one that waits
+ * on a process itself (`needsOwnProcess`), a finished sub-run standing for the parent it continues.
+ * `run` when none does.
+ */
+export async function runNeedingProcess(
+  store: RunAttentionReadStore,
+  run: WorkflowRun
+): Promise<WorkflowRun> {
+  if (await needsOwnProcess(store, run)) return run;
+  const resolution = await resolveRunAttention(store, run);
+  if (resolution.kind !== 'owner_required') return run;
+  for (const active of resolution.activeRuns) {
+    const waiting =
+      isTerminalRunStatus(active.status) && active.parent_run_id !== null
+        ? await store.getWorkflowRun(active.parent_run_id)
+        : active;
+    if (waiting !== null && (await needsOwnProcess(store, waiting))) return waiting;
+  }
+  return run;
 }
 
 /**
@@ -197,7 +223,14 @@ async function resolveFrom(
   rootId: string,
   visited: Set<string>
 ): Promise<RunResolution> {
-  const attention = runAttention(current);
+  // The queue has no item for a run that ended, one blocked on children, or one running with an
+  // unreadable record of stalled calls. The walk needs all three, so it falls back to them.
+  // Only a give-up names the parent's way on, and few runs hold one.
+  const parent =
+    readContinuationGiveUp(current.metadata) === undefined
+      ? undefined
+      : await readParentRecord(store, current);
+  const attention = rowQueuedAttention(current, parent) ?? runAttention(current);
   if (attention?.kind === 'blocked_on_children') {
     return resolveBlockedRun(store, current, attention, rootId, visited);
   }

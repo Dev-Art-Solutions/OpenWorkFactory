@@ -1,10 +1,16 @@
 import { z } from 'zod';
-import { liveRunCondition, occupyingRunsSql } from './workflow-run-reads';
+import { liveRunCondition } from './workflow-run-reads';
+import {
+  belongsTo,
+  holdsElsewhere,
+  readLiveAdmissionRuns,
+  resourceWaiters,
+  type LiveAdmissionRun,
+} from './live-admission-runs';
 import { readReusableCheckouts } from './reusable-checkouts';
 import { holdsCheckout } from '@archon/workflows/checkout-rule';
 import {
   admissionCapacity,
-  capacityWaiters,
   recordedResourceCapacity,
   heldCheckouts,
   type ResourceSlotOccupancy,
@@ -14,7 +20,7 @@ import {
   preparedWorkflowLaunchSchema,
   type PreparedWorkflowLaunch,
 } from '@archon/workflows/schemas/resource-start';
-import type { RunLimit } from '@archon/workflows/schemas/run-limit';
+import type { CountedRunLimit } from '@archon/workflows/schemas/run-limit';
 import { itemHolders, type ItemRunRow } from '@archon/workflows/item-hold';
 import type { ReusableCheckout } from '@archon/workflows/checkout-keys';
 import {
@@ -46,7 +52,9 @@ import { readHoldCover, type HoldCover } from './holds';
  * - `attempt`: one provider attempt, released by its owner when the provider stream
  *   has closed, or here when its owner process is provably gone (`@archon/paths/process-owner`).
  */
+import { resumeRunHolder } from '@archon/workflows/start-admission';
 import {
+  readCapacityWait,
   TERMINAL_WORKFLOW_STATUSES,
   type WorkflowRunStatus,
 } from '@archon/workflows/schemas/workflow-run';
@@ -57,7 +65,6 @@ import {
 } from '../config/concurrency-config';
 import { getDatabase, getDatabaseType, getDialect } from './connection';
 import { forgetAdvisoryXactLock, takeAdvisoryXactLock } from './adapters/transaction-notes';
-import { normalizeMetadata } from './workflow-run-normalization';
 import { getLog } from './workflow-run-shared';
 import {
   isOwnerProvablyGone,
@@ -71,8 +78,7 @@ export type TransactionQuery = Parameters<
 
 /** A new kind adds its liveness rule to `readSlotHolders`. */
 export type ResourceSlotHolder =
-  | { kind: 'run'; id: string }
-  | { kind: 'attempt'; id: string; owner: ProcessOwner };
+  { kind: 'run'; id: string } | { kind: 'attempt'; id: string; owner: ProcessOwner };
 
 // For a lookup of one run by id, where the primary key is the access path. Reads of the live
 // runs as a set use `liveRunCondition()` instead, whose positive form steers both planners to
@@ -205,18 +211,17 @@ export async function countedTrees(query: TransactionQuery): Promise<string[]> {
 }
 
 /**
- * The run limit (`concurrency.runs`) in `config`, how many run trees count against it
- * (`countedTrees`) and the oldest one's root. Null when no limit is set. The trees are read
- * under `lockAdmission` by every admission point.
+ * The run limit (`concurrency.runs`) in `config` with the run trees that count against it
+ * (`countedTrees`). Null when no limit is set. The trees are read under `lockAdmission` by
+ * every admission point.
  */
 export async function readRunLimit(
   query: TransactionQuery,
   config: AdmissionConfig
-): Promise<(RunLimit & { oldest: string | undefined }) | null> {
+): Promise<CountedRunLimit | null> {
   const limit = config.runLimit();
   if (limit === undefined) return null;
-  const trees = await countedTrees(query);
-  return { limit, live: trees.length, oldest: trees[0] };
+  return { limit, trees: await countedTrees(query) };
 }
 
 /**
@@ -416,6 +421,39 @@ export async function countLiveSlotHolders(resource: string): Promise<number> {
   return (await readSlotHolders(read, resource)).live.length;
 }
 
+/**
+ * Every paused run that waits for its slot and may not take it back now: the resume claim's own
+ * rule (`resumeRunHolder`), read in one read-only snapshot that waits on no writer. A run with no
+ * admitted resource waits for none.
+ */
+export async function runsKeptFromSlot(): Promise<ReadonlySet<string>> {
+  const config = await loadAdmissionConfig();
+  return getDatabase().withTransaction(
+    async query => {
+      const live = await readLiveAdmissionRuns(query);
+      const slots = new Map<
+        string,
+        Pick<ResourceSlotOccupancy, 'capacity' | 'holders' | 'waiters'>
+      >();
+      const kept = new Set<string>();
+      for (const { id, status, metadata, resource_key: resource } of live) {
+        if (status !== 'paused' || resource === null || !readCapacityWait(metadata)) continue;
+        let slot = slots.get(resource);
+        if (slot === undefined) {
+          const { capacity } = await readResourceSlotForAdmission(query, config, resource);
+          const holders = await liveResourceSlotHolders(query, resource, { readOnly: true });
+          const holding = new Set(holders.flatMap(({ kind, id }) => (kind === 'run' ? [id] : [])));
+          slot = { capacity, holders, waiters: resourceWaiters(live, resource, holding) };
+          slots.set(resource, slot);
+        }
+        if (resumeRunHolder(slot, { id, status, metadata })) kept.add(id);
+      }
+      return kept;
+    },
+    { readOnly: true }
+  );
+}
+
 interface HolderRow {
   holder_kind: string;
   holder_id: string;
@@ -536,83 +574,6 @@ function eventData(runId: string, value: unknown): Record<string, unknown> {
   }
 }
 
-/** A live run as admission reads it (`liveAdmissionRunsSql`). */
-interface LiveAdmissionRun {
-  id: string;
-  status: WorkflowRunStatus;
-  /**
-   * A terminal run a run hold keeps: it still occupies its slots and checkout, and holds
-   * neither its item nor a place under the run limit.
-   */
-  held: boolean;
-  workflow_name: string;
-  item_id: string | null;
-  parent_run_id: string | null;
-  codebase_id: string | null;
-  working_path: string | null;
-  /** Read for a paused run only: capacity and usage-limit waits are the readers. */
-  metadata: Record<string, unknown>;
-  /** The resource and stored launch of its admitted start request; null without one. */
-  resource_key: string | null;
-  launch: unknown;
-  /** The resources it holds a slot on. */
-  slots: ReadonlySet<string>;
-}
-
-/**
- * Every live run, then every ended run a run hold keeps (`held`), oldest first
- * (`occupyingRunsSql`), with its admitted start request and one row per slot it holds.
- * Exported so the plan tests can explain it.
- */
-export function liveAdmissionRunsSql(): string {
-  return occupyingRunsSql(
-    'w',
-    (held, from) =>
-      `SELECT w.id AS id, w.status, ${held} AS held, w.workflow_name, w.item_id, w.parent_run_id,
-       w.codebase_id, w.working_path, CASE WHEN w.status = 'paused' THEN w.metadata END AS metadata,
-       q.resource_key, q.launch, h.resource_key AS slot, w.started_at AS started_at
-       FROM ${from}
-       LEFT JOIN remote_agent_resource_start_requests q ON q.id = w.id AND q.status = 'admitted'
-       LEFT JOIN remote_agent_resource_slot_holders h
-         ON h.holder_kind = 'run' AND h.holder_id = CAST(w.id AS TEXT)`,
-    'started_at, id'
-  );
-}
-
-async function readLiveAdmissionRuns(query: TransactionQuery): Promise<LiveAdmissionRun[]> {
-  const rows = await query<
-    Omit<LiveAdmissionRun, 'metadata' | 'slots' | 'held'> & {
-      metadata: unknown;
-      slot: string | null;
-      held: boolean | number;
-    }
-  >(liveAdmissionRunsSql());
-  const runs = new Map<string, LiveAdmissionRun & { slots: Set<string> }>();
-  for (const row of rows.rows) {
-    const id = String(row.id);
-    let run = runs.get(id);
-    if (run === undefined) {
-      run = {
-        id,
-        status: row.status,
-        held: Boolean(row.held),
-        workflow_name: row.workflow_name,
-        item_id: row.item_id === null ? null : String(row.item_id),
-        parent_run_id: row.parent_run_id === null ? null : String(row.parent_run_id),
-        codebase_id: row.codebase_id === null ? null : String(row.codebase_id),
-        working_path: row.working_path,
-        metadata: normalizeMetadata(row.metadata, { workflowRunId: id }),
-        resource_key: row.resource_key,
-        launch: row.launch,
-        slots: new Set(),
-      };
-      runs.set(id, run);
-    }
-    if (row.slot !== null) run.slots.add(row.slot);
-  }
-  return [...runs.values()];
-}
-
 /**
  * The install-wide facts every slot of one admission decides with, read once per transaction:
  * under `lockAdmission` by an admission, or in a read-only snapshot by a report. They are the
@@ -688,10 +649,7 @@ export async function resourceStartOccupancy(
       ORDER BY ${queueOrderSql('r')}${options.readOnly ? '' : getDialect().rowLock()}`,
     [resource]
   );
-  const foreignMember = (run: LiveAdmissionRun): boolean =>
-    [...run.slots].some(slot => slot !== resource);
-  const isLocal = (run: LiveAdmissionRun) =>
-    holding.has(run.id) || (!foreignMember(run) && run.resource_key === resource);
+  const isLocal = (run: LiveAdmissionRun): boolean => belongsTo(run, resource, holding);
   const liveRuns = facts.live.filter(isLocal).map(run => {
     if (run.resource_key !== resource)
       throw new Error(`Resource '${resource}' holder '${run.id}' has no matching admitted request`);
@@ -705,14 +663,14 @@ export async function resourceStartOccupancy(
         !isLocal(run) &&
         holdsCheckout({
           status: run.status,
-          admitted: run.resource_key !== null || foreignMember(run),
+          admitted: run.resource_key !== null || holdsElsewhere(run, resource),
           held: run.held,
         })
     )
     .map(row => {
       const run = { id: row.id, working_path: row.working_path };
       if (row.launch === null) {
-        if (foreignMember(row) && !row.working_path) {
+        if (holdsElsewhere(row, resource) && !row.working_path) {
           getLog().error({ runId: run.id }, 'db.foreign_launch_missing_checkout_unknown');
           unknownForeignCheckoutHolder ??= run.id;
         }
@@ -759,7 +717,7 @@ export async function resourceStartOccupancy(
     capacity,
     reusableCheckouts: reusable,
     holders,
-    waiters: capacityWaiters(liveRuns.filter(run => !holding.has(run.id))),
+    waiters: resourceWaiters(facts.live, resource, holding),
     queue,
     queueError,
     heldCheckouts: heldCheckouts(liveRuns.filter(keepsOut), reusable),

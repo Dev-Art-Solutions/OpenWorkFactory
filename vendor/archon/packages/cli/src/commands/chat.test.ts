@@ -2,25 +2,8 @@
  * Tests for the CLI chat command
  */
 import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import { tmpdir } from 'node:os';
 import type { handleMessage } from '@archon/core';
-
-// Mock logger before any imports
-const mockLogger = {
-  fatal: mock(() => undefined),
-  error: mock(() => undefined),
-  warn: mock(() => undefined),
-  info: mock(() => undefined),
-  debug: mock(() => undefined),
-  trace: mock(() => undefined),
-  child: mock(() => mockLogger),
-  bindings: mock(() => ({ module: 'test' })),
-  isLevelEnabled: mock(() => true),
-  level: 'info',
-};
-
-mock.module('@archon/paths', () => ({
-  createLogger: mock(() => mockLogger),
-}));
 
 // Mock handleMessage from @archon/core
 const mockHandleMessage = mock<typeof handleMessage>(() => Promise.resolve('answered' as const));
@@ -35,6 +18,7 @@ const mockFollowStartedRun = mock(
     _host: unknown,
     _start: RunStarted,
     _cwd: string,
+    _callingRunId: string | undefined,
     _onAdmitted?: (runId: string) => Promise<void>
   ): Promise<number> => Promise.resolve(0)
 );
@@ -46,8 +30,20 @@ import { unusedOperatorDeps } from '@archon/core/test/operator-deps';
 import { chatCommand } from './chat';
 import { CLIAdapter } from '../adapters/cli-adapter';
 
-const host = {} as WorkflowHost;
+// No project is registered, so no folder is in one and no name matches.
+const host = {
+  records: {
+    codebases: {
+      listCodebaseClaims: async () => [],
+      findCodebaseByDefaultCwd: async () => null,
+      findCodebaseByPathPrefix: async () => null,
+    },
+  },
+} as unknown as WorkflowHost;
+// Any existing folder outside a checkout.
+const cwd = tmpdir();
 const started: RunStarted = {
+  startId: 'run-1',
   receiptId: 'receipt-1',
   workflowName: 'build',
   status: 'admitted',
@@ -64,7 +60,7 @@ describe('chatCommand', () => {
   });
 
   test('should call handleMessage with a CLIAdapter, unique conversationId, and the message', async () => {
-    expect(await chatCommand('Hello, agent!', host, unusedOperatorDeps, '/repo')).toBe(0);
+    expect(await chatCommand('Hello, agent!', host, unusedOperatorDeps, cwd)).toBe(0);
 
     expect(mockHandleMessage).toHaveBeenCalledTimes(1);
 
@@ -77,26 +73,31 @@ describe('chatCommand', () => {
   });
 
   test('returns only once the run the message started has ended, with its exit code', async () => {
-    let end: (code: number) => void = () => {};
-    mockFollowStartedRun.mockImplementationOnce(
-      () =>
-        new Promise<number>(resolve => {
-          end = resolve;
-        })
-    );
+    const following = Promise.withResolvers<void>();
+    const run = Promise.withResolvers<number>();
+    mockFollowStartedRun.mockImplementationOnce(() => {
+      following.resolve();
+      return run.promise;
+    });
     mockHandleMessage.mockImplementationOnce(async (_adapter, _id, _message, context) => {
       context.onRunStarted?.(started);
       return 'answered';
     });
     let returned: number | undefined;
-    const chat = chatCommand('run the workflow', host, unusedOperatorDeps, '/repo').then(code => {
+    const chat = chatCommand('run the workflow', host, unusedOperatorDeps, cwd).then(code => {
       returned = code;
     });
 
-    await Bun.sleep(10);
+    await following.promise;
     expect(returned).toBeUndefined();
-    expect(mockFollowStartedRun).toHaveBeenCalledWith(host, started, '/repo', expect.any(Function));
-    end(1);
+    expect(mockFollowStartedRun).toHaveBeenCalledWith(
+      host,
+      started,
+      cwd,
+      undefined,
+      expect.any(Function)
+    );
+    run.resolve(1);
     await chat;
     expect(returned).toBe(1);
   });
@@ -108,14 +109,16 @@ describe('chatCommand', () => {
         context.onRunStarted?.({ ...started, status: 'queued' });
         return 'answered';
       });
-      mockFollowStartedRun.mockImplementationOnce(async (_host, _start, _cwd, onAdmitted) => {
-        // A queued start is announced when the follow sees it admitted.
-        expect(sent).not.toHaveBeenCalled();
-        await onAdmitted?.('run-1');
-        return 0;
-      });
+      mockFollowStartedRun.mockImplementationOnce(
+        async (_host, _start, _cwd, _caller, onAdmitted) => {
+          // A queued start is announced when the follow sees it admitted.
+          expect(sent).not.toHaveBeenCalled();
+          await onAdmitted?.('run-1');
+          return 0;
+        }
+      );
 
-      await chatCommand('run the workflow', host, unusedOperatorDeps, '/repo');
+      await chatCommand('run the workflow', host, unusedOperatorDeps, cwd);
 
       const announcement = String(sent.mock.calls[0]?.[1]);
       expect(announcement).toContain('**build**, run `run-1`');
@@ -125,10 +128,31 @@ describe('chatCommand', () => {
     }
   });
 
+  test('exits 1, not its own 2, when a start it followed was refused', async () => {
+    mockHandleMessage.mockImplementationOnce(async (_adapter, _id, _message, context) => {
+      context.onRunStarted?.(started);
+      return 'answered';
+    });
+    mockFollowStartedRun.mockResolvedValueOnce(2);
+
+    expect(await chatCommand('run the workflow', host, unusedOperatorDeps, cwd)).toBe(1);
+  });
+
+  test('refuses a --project that names no project before sending the message', async () => {
+    const printed = spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await chatCommand('Hello', host, unusedOperatorDeps, cwd, 'nope')).toBe(2);
+      expect(String(printed.mock.calls[0]?.[0])).toContain("'nope'");
+    } finally {
+      printed.mockRestore();
+    }
+    expect(mockHandleMessage).not.toHaveBeenCalled();
+  });
+
   test('exits 1 when the message failed', async () => {
     mockHandleMessage.mockResolvedValueOnce('failed');
 
-    expect(await chatCommand('will fail', host, unusedOperatorDeps, '/repo')).toBe(1);
+    expect(await chatCommand('will fail', host, unusedOperatorDeps, cwd)).toBe(1);
     expect(mockFollowStartedRun).not.toHaveBeenCalled();
   });
 
@@ -138,7 +162,7 @@ describe('chatCommand', () => {
       return 'failed';
     });
 
-    expect(await chatCommand('run then fail', host, unusedOperatorDeps, '/repo')).toBe(1);
+    expect(await chatCommand('run then fail', host, unusedOperatorDeps, cwd)).toBe(1);
     expect(mockFollowStartedRun).toHaveBeenCalledTimes(1);
   });
 });

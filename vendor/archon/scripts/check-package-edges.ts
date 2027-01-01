@@ -41,35 +41,11 @@ export type Layering = Readonly<
 export const PACKAGE_LAYERING: Layering = {
   paths: { runtime: [] },
   'provider-contract': { runtime: [] },
-  'factory-contracts': { runtime: [] },
-  'factory-store': { runtime: ['factory-contracts'], test: ['core', 'paths'] },
-  'factory-adapters': {
-    runtime: ['factory-contracts', 'factory-store', 'forge', 'git'],
-    test: ['core', 'paths'],
-  },
-  'factory-control': {
-    runtime: ['factory-contracts', 'factory-store'],
-    // factory-inference: the load suite drives the real permit pool under the scheduler.
-    test: ['core', 'factory-adapters', 'factory-inference', 'isolation', 'paths'],
-  },
-  'factory-inference': { runtime: ['factory-contracts'], test: ['paths'] },
-  'factory-cli': {
-    runtime: [
-      'core',
-      'factory-adapters',
-      'factory-contracts',
-      'factory-control',
-      'factory-inference',
-      'factory-store',
-      'git',
-      'paths',
-    ],
-  },
   'script-api': { runtime: [], test: ['paths'] },
   'chat-contract': { runtime: ['provider-contract'] },
   'plugin-manifest': { runtime: ['chat-contract', 'paths', 'provider-contract'] },
   git: { runtime: ['paths'] },
-  forge: { runtime: ['paths'] },
+  forge: { runtime: ['paths', 'provider-contract'] },
   providers: { runtime: ['paths', 'provider-contract'] },
   workflows: {
     runtime: ['forge', 'git', 'paths', 'plugin-manifest', 'provider-contract', 'script-api'],
@@ -79,6 +55,7 @@ export const PACKAGE_LAYERING: Layering = {
   core: {
     runtime: [
       'chat-contract',
+      'forge',
       'git',
       'isolation',
       'paths',
@@ -96,6 +73,7 @@ export const PACKAGE_LAYERING: Layering = {
       'git',
       'isolation',
       'paths',
+      'provider-contract',
       'providers',
       'workflows',
     ],
@@ -130,7 +108,7 @@ export const PACKAGE_LAYERING: Layering = {
     ],
   },
   web: { runtime: [] },
-  'docs-web': { runtime: ['plugin-manifest'] },
+  'docs-web': { runtime: ['paths', 'plugin-manifest'] },
 };
 
 function normalizePath(path: string): string {

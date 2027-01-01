@@ -112,6 +112,7 @@ beforeEach(async () => {
       webAdapter: {} as never,
       drainQueuedStarts: async () => ({ hostIds: [], refusedStarts: [], failures: [] }),
       triggerHostId: 'test-host',
+      drainedHostIds: ['test-host'],
       wakes: false,
       appVersion: 'test',
     })),
@@ -218,9 +219,10 @@ test('only allowlisted traffic resolves identity and dispatches through the conv
     operatorDeps,
     onRunStarted: expect.any(Function),
   });
-  // A run the message starts, by command or through the assistant, is recorded as started by it.
+  // A run the assistant starts for the message is recorded as started by it.
   const context = handleMessage.mock.calls[0]?.[3] as HandleMessageContext | undefined;
   context?.onRunStarted?.({
+    startId: null,
     receiptId: 'receipt-1',
     workflowName: 'build',
     status: 'admitted',
@@ -363,6 +365,23 @@ test('an attention wait answered by ref is authorized, records the surface and r
   expect(await waitOf(runId)).toMatchObject({
     answer: { decision: 'use-dev' },
     answeredVia: descriptor.id,
+  });
+});
+
+test("a select wait's Other choice is recorded with its text, and refused without", async () => {
+  const runId = await waiting({
+    ...select,
+    options: [...select.options, { id: 'other' }],
+    other: true,
+  });
+  const ref = `${runId}:w1`;
+  expect(await answer(ref, ['other'], 'starter', '')).toMatchObject({ status: 'refused' });
+  expect(await waitOf(runId)).not.toHaveProperty('answer');
+  expect(await answer(ref, ['other'], 'starter', 'Rebase first.')).toMatchObject({
+    status: 'done',
+  });
+  expect(await waitOf(runId)).toMatchObject({
+    answer: { decision: 'other', text: 'Rebase first.' },
   });
 });
 

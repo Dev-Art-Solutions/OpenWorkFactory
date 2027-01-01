@@ -2,11 +2,13 @@ import { existsSync, type Stats } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { execFileAsync, getDefaultRemote, isWorktreePath, toRepoPath } from '@archon/git';
-import { createLogger, getManagedSourcePath } from '@archon/paths';
+import { createLogger, getManagedSourcePath, type ProjectCheckoutIdentity } from '@archon/paths';
+import { managedCheckoutPath } from '@archon/paths/archon-paths';
+import { shellWord } from '@archon/paths/shell-word';
 import { loadRepoConfig } from '../config/config-loader';
+import { operatorDeclarations } from '../operations/operator-declarations';
 import { quoteCommandArg } from '../utils/command-args';
 import { isSameDefaultCwd, moveProjectRemedy } from '../utils/codebase-path';
-import { PublicMessageError, type PublicMessageOptions } from '../utils/public-message';
 import type { Codebase } from '../schemas/codebase';
 import {
   remoteIdentity,
@@ -17,8 +19,8 @@ import {
   type RemoteAliases,
 } from './project-registration-identity';
 
-export class ProjectRegistrationError extends PublicMessageError {
-  constructor(message: string, options?: PublicMessageOptions) {
+export class ProjectRegistrationError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'ProjectRegistrationError';
   }
@@ -78,9 +80,6 @@ export async function expandRegistrationUrl(
   return stdout.trim();
 }
 
-const OWNERSHIP_UNVERIFIED_PUBLIC =
-  "Archon cannot verify that this project's checkout belongs to this repository.";
-
 /** The repair a refusal over a saved checkout offers when it does not know the project. */
 const RESTORE_OR_MOVE = `Restore its original checkout, or set its path explicitly: ${moveProjectRemedy()}.`;
 
@@ -109,7 +108,7 @@ export async function assertCheckoutRemote(
   } catch (error) {
     throw new ProjectRegistrationError(
       `Cannot verify checkout ownership at ${path}. ${RESTORE_OR_MOVE}`,
-      { cause: error, publicMessage: OWNERSHIP_UNVERIFIED_PUBLIC }
+      { cause: error }
     );
   }
 }
@@ -162,6 +161,28 @@ export async function foreignRepo(
 }
 
 /**
+ * Whether the checkout at `cwd` has moved from the repository `former` to `current`, both as
+ * `<host>/<path>`: a remote points at `current` and none at `former` any more, or both name one
+ * repository. A rename that was interrupted keeps a remote at the old address, and a checkout
+ * with remotes for both works for both, so neither has moved. Throws when Git cannot read the
+ * checkout's remotes.
+ */
+export async function checkoutMovedFrom(
+  cwd: string,
+  former: string,
+  current: string,
+  remoteAliases: RemoteAliases
+): Promise<boolean> {
+  const [from, to] = [`https://${former}`, `https://${current}`];
+  if (!(await checkoutHasRemote(cwd, to, remoteAliases))) return false;
+  if (!(await checkoutHasRemote(cwd, from, remoteAliases))) return true;
+  return (
+    (await remoteIdentity(from, remoteAliases, cwd)) ===
+    (await remoteIdentity(to, remoteAliases, cwd))
+  );
+}
+
+/**
  * Verify a project's saved checkout with {@link assertCheckoutRemote}. A path
  * confirmed missing has nothing to verify, nor has the empty managed source/
  * that project setup creates before the first clone (or a failed clone leaves
@@ -182,7 +203,7 @@ export async function assertSavedCheckoutRemote(
   } catch (error) {
     throw new ProjectRegistrationError(
       `Cannot verify checkout ownership at ${path}. ${RESTORE_OR_MOVE}`,
-      { cause: error, publicMessage: OWNERSHIP_UNVERIFIED_PUBLIC }
+      { cause: error }
     );
   }
   if (state === 'present')
@@ -230,16 +251,17 @@ async function inspectPath(path: string): Promise<Stats | null> {
  * differs from the saved one.
  */
 export async function resolveSavedCheckout(
-  project: Pick<Codebase, 'kind' | 'name' | 'default_cwd' | 'storage_key'>,
+  project: ProjectCheckoutIdentity,
   remoteUrl: string,
   remoteAliases: RemoteAliases
 ): Promise<string> {
+  const managedCheckout = managedCheckoutPath(project);
+  if (managedCheckout !== null) {
+    await assertSavedCheckoutRemote(managedCheckout, remoteUrl, managedCheckout, remoteAliases);
+    return managedCheckout;
+  }
   const managedSource = getManagedSourcePath(project);
   const saved = project.default_cwd;
-  if (managedSource !== null && resolve(saved) === resolve(managedSource)) {
-    await assertSavedCheckoutRemote(saved, remoteUrl, managedSource, remoteAliases);
-    return resolve(saved);
-  }
   const stale =
     (await isWorktreePath(saved)) ||
     (/[\\/]worktrees[\\/]/.test(saved) && !existsSync(join(saved, '.git')));
@@ -250,11 +272,7 @@ export async function resolveSavedCheckout(
   if (!managedSource) {
     throw new ProjectRegistrationError(
       `Cannot safely repair checkout for project "${project.name}" at ${saved}. ` +
-        `Restore its original checkout, or set its path explicitly: ${moveProjectRemedy(project.name)}.`,
-      {
-        publicMessage:
-          "This project's saved checkout is out of date, and Archon has no managed checkout to replace it with.",
-      }
+        `Restore its original checkout, or set its path explicitly: ${moveProjectRemedy(project.name)}.`
     );
   }
   await assertSavedCheckoutRemote(managedSource, remoteUrl, managedSource, remoteAliases);
@@ -356,6 +374,47 @@ export async function findRemoteOwner<T extends RemoteOwnerCandidate>(
   return remoteIdentityOwner(registered, identity, remoteAliases, known);
 }
 
+/** Orders projects that share a remote, its owner first: the oldest row. */
+function compareRemoteClaims(
+  a: Pick<Codebase, 'created_at'>,
+  b: Pick<Codebase, 'created_at'>
+): number {
+  return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+}
+
+/**
+ * The registered projects of each remote identity, its owner first. Everything that picks one
+ * project for a remote reads this. A project without an identity owns no remote.
+ */
+function claimsByRemote<T extends RemoteOwnerCandidate>(
+  registered: readonly T[],
+  identities: RemoteIdentities
+): ReadonlyMap<string, readonly T[]> {
+  const claims = new Map<string, T[]>();
+  for (const project of [...registered].sort(compareRemoteClaims)) {
+    const identity = identities.get(identityKey(project));
+    if (!identity) continue;
+    const sharing = claims.get(identity);
+    if (sharing) sharing.push(project);
+    else claims.set(identity, [project]);
+  }
+  return claims;
+}
+
+/**
+ * The project that owns the remote of each registered project, by project ID, for the projects
+ * where that is another one. `identities` are theirs, from {@link readRemoteIdentities}.
+ */
+export function remoteOwners<T extends RemoteOwnerCandidate>(
+  registered: readonly T[],
+  identities: RemoteIdentities
+): ReadonlyMap<string, T> {
+  const owners = new Map<string, T>();
+  for (const [owner, ...others] of claimsByRemote(registered, identities).values())
+    for (const other of others) owners.set(other.id, owner);
+  return owners;
+}
+
 async function remoteIdentityOwner<T extends RemoteOwnerCandidate>(
   registered: readonly T[],
   identity: string,
@@ -364,8 +423,7 @@ async function remoteIdentityOwner<T extends RemoteOwnerCandidate>(
   read?: RemoteIdentityReader
 ): Promise<T | null> {
   const identities = await readRemoteIdentities(registered, remoteAliases, known, read);
-  const owners = registered.filter(project => identities.get(identityKey(project)) === identity);
-  owners.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const owners = claimsByRemote(registered, identities).get(identity) ?? [];
   if (owners.length > 1) {
     createLogger('registration.remote').warn(
       { owners: owners.map(project => ({ name: project.name, path: project.default_cwd })) },
@@ -388,16 +446,17 @@ export function remoteOwnedError(
   registeredPath: string,
   missing: boolean
 ): ProjectRegistrationError {
-  const name = quoteCommandArg(owner.name);
   if (missing) {
+    const remove = operatorDeclarations.projectRemove;
     return new ProjectRegistrationError(
-      // Each command stands on its own line so it pastes without sentence punctuation.
+      // The removal command stands on its own line so it pastes without sentence punctuation.
       `Project "${owner.name}" is registered at ${owner.default_cwd}, which cannot be found.\n` +
         'If it is on a volume that is not mounted, mount it and retry.\n' +
         `If this checkout is that project moved, move it here with ${moveProjectRemedy(owner.name, registeredPath)}.\n` +
         'If it is a different project (for example the upstream of a fork), remove the ' +
-        'registration and register again:\n' +
-        `  /remove-project ${name}\n` +
+        `registration with ${remove.name} with project ${quoteCommandArg(owner.name)}, ` +
+        'then register again. On the CLI:\n' +
+        `  archon ${remove.cli.command.join(' ')} --project ${shellWord(owner.name)}\n` +
         'A CLI install that uses the file store can do neither: restore a checkout of ' +
         `that project at ${owner.default_cwd} instead.`
     );

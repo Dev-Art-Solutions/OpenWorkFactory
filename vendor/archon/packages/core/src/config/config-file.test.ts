@@ -1,7 +1,8 @@
 // @archon-test-isolated
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { join } from 'path';
-import { clearRegistry } from '@archon/providers';
+import { clearRegistry, getRegistration, registerProvider } from '@archon/providers';
+import { descriptor as piDescriptor } from '@archon/providers/pi/descriptor';
 import { registerBuiltinProviders, registerCommunityProviders } from '@archon/providers/in-process';
 import { clearLoggedConfigWarnings, validateConfigMapping } from './config-file';
 import { loadConfig, loadGlobalConfig, loadRepoConfig } from './config-loader';
@@ -9,7 +10,15 @@ import { InvalidConfigError } from './config-validation';
 import { ConcurrencyConfigError, loadResourceCapacities, loadRunLimit } from './concurrency-config';
 import { loadProviderConcurrencyCaps } from './provider-concurrency';
 import { loadStoreKindSetting, loadStoreSelection } from './store-selection';
-import { archonHome, mockFsReadFile, mockLogger, useConfigTestEnv } from './test-harness';
+import {
+  archonHome,
+  matrixPolicy,
+  mockFsReadFile,
+  mockLogger,
+  useConfigTestEnv,
+} from './test-harness';
+import { setPlatformPolicies } from '../platforms/registry';
+import { processProviderRegistration } from '../providers/process-registration';
 
 /** The file text the mocked fs returns: `global` for ~/.archon/config.yaml, `repo` otherwise. */
 function files(global: string, repo = ''): void {
@@ -32,30 +41,6 @@ describe('config file schema', () => {
     mockLogger.warn.mockClear();
   });
 
-  test.each([
-    ['a schema refusal', 'workflows:\n  toolCallAttentionMs: x\n', 'workflows.toolCallAttentionMs'],
-    ['a retired setting', 'workflows:\n  quotaMaxAttempts: 2\n', 'workflows.quotaMaxAttempts'],
-    ['a provider default', 'assistants:\n  claude:\n    effort: 7\n', 'assistants.claude.effort'],
-    ['invalid YAML', 'assistant: "codex\n', 'is not valid YAML'],
-    ['a list at the top', '- a\n', 'is not a map of settings'],
-  ])(
-    "%s is public for the repository's file, without its path, and never for the operator's",
-    async (_problem, yaml, reason) => {
-      files(yaml, yaml);
-      const repo = (await loadRepoConfig('/srv/repo').catch(err => err)) as InvalidConfigError;
-      expect(repo.message).toContain(join('/srv/repo', '.archon', 'config.yaml'));
-      expect(repo.publicMessage).toContain("'.archon/config.yaml'");
-      expect(repo.publicMessage).toContain(reason);
-      expect(repo.publicMessage).toMatch(/[^.]\.$/);
-      expect(repo.publicMessage).not.toContain('srv');
-      expect(repo.summary).not.toContain('config.yaml');
-
-      const global = (await loadGlobalConfig(true).catch(err => err)) as InvalidConfigError;
-      expect(global.message).toContain(reason);
-      expect(global.publicMessage).toBeUndefined();
-    }
-  );
-
   test('an unknown key loads, with a warning naming it, logged once per process', async () => {
     files('unknownTopLevelKey: 1\nconcurrency:\n  maxConversationz: 3\n');
     await loadGlobalConfig(true);
@@ -67,6 +52,16 @@ describe('config file schema', () => {
     files('commands:\n  folder: cmds\n', 'streaming:\n  slack: batch\n');
     await loadConfig('/repo');
     expect(warnedKeys()).toEqual(expect.arrayContaining(['commands', 'streaming']));
+  });
+
+  test('a streaming entry for a platform without the setting is dropped and named; others stay', async () => {
+    setPlatformPolicies([matrixPolicy, { id: 'batch-only', workspaceRetention: 'age-based' }]);
+    files('streaming:\n  batch-only: stream\n  matrix-chat: batch\n  not-installed: stream\n');
+    expect((await loadConfig()).streaming).toEqual({
+      'matrix-chat': 'batch',
+      'not-installed': 'stream',
+    });
+    expect(warnedKeys()).toEqual(['streaming.batch-only']);
   });
 
   test('settings for a provider that is not installed are not unknown', async () => {
@@ -182,7 +177,6 @@ describe('config file schema', () => {
 
   test.each([
     ['repo', 'commands:\n  folder: 3\n', 'commands.folder', 'repo'],
-    ['repo', 'commands:\n  autoLoad: "yes"\n', 'commands.autoLoad', 'repo'],
     ['repo', 'defaults:\n  loadDefaultCommands: "no"\n', 'defaults.loadDefaultCommands', 'repo'],
     ['repo', 'container:\n  enabled: "yes"\n', 'container.enabled', 'repo'],
     ['repo', 'container:\n  image: 3\n', 'container.image', 'repo'],
@@ -299,7 +293,7 @@ describe('config file schema', () => {
   });
 
   test('a repository process-scoped setting is refused for its scope before its value is checked', async () => {
-    files('', 'assistants:\n  pi:\n    maxConcurrent: not-a-number\n');
+    files('', 'assistants:\n  pi:\n    env: not-a-map\n');
     await expect(loadRepoConfig('/repo')).rejects.toThrow('~/.archon/config.yaml');
   });
 
@@ -375,7 +369,35 @@ describe('config file schema', () => {
     await expect(loadStoreKindSetting()).resolves.toBe('database');
   });
 
-  describe('with Pi not registered', () => {
+  test("an unregistered provider's settings load untouched", async () => {
+    clearRegistry();
+    try {
+      files('assistants:\n  pi:\n    model: some-model\n    futureSetting: 1\n');
+      await expect(loadProviderConcurrencyCaps()).resolves.toEqual(new Map());
+    } finally {
+      registerBuiltinProviders();
+      registerCommunityProviders();
+    }
+  });
+
+  describe('the removed Pi cap', () => {
+    const refusal =
+      'Invalid assistants config: assistants.pi.maxConcurrent has been removed. ' +
+      'Set concurrency.providers.pi in ~/.archon/config.yaml instead, and delete this line.';
+    const inFile = (path: string): string =>
+      refusal.replace('Invalid assistants config:', `Invalid assistants config in '${path}':`);
+
+    /** The Pi plugin as 0.21 shipped it: its own install schema still accepts the key. */
+    function registerOlderPi(): void {
+      const older = structuredClone(piDescriptor);
+      const properties = older.config?.install.properties as Record<string, unknown>;
+      properties.maxConcurrent = { type: 'integer' };
+      registerProvider(processProviderRegistration(older, [process.execPath, 'pi.ts']));
+      expect(getRegistration('pi').parseConfig({ maxConcurrent: 2 }, 'install')).toEqual({
+        maxConcurrent: 2,
+      });
+    }
+
     beforeEach(() => clearRegistry());
     afterEach(() => {
       clearRegistry();
@@ -383,39 +405,38 @@ describe('config file schema', () => {
       registerCommunityProviders();
     });
 
-    const token = 'synthetic-secret-token-7f3a';
-
-    test.each([['"2"'], [`"${token}"`], [''], ['0']])(
-      'every reader of the whole global file refuses a Pi cap of %s',
-      async value => {
-        files(`assistants:\n  pi:\n    maxConcurrent: ${value}\n`);
-        for (const [read, errorType] of [
-          [() => loadGlobalConfig(true), InvalidConfigError],
-          [() => loadStoreSelection(), InvalidConfigError],
-          [() => loadProviderConcurrencyCaps(), ConcurrencyConfigError],
-        ] as const) {
+    test.each([
+      ['not registered', () => undefined],
+      ['registered', registerCommunityProviders],
+      ['registered from an older plugin', registerOlderPi],
+    ])('is refused with one text by every reader, with Pi %s', async (_case, register) => {
+      register();
+      for (const [value, rest] of [
+        ['2', ''],
+        ['0', ''],
+        ['', ''],
+        ['synthetic-secret-token-7f3a', ''],
+        ['2', 'concurrency:\n  providers:\n    pi: 5\n'],
+      ]) {
+        files(`assistants:\n  pi:\n    maxConcurrent: ${value}\n${rest}`);
+        const path = join(archonHome, 'config.yaml');
+        for (const read of [() => loadGlobalConfig(true), () => loadStoreSelection()]) {
           const error = await read().catch((caught: unknown) => caught);
-          expect(error).toBeInstanceOf(errorType);
-          const { message } = error as Error;
-          expect(message).toContain('assistants.pi.maxConcurrent');
-          // Admission also refuses a valid cap for an unregistered Pi; this is the value refusal.
-          expect(message).not.toContain('names no registered provider');
-          expect(message).not.toContain(token);
+          expect(error).toBeInstanceOf(InvalidConfigError);
+          expect((error as Error).message).toBe(inFile(path));
         }
+        const error = await loadProviderConcurrencyCaps().catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ConcurrencyConfigError);
+        expect((error as Error).message).toContain(path);
+        expect((error as Error).message).toContain(refusal);
+        expect((error as Error).message).not.toContain('synthetic-secret-token-7f3a');
       }
-    );
-
-    test('a valid Pi cap loads, and admission refuses it as naming no registered provider', async () => {
-      files('assistants:\n  pi:\n    maxConcurrent: 2\n');
-      await expect(loadGlobalConfig(true)).resolves.toBeDefined();
-      await expect(loadProviderConcurrencyCaps()).rejects.toThrow(
-        'assistants.pi.maxConcurrent: names no registered provider'
-      );
     });
 
-    test("an unregistered provider's other settings load untouched", async () => {
-      files('assistants:\n  pi:\n    model: some-model\n    futureSetting: 1\n');
-      await expect(loadProviderConcurrencyCaps()).resolves.toEqual(new Map());
+    test('is refused in a repository file with the same text', async () => {
+      files('', 'assistants:\n  pi:\n    maxConcurrent: 2\n');
+      const error = await loadRepoConfig('/repo').catch((caught: unknown) => caught);
+      expect((error as Error).message).toBe(inFile(join('/repo', '.archon', 'config.yaml')));
     });
   });
 });

@@ -1,3 +1,4 @@
+import { isoTime } from '@archon/provider-contract/iso-time';
 import { z } from 'zod';
 import {
   forgeSubjectRefSchema,
@@ -135,11 +136,13 @@ export const checksSettledEventSchema = z.object({
 });
 
 /**
- * The checks on the head of `branch` have settled: none is still pending, the checks the
+ * The checks that say what `branch` is have settled: none is still pending, the checks the
  * branch requires included, counting only the checks the branch's pushes ran. `revision` is
- * the head that was read, whatever commit it is. No forge sends this; a source builds it from
- * a read of the branch's head for a wait about the branch, so it is observed, never received.
- * Such a wait waits for green, so a source may deliver only a green head. It names no subject.
+ * the commit they ran on: the head that was read, or, for a wait that counts from a commit,
+ * the newest commit since that one whose checks decide, which may not be the head. No forge
+ * sends this; a source builds it from a read of the branch for a wait about it, so it is
+ * observed, never received. Such a wait waits for green, so a source may deliver only green.
+ * It names no subject.
  */
 export const branchChecksSettledEventSchema = z.object({
   kind: z.literal('branch.checks.settled'),
@@ -178,8 +181,8 @@ export const forgeEventEnvelopeSchema = z.object({
   sourceInstanceId: z.string().min(1),
   deliveryId: z.string().min(1).nullable(),
   contentDigest: z.string().min(1),
-  receivedAt: z.iso.datetime({ offset: true }),
-  occurredAt: z.iso.datetime({ offset: true }).nullable(),
+  receivedAt: isoTime({ offset: true }),
+  occurredAt: isoTime({ offset: true }).nullable(),
   sourceActor: sourceActorSchema.nullable().optional(),
   event: forgeEventSchema,
 });

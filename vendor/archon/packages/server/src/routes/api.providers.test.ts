@@ -5,6 +5,7 @@ import { clearRegistry, getRegistration, registerProvider } from '@archon/provid
 import { registerBuiltinProviders } from '@archon/providers/in-process';
 import type { ConversationLockManager } from '@archon/core';
 import type { WebAdapter } from '../adapters/web';
+import { validationErrorHook } from './openapi-defaults';
 import { makeIdleLockStats } from '../test/conversation-lock-fixtures';
 import {
   EFFORT_LADDER,
@@ -113,9 +114,13 @@ mock.module('@archon/workflows/defaults', () => ({
 }));
 
 mock.module('@archon/git', () => ({
+  RemoteUnreadableError: class RemoteUnreadableError extends Error {},
   unlockWorktreeCommand: mock(() => 'git worktree unlock'),
+  fetchBaseBranch: mock(async () => 'main'),
   fetchBranch: mock(async () => undefined),
   mergeBase: mock(async () => null),
+  commitOf: mock(async () => undefined),
+  isAncestor: mock(async () => false),
   removeSafeDirectory: mock(async () => undefined),
   removeWorktree: mock(async () => {}),
   toRepoPath: (p: string) => p,
@@ -175,9 +180,6 @@ mock.module('@archon/core/db/env-vars', () => ({
   setEnvVar: mock(async () => {}),
   deleteEnvVar: mock(async () => {}),
 }));
-mock.module('@archon/core/utils/commands', () => ({
-  findCommandFiles: mock(async () => []),
-}));
 // Read before mocking: a mock factory that spread the module would read the mock itself.
 const realProviderModels = await import('@archon/core/services/provider-models');
 const mockListProviderModels = mock(
@@ -209,7 +211,7 @@ import { providerListResponseSchema } from './schemas/provider.schemas';
 type Hono = InstanceType<typeof OpenAPIHono>;
 
 function makeApp(): Hono {
-  const app = new OpenAPIHono();
+  const app = new OpenAPIHono({ defaultHook: validationErrorHook });
   const mockWebAdapter = {
     emitSSE: mock(async () => {}),
     emitLockEvent: mock(async () => {}),
@@ -512,8 +514,11 @@ describe('GET /api/providers/{id}/models', () => {
   });
 });
 
+/** The effort schema's sentence, which `archon ai tier|alias set` refuses a wrong effort with too. */
+const WRONG_EFFORT = `effort: Invalid option: expected one of "minimal"|"low"|`;
+
 // ---------------------------------------------------------------------------
-// Tests: PATCH /api/config/tiers (ungated — solo-OK)
+// Tests: PATCH /api/config/tiers
 // ---------------------------------------------------------------------------
 
 describe('PATCH /api/config/tiers', () => {
@@ -543,12 +548,17 @@ describe('PATCH /api/config/tiers', () => {
   test('unknown provider → 400, no write', async () => {
     const res = await patch({ large: { provider: 'definitely-not-a-provider', model: 'x' } });
     expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error:
+        "tier 'large': Unknown provider: 'definitely-not-a-provider'. Available: claude, codex",
+    });
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
   });
 
   test('invalid effort for the provider → 400, no write (not silently dropped)', async () => {
     const res = await patch({ large: { provider: 'claude', model: 'opus', effort: 'extreme' } });
     expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain(WRONG_EFFORT);
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
   });
 
@@ -564,7 +574,9 @@ describe('PATCH /api/config/tiers', () => {
         large: { provider: 'no-effort', model: 'some-model', effort: 'high' },
       });
       expect(res.status).toBe(400);
-      expect(await res.text()).toContain("Provider 'no-effort' does not support effort");
+      expect(await res.json()).toEqual({
+        error: "Provider 'no-effort' does not support effort (tier 'large').",
+      });
       expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
     } finally {
       clearRegistry();
@@ -588,7 +600,7 @@ describe('PATCH /api/config/tiers', () => {
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
   });
 
-  test('is ungated — succeeds with no auth identity', async () => {
+  test('works with no identity on an install without login', async () => {
     // No X-Archon-User header, web auth disabled in the harness → still 200.
     const res = await patch({ medium: { provider: 'claude', model: 'sonnet' } });
     expect(res.status).toBe(200);
@@ -596,7 +608,7 @@ describe('PATCH /api/config/tiers', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Tests: PATCH /api/config/aliases (ungated — solo-OK; mirrors /tiers)
+// Tests: PATCH /api/config/aliases
 // ---------------------------------------------------------------------------
 
 describe('PATCH /api/config/aliases', () => {
@@ -661,13 +673,40 @@ describe('PATCH /api/config/aliases', () => {
   test('unknown provider → 400, no write', async () => {
     const res = await patch({ '@fast': { provider: 'definitely-not-a-provider', model: 'x' } });
     expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error:
+        "alias '@fast': Unknown provider: 'definitely-not-a-provider'. Available: claude, codex",
+    });
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
   });
 
   test('invalid effort for the provider → 400, no write', async () => {
     const res = await patch({ '@fast': { provider: 'claude', model: 'haiku', effort: 'extreme' } });
     expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain(WRONG_EFFORT);
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  test('effort for a provider without reasoning control → 400, no write', async () => {
+    const claude = getRegistration('claude');
+    registerProvider({
+      ...claude,
+      id: 'no-effort',
+      capabilities: { ...claude.capabilities, effortControl: false },
+    });
+    try {
+      const res = await patch({
+        '@fast': { provider: 'no-effort', model: 'some-model', effort: 'high' },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toContain(
+        "Provider 'no-effort' does not support effort (alias '@fast')."
+      );
+      expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
+    } finally {
+      clearRegistry();
+      registerBuiltinProviders();
+    }
   });
 
   test('null alias value unsets (passes null through)', async () => {
@@ -686,7 +725,7 @@ describe('PATCH /api/config/aliases', () => {
     expect(mockUpdateGlobalConfig).not.toHaveBeenCalled();
   });
 
-  test('is ungated — succeeds with no auth identity', async () => {
+  test('works with no identity on an install without login', async () => {
     const res = await patch({ '@fast': { provider: 'claude', model: 'haiku' } });
     expect(res.status).toBe(200);
   });

@@ -10,7 +10,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, truncateSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeTempTree } from '@archon/paths/test-utils';
-import { QUEUED_START, queueStart } from '../test-support/queued-start-fixture';
+import { QUEUED_START, queueStart, returnStart } from '../test-support/queued-start-fixture';
 import { queuedStartLines } from './queued-start-text';
 import { workflowLogsCommand } from './workflow-query';
 
@@ -158,6 +158,15 @@ describe('workflowLogsCommand', () => {
     expect(await workflowLogsCommand(host, QUEUED_START.request.id, false)).toBe(1);
     expect(stdoutText()).toBe('');
     expect(stderrText()).toContain(queuedStartLines(QUEUED_START).join('\n'));
+  });
+
+  it('says a start sent back to preparation waits, with nothing on stdout', async () => {
+    const { host } = returnStart(createTestWorkflowHost());
+
+    expect(await workflowLogsCommand(host, QUEUED_START.request.id, false)).toBe(1);
+    expect(stdoutText()).toBe('');
+    expect(stderrText()).toContain('waits to be prepared and has not started');
+    expect(stderrText()).toContain(`archon start inspect ${QUEUED_START.request.id}`);
   });
 
   it('follows a queued start into the transcript of the run it is admitted as', async () => {

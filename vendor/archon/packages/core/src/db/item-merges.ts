@@ -1,6 +1,7 @@
 /**
  * An item's merged fact (`remote_agent_item_merges`): one row per item, written once and
- * never updated. The engine stores what the caller reports and never parses `change`.
+ * never updated. The engine stores what the caller reports and never parses `change`. A report of
+ * the item's current change is also noted on that change (`noteChangeMerged`), first or not.
  */
 import {
   itemMergeSchema,
@@ -10,6 +11,7 @@ import {
   type ItemMergeReport,
 } from '@archon/workflows/schemas/item-merge';
 import { getDatabase, pool } from './connection';
+import { noteChangeMerged } from './item-changes';
 import type { TransactionQuery } from './resource-slots';
 import { toIsoTimestamp } from './timestamps';
 import { getLog } from './workflow-run-shared';
@@ -58,6 +60,12 @@ export function getItemMerge(itemId: string): Promise<ItemMerge | ItemMergeDegra
   return readMerge(pool.query, itemId);
 }
 
+/** The items whose merge row does not read, which hides nothing on them. */
+export async function listItemsWithUnreadableMerge(): Promise<string[]> {
+  const { rows } = await pool.query<MergeRow>('SELECT * FROM remote_agent_item_merges');
+  return rows.filter(row => 'type' in mergeRead(row)).map(row => row.item_id);
+}
+
 /** Null when the project has no item under the key: a merge never creates an item. */
 export async function recordItemMerge(input: ItemMergeReport): Promise<ItemMergeRecorded | null> {
   return getDatabase().withTransaction(async query => {
@@ -82,6 +90,7 @@ export async function recordItemMerge(input: ItemMergeReport): Promise<ItemMerge
         new Date().toISOString(),
       ]
     );
+    await noteChangeMerged(query, itemId, input.change);
     const merge = await readMerge(query, itemId);
     if (merge === null || 'type' in merge)
       throw new Error(`The merge of item '${input.key}' was written but does not read back`);

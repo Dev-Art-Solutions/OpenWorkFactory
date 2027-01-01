@@ -6,15 +6,11 @@ import { attentionWatchReader, type AttentionWatchLevel } from '@archon/workflow
 import type { AttentionStreamLine } from '@archon/workflows/attention-watch';
 import { resolveCodebaseForPath } from '@archon/core/services/codebase-checkout-resolver';
 import {
-  attentionProjectForCwd,
   projectRefForCodebase,
   operatorAttentionQueue,
   type RegisteredProjectRef,
 } from '@archon/core/operations/attention-queue';
-import {
-  type ProjectTargetRefusal,
-  resolveTargetProject,
-} from '@archon/core/operations/run-target';
+import { resolveTargetProject } from '@archon/core/operations/run-target';
 import {
   countAttentionQueue,
   countAttentionWaitStarts,
@@ -34,6 +30,7 @@ import { resolveMetricsWindow } from '@archon/workflows/metrics';
 import { countWorkflowNotices, listWorkflowNotices } from '@archon/workflows/workflow-notice';
 import { claimHolderText } from '@archon/workflows/schemas/attention-claim';
 import { writeJsonLine, writeStderr, writeStdout } from '../utils/stdout';
+import { onStdoutReaderGone } from '../utils/stdout-reader';
 import {
   describeHold,
   describeHoldScope,
@@ -46,9 +43,18 @@ import {
   attentionListBlocks,
   attentionStreamText,
   noticeText,
+  watchStartText,
 } from './workflow-attention-text';
-import { getLog, inheritedWorkflowCodebase, resolveRunIdArg } from './workflow-shared';
-import { OPERATION_REFUSAL_EXIT } from '../utils/workflow-exit-code';
+import {
+  getLog,
+  inheritedWorkflowCodebase,
+  resolveRunIdArg,
+  RunIdRefusedError,
+} from './workflow-shared';
+import { CommandRefused, refused } from '../utils/print-refusal';
+import { COMMAND_EXITS, type CommandExit, type PlainExit } from '../utils/exit-codes';
+import { attentionProject, scopedToCwdProject } from './cwd-project-scope';
+import { missingRunRefusal } from './run-target';
 
 export interface WorkflowAttentionOptions {
   json?: boolean;
@@ -96,26 +102,31 @@ export async function resolveAttentionRunId(
   return resolveRunIdArg(host, runId, undefined, 'pass-through', codebase?.id);
 }
 
-/** `--project` refused as the operations refuse it; `--json` prints the refusal and its code. */
-class AttentionProjectRefused extends Error {
-  constructor(readonly refusal: ProjectTargetRefusal) {
-    super(refusal.message);
-    this.name = 'AttentionProjectRefused';
-  }
-}
-
 async function requestedProject(host: CliReaders, spec: string): Promise<RegisteredProjectRef> {
   const resolved = await resolveTargetProject(host.records.codebases, spec);
-  if (!resolved.ok) throw new AttentionProjectRefused(resolved.refusal);
+  if (!resolved.ok)
+    throw refused('workflow attention', resolved.refusal, { beside: { action: 'attention' } });
   return resolved.project;
 }
 
-/** Chat scope takes precedence over the CLI's explicit or working-directory scope. */
+/** The scope of a read, and whether it is the install only because `cwd` is in no project. */
+interface ResolvedAttentionScope {
+  scope: AttentionQueueScope;
+  scopeFallback: boolean;
+}
+
+const SCOPE_FALLBACK_NOTE = '(not a registered project — showing the whole install)';
+
+/**
+ * Chat scope takes precedence over the CLI's explicit or working-directory scope. A working
+ * directory in no registered project reads the whole install, as `workflow runs` and
+ * `workflow status` do: its own empty list would read as nothing to do.
+ */
 export async function attentionScope(
   host: CliReaders,
   cwd: string,
   opts: Pick<WorkflowAttentionOptions, 'project' | 'all'>
-): Promise<AttentionQueueScope> {
+): Promise<ResolvedAttentionScope> {
   const inherited = await inheritedWorkflowCodebase(host, opts.all);
   if (inherited) {
     const project = projectRefForCodebase(inherited);
@@ -125,37 +136,52 @@ export async function attentionScope(
         throw new Error('--project cannot override the selected chat project.');
       }
     }
-    return { kind: 'project', project };
+    return { scope: { kind: 'project', project }, scopeFallback: false };
   }
-  if (opts.all) return { kind: 'all' };
-  const project =
-    opts.project === undefined
-      ? await attentionProjectForCwd(host.records.codebases, cwd)
-      : await requestedProject(host, opts.project);
-  return { kind: 'project', project };
+  if (opts.all) return { scope: { kind: 'all' }, scopeFallback: false };
+  const scoped: { project?: string } = { project: opts.project };
+  const { project } = await scopedToCwdProject(host, cwd, scoped, attentionProject);
+  if (project === undefined) return { scope: { kind: 'all' }, scopeFallback: true };
+  return {
+    scope: { kind: 'project', project: await requestedProject(host, project) },
+    scopeFallback: false,
+  };
 }
+
+/** How long a stopped watch waits for the read in flight. */
+const WATCH_STOP_LIMIT_MS = 5000;
 
 /**
  * `workflow attention --watch`: stream the queue until a signal or a closed stdout. By
  * default it writes only the lines someone has to act on; `--notices` adds what happened
  * to work nobody has to act on; `--protocol` writes every line, for a program that keeps
- * an open set (`attentionWatchReader`). Every JSON line carries its `needs`. Exit 0 on a
- * signal or closed stdout, 1 on other output failures, and 4 on an `error` line: the
- * stream's cursor (from `--after`, or the tail's own position) is not one this install's
- * store can read, so the fix is to rerun without it. Read-only: stopping the stream
- * affects no run.
+ * an open set (`attentionWatchReader`). In text each is one line that starts with its `needs`,
+ * which every JSON line carries too. Exit 0 on a signal or closed stdout, 1 on other output
+ * failures, and 4 on an `error` line: the stream's cursor (from `--after`, or the tail's own
+ * position) is not one this install's store can read, so the fix is to rerun without it.
+ * Read-only: stopping the stream affects no run.
  */
 export async function workflowAttentionWatch(
   host: CliReaders,
   cwd: string,
   opts: WorkflowAttentionOptions,
   labels: AttentionQueueRequest['labels']
-): Promise<number> {
-  const scope = await attentionScope(host, cwd, opts);
-  let stop!: () => void;
+): Promise<CommandExit<'workflow attention'>> {
+  const { scope, scopeFallback } = await attentionScope(host, cwd, opts);
+  // On stderr in every form, since stdout is the stream and a quiet one may never write a line.
+  if (scopeFallback) await writeStderr(`${SCOPE_FALLBACK_NOTE}\n`);
+  let exitCode: CommandExit<'workflow attention'> = 0;
+  let stopLimit: ReturnType<typeof setTimeout> | undefined;
+  let resolveStopped!: () => void;
   const stopped = new Promise<void>(resolve => {
-    stop = resolve;
+    resolveStopped = resolve;
   });
+  const stop = (): void => {
+    // A read that never returns would hold the start, the close and the database's own close.
+    // The watch only reads, so ending the process in the middle of one loses nothing.
+    stopLimit ??= setTimeout(() => process.exit(exitCode), WATCH_STOP_LIMIT_MS);
+    resolveStopped();
+  };
   const level: AttentionWatchLevel = opts.protocol
     ? 'protocol'
     : opts.notices
@@ -164,22 +190,23 @@ export async function workflowAttentionWatch(
   const read = attentionWatchReader(level, { resumed: opts.after !== undefined });
   const write = (unclassified: AttentionStreamLine): Promise<void> => {
     const line = read(unclassified);
-    // A person starting a watch below the protocol is told it runs, off the stream itself.
-    if (!opts.protocol && !opts.json && unclassified.type === 'ready')
-      return writeStderr(`${attentionStreamText(unclassified, scope).join('\n')}\n`);
-    if (line === undefined) return Promise.resolve();
+    if (line === undefined)
+      // Whoever starts a text watch below the protocol is told it runs, off the stream itself.
+      return unclassified.type === 'ready' && !opts.json
+        ? writeStderr(`${watchStartText(scope)}\n`)
+        : Promise.resolve();
     if (opts.json) return writeStdout(`${JSON.stringify(line)}\n`);
     if (line.type === 'error')
       return writeStderr(
         'The stream cursor is not one this install can read. Rerun without --after: the stream starts from the open set.\n'
       );
-    const text = attentionStreamText(line, scope);
-    return text.length === 0 ? Promise.resolve() : writeStdout(`${text.join('\n')}\n`);
+    if (line.type === 'ready') return writeStdout(`${watchStartText(scope)}\n`);
+    const text = attentionStreamText(line);
+    return text === undefined ? Promise.resolve() : writeStdout(`${text}\n`);
   };
-  let exitCode = 0;
   const listener = async (line: AttentionStreamLine): Promise<void> => {
     if (line.type === 'error') {
-      exitCode = 4;
+      exitCode = COMMAND_EXITS['workflow attention'].unreadableCursor.code;
       stop();
     }
     try {
@@ -200,6 +227,7 @@ export async function workflowAttentionWatch(
   // A failed write also emits on the stream itself, after the write's own rejection that the
   // listener handles; unheard, that event ends the process as an uncaught error.
   process.stdout.on('error', stop);
+  const stopReaderCheck = onStdoutReaderGone(stop);
   try {
     let watch: AttentionWatch;
     try {
@@ -217,6 +245,8 @@ export async function workflowAttentionWatch(
     await watch.close();
     return exitCode;
   } finally {
+    clearTimeout(stopLimit);
+    stopReaderCheck();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     process.stdout.off('error', stop);
@@ -263,7 +293,7 @@ export async function workflowAttentionCommand(
   cwd: string,
   runId: string | undefined,
   opts: WorkflowAttentionOptions
-): Promise<number> {
+): Promise<CommandExit<'workflow attention'>> {
   let plan: AttentionPlan;
   try {
     plan = planAttentionOptions(runId, opts);
@@ -277,16 +307,18 @@ export async function workflowAttentionCommand(
     if (plan.kind === 'run')
       return await attentionRunCommand(host, cwd, source, plan.runId, opts.json);
 
-    const scope = await attentionScope(host, cwd, opts);
+    const scoped = await attentionScope(host, cwd, opts);
+    const { scope } = scoped;
+    if (scoped.scopeFallback && !opts.json) console.log(SCOPE_FALLBACK_NOTE);
     if (opts.notices && plan.since !== undefined)
-      return await noticesCommand(host, scope, plan.labels, plan.countBy, plan.since, opts.json);
+      return await noticesCommand(host, scoped, plan.labels, plan.countBy, plan.since, opts.json);
     if (plan.since !== undefined && plan.countBy !== undefined) {
       return await renderAttentionCounts(
         await countAttentionWaitStarts(
           { store: host.deps.store },
           { scope, labels: plan.labels, countBy: plan.countBy, since: plan.since }
         ),
-        scope,
+        scoped,
         opts.json,
         [],
         'No attention waits opened in that window.'
@@ -300,13 +332,13 @@ export async function workflowAttentionCommand(
     if (plan.countBy !== undefined)
       return await renderAttentionCounts(
         countAttentionQueue(items, { scope, labels: plan.labels, countBy: plan.countBy }),
-        scope,
+        scoped,
         opts.json,
         degraded
       );
     return await renderAttentionItems(
       items,
-      scope,
+      scoped,
       opts.json,
       degraded,
       scopedHolds(await host.deps.store.listHolds(), scope)
@@ -338,17 +370,18 @@ function rejectFlagsWithoutTheirMode(opts: WorkflowAttentionOptions): void {
  */
 async function noticesCommand(
   host: CliReaders,
-  scope: AttentionQueueScope,
+  scoped: ResolvedAttentionScope,
   labels: AttentionQueueItem['labels'],
   countBy: ReturnType<typeof parseAttentionQueueRequest>['countBy'],
   since: Date,
   json: boolean | undefined
-): Promise<number> {
+): Promise<PlainExit> {
+  const { scope } = scoped;
   const source = { store: host.deps.store };
   if (countBy !== undefined) {
     return await renderAttentionCounts(
       await countWorkflowNotices(source, { scope, labels, since, countBy }),
-      scope,
+      scoped,
       json,
       [],
       'No notices in that window.'
@@ -359,7 +392,7 @@ async function noticesCommand(
     await writeJsonLine({
       ok: true,
       action: 'attention',
-      scope,
+      ...scoped,
       since: since.toISOString(),
       notices,
     });
@@ -395,13 +428,16 @@ async function attentionRunCommand(
   source: AttentionQueueSource,
   runId: string,
   json: boolean | undefined
-): Promise<number> {
+): Promise<PlainExit> {
   const resolvedId = await resolveAttentionRunId(host, runId, cwd);
   const item = await readAttentionQueueItem(source, resolvedId);
   if (item === undefined) {
-    if (json) await writeJsonLine({ ok: false, runId, action: 'attention', error: 'not_found' });
-    else console.log(`Workflow run not found: ${runId}`);
-    return 1;
+    const refusal = missingRunRefusal(runId, {});
+    throw refused('workflow attention', refusal, {
+      beside: { runId, action: 'attention' },
+      text: refusal.message,
+      to: 'stdout',
+    });
   }
   if (json) await writeJsonLine({ ok: true, action: 'attention', runId: resolvedId, item });
   else if (item === null) console.log(`Run ${resolvedId} needs no attention now.`);
@@ -419,16 +455,16 @@ function printAttentionDegraded(reports: readonly AttentionDegraded[]): void {
 
 async function renderAttentionCounts(
   counts: AttentionQueueCounts,
-  scope: AttentionQueueScope,
+  scoped: ResolvedAttentionScope,
   json: boolean | undefined,
   degraded: AttentionDegraded[],
   none = 'Nothing needs attention.'
-): Promise<number> {
+): Promise<PlainExit> {
   if (json) {
     await writeJsonLine({
       ok: true,
       action: 'attention',
-      scope,
+      ...scoped,
       counts,
       ...(degraded.length === 0 ? {} : { degraded }),
     });
@@ -495,16 +531,16 @@ function scopedHolds(holds: Holds, scope: AttentionQueueScope): Holds {
 
 async function renderAttentionItems(
   selected: AttentionQueueItem[],
-  scope: AttentionQueueScope,
+  scoped: ResolvedAttentionScope,
   json: boolean | undefined,
   degraded: AttentionDegraded[],
   holds: Holds
-): Promise<number> {
+): Promise<PlainExit> {
   if (json) {
     await writeJsonLine({
       ok: true,
       action: 'attention',
-      scope,
+      ...scoped,
       items: selected,
       holds: holds.holds,
       allows: holds.allows,
@@ -518,6 +554,7 @@ async function renderAttentionItems(
     console.log(
       `Allowed: ${describeHoldScope(allow.target)} through ${describeHold(allow.excepts)}`
     );
+  const { scope } = scoped;
   const where = scope.kind === 'all' ? 'this install' : `project ${scope.project.name}`;
   if (selected.length === 0) {
     console.log(
@@ -539,7 +576,7 @@ async function renderAttentionItems(
 async function writeAttentionFailureJson(
   runId: string | undefined,
   message: string
-): Promise<number> {
+): Promise<PlainExit> {
   await writeJsonLine({
     ok: false,
     ...(runId ? { runId } : {}),
@@ -553,7 +590,7 @@ async function attentionOptionFailure(
   error: unknown,
   runId: string | undefined,
   json: boolean | undefined
-): Promise<number> {
+): Promise<PlainExit> {
   if (!json) throw error;
   return writeAttentionFailureJson(runId, (error as Error).message);
 }
@@ -562,14 +599,13 @@ async function attentionCommandFailure(
   error: unknown,
   runId: string | undefined,
   json: boolean | undefined
-): Promise<number> {
-  if (error instanceof AttentionProjectRefused) {
-    const { refusal } = error;
-    if (json)
-      await writeJsonLine({ ok: false, action: 'attention', error: refusal.message, refusal });
-    else console.error(`Error: ${refusal.message}`);
-    return OPERATION_REFUSAL_EXIT;
-  }
+): Promise<PlainExit> {
+  if (error instanceof CommandRefused) throw error;
+  if (error instanceof RunIdRefusedError)
+    throw refused('workflow attention', error.refusal, {
+      beside: { runId, action: 'attention' },
+      text: `Error: Failed to read the attention queue: ${error.message}`,
+    });
   const err = error as Error;
   getLog().error({ err, runId }, 'cli.workflow_attention_failed');
   if (!json) throw new Error(`Failed to read the attention queue: ${err.message}`, { cause: err });

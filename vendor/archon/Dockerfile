@@ -3,7 +3,15 @@
 # Multi-stage build: workspace layout → deps → image plugins + web build → production image
 # =============================================================================
 
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
+
+# The packages whose source and dependencies the production image leaves out:
+#   docs-web   - static site deployed separately (.github/workflows/deploy-docs.yml);
+#                the production image copies its content alone, for `archon docs`
+#   web        - ships only as the pre-built dist from the web-build stage
+#   chat-slack - ships as a verified release binary in image-plugins;
+#                the server never imports its source
+ARG UNSHIPPED_PACKAGES="docs-web web chat-slack"
 
 # ---------------------------------------------------------------------------
 # Workspace layout, derived from packages/ so a new package needs no edit here
@@ -15,16 +23,13 @@ WORKDIR /app
 COPY packages/ ./packages/
 RUN find packages -mindepth 2 -maxdepth 2 ! -name package.json -exec rm -r {} +
 
-# Package source for the production image. Each exclusion is deliberate; rm
-# without -f fails the build if an excluded package is renamed or removed.
-#   docs-web   - static site deployed separately (.github/workflows/deploy-docs.yml)
-#   web        - ships only as the pre-built dist from the web-build stage
-#   chat-slack - ships as a verified release binary in image-plugins;
-#                the server never imports its source
+# Package source for the production image. rm without -f fails the build if an
+# unshipped package is renamed or removed.
 FROM oven/bun:${BUN_VERSION}-slim AS sources
+ARG UNSHIPPED_PACKAGES
 WORKDIR /app
 COPY packages/ ./packages/
-RUN rm -r packages/docs-web packages/web packages/chat-slack
+RUN cd packages && rm -r $UNSHIPPED_PACKAGES
 
 # ---------------------------------------------------------------------------
 # Stage 1: Install dependencies
@@ -52,10 +57,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && rm -rf /var/lib/apt/lists/*
 COPY --from=sources /app/packages/ ./packages/
 COPY scripts/prepare-docker-plugins.ts ./scripts/
-ARG SLACK_PLUGIN_TAG=v0.12.1
-ARG SLACK_PLUGIN_COMMIT=5f2b4841aaca38180c0abbd32bc6345593292019
-RUN SLACK_PLUGIN_TAG="$SLACK_PLUGIN_TAG" SLACK_PLUGIN_COMMIT="$SLACK_PLUGIN_COMMIT" \
-    bun run scripts/prepare-docker-plugins.ts
+# Empty takes the plugin of the release this source belongs to. publish.yml names the tag it
+# publishes, so a published image never carries another release's plugin.
+ARG SLACK_PLUGIN_TAG=
+RUN SLACK_PLUGIN_TAG="$SLACK_PLUGIN_TAG" bun run scripts/prepare-docker-plugins.ts
 
 # ---------------------------------------------------------------------------
 # Stage 2: Build web UI (Vite + React)
@@ -73,7 +78,7 @@ RUN bun run build:web && \
 # ---------------------------------------------------------------------------
 # Stage 3: Production image
 # ---------------------------------------------------------------------------
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
 FROM oven/bun:${BUN_VERSION}-slim AS production
 
 # OCI Labels for GHCR
@@ -94,6 +99,8 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     gnupg \
     gosu \
+    # PID 1: reaps the orphans of cancelled runs, which would stay zombies otherwise
+    tini \
     postgresql-client \
     # ripgrep + jq: expected by Claude Code / Codex agents (rg is their default
     # code-search tool; jq powers JSON handling in bash workflow nodes) — see #1836
@@ -168,15 +175,17 @@ COPY --chown=appuser:appuser package.json bun.lock ./
 # Every workspace manifest (see the deps stage)
 COPY --from=manifests --chown=appuser:appuser /app/packages/ ./packages/
 
-# Install production dependencies only (--ignore-scripts skips husky prepare hook).
+# Install production dependencies only (--ignore-scripts skips husky prepare hook), and
+# none that only an unshipped package needs.
 # Cache goes to /tmp and is removed in the same layer: not baked into the image,
 # not copied into the /home/appuser volume on first run.
+ARG UNSHIPPED_PACKAGES
 RUN HOME=/home/appuser BUN_INSTALL_CACHE_DIR=/tmp/bun-install-cache \
       bun install --frozen-lockfile --production --ignore-scripts --linker=hoisted \
+        $(printf -- '--filter=!./packages/%s ' $UNSHIPPED_PACKAGES) \
     && rm -rf /tmp/bun-install-cache
 
 # Copy application source (Bun runs TypeScript directly, no compile step needed).
-# The sources stage lists the packages left out.
 COPY --from=sources --chown=appuser:appuser /app/packages/ ./packages/
 
 COPY --from=image-plugins /opt/archon/image-plugins/ /opt/archon/image-plugins/
@@ -188,6 +197,8 @@ COPY --from=web-build --chown=appuser:appuser /app/packages/web/dist/ ./packages
 # Copy config, migrations, and bundled defaults
 COPY --chown=appuser:appuser .archon/ ./.archon/
 COPY --chown=appuser:appuser migrations/ ./migrations/
+# packages/cli/src/docs/bundled-docs.ts reads the docs pages `archon docs` serves
+COPY --chown=appuser:appuser packages/docs-web/src/content/ ./packages/docs-web/src/content/
 # packages/cli/src/bundled-skill.ts imports the archon-cli skill files as text
 COPY --chown=appuser:appuser .claude/skills/archon-cli/ ./.claude/skills/archon-cli/
 COPY --chown=appuser:appuser tsconfig*.json ./
@@ -214,4 +225,4 @@ RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
 # Default port (matches .env.example PORT=3000)
 EXPOSE 3000
 
-ENTRYPOINT ["docker-entrypoint.sh"]
+ENTRYPOINT ["tini", "--", "docker-entrypoint.sh"]

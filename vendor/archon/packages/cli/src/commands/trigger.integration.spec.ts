@@ -2,7 +2,7 @@
 /**
  * Which item and run a trigger start lands on, its refusals, inputs, de-duplication and
  * landing branch, against a real SQLite store. Every command runs in this process, and an
- * admitted start runs here as its `trigger execute` owner would; what needs a real process
+ * admitted start runs here as its `start execute` owner would; what needs a real process
  * is proved in trigger-process.integration.spec.ts.
  */
 import { describe, expect, test } from 'bun:test';
@@ -30,7 +30,9 @@ import {
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
 import { operatorOperationCommand } from './operator-operations';
 import { triggerCommand } from './trigger';
-import { workflowGetCommand, workflowRunsCommand } from './workflow';
+import { getRun } from '../test-support/get-run';
+import { workflowRunsCommand } from './workflow';
+import { workflowAttentionCommand } from './workflow-attention';
 
 registerTriggerScratch();
 
@@ -113,7 +115,7 @@ describe('trigger durable execution', () => {
     const metadata = JSON.parse(failed.metadata);
     expect(metadata.error).toContain('exit code 3');
     const shown = await inProcess(fixture.archonHome, host =>
-      workflowGetCommand(host, failed.id, false, false, fixture.projectRoot)
+      getRun(host, failed.id, { cwd: fixture.projectRoot })
     );
     expect(shown.stdout).toContain(metadata.error);
   }, 30_000);
@@ -259,7 +261,17 @@ describe('trigger durable execution', () => {
     ).toEqual(['item-1', 'item-1']);
     await inProcess(fixture.archonHome, async host => {
       expect((await execute(host, fixture.hostId, first)).success).toBe(true);
+    });
+    const drained = await inProcess(fixture.archonHome, async host => {
       expect(await drain(host, fixture.hostId)).toEqual([follow.id]);
+    });
+    // The drain names the run it started, by the id the item's runs list below.
+    expect(JSON.parse(drained.stdout)).toEqual({
+      hostId: fixture.hostId,
+      drained: true,
+      holds: [],
+      startedRuns: [{ runId: follow.id, hostId: fixture.hostId }],
+      refusedStarts: [],
     });
     expect(runs().map(run => run.status)).toEqual(['completed', 'completed']);
     expect(runs().map(run => run.id)).toContain(follow.id);
@@ -372,6 +384,16 @@ describe('trigger durable execution', () => {
     if (!inPlace) throw new Error('Expected the in-place member run to be refused');
     expect(JSON.parse(inPlace.metadata).error).toContain('would work in place');
     expect(readFileSync(out, 'utf8')).toBe('untouched');
+
+    // Attention says each refusal, the repair it names included.
+    const attention = await inProcess(fixture.archonHome, host =>
+      workflowAttentionCommand(host, fixture.projectRoot, undefined, { labels: [] })
+    );
+    for (const run of [failed, inPlace]) {
+      const { error, stop_reason } = JSON.parse(run.metadata);
+      expect(stop_reason).toEqual({ reason: 'launch_failed', preflight_refusal: true });
+      expect(attention.stdout).toContain(error);
+    }
   }, 60_000);
 
   test('a queued stage runs at its captured commit after the remote loses its landing branch, and is refused once its item lands elsewhere, read as its run-as user', async () => {
@@ -460,7 +482,7 @@ describe('trigger durable execution', () => {
           githubLogin: 'run-as',
           accessToken: 'run-as-token',
         });
-        await expect(drain(host, fixture.hostId)).rejects.toThrow();
+        expect(await drain(host, fixture.hostId)).toEqual([last.id]);
       } finally {
         for (const [key, value] of saved) {
           if (value === undefined) Reflect.deleteProperty(process.env, key);
@@ -471,8 +493,16 @@ describe('trigger durable execution', () => {
     expect(readFileSync(tokens, 'utf8').trim().split('\n')).toEqual(['run-as-token']);
     // The branch was readable, so what refuses the start is that its definitions came from
     // the old one.
-    expect(fixture.runs().find(run => run.id === last.id)?.status).toBe('failed');
+    const refused = fixture.runs().find(run => run.id === last.id);
+    if (refused?.status !== 'failed') throw new Error('Expected the last start to be refused');
     expect(readFileSync(out, 'utf8')).toBe('untouched');
+    const { error, stop_reason } = JSON.parse(refused.metadata);
+    expect(error).toContain("its base is now 'feat/other'");
+    expect(stop_reason).toEqual({ reason: 'launch_failed', preflight_refusal: true });
+    const attention = await inProcess(fixture.archonHome, host =>
+      workflowAttentionCommand(host, fixture.projectRoot, undefined, { labels: [] })
+    );
+    expect(attention.stdout).toContain(error);
   }, 60_000);
 
   // Which item wins is decided in-process (trigger.test.ts); these fires prove a mapped key
@@ -529,14 +559,20 @@ describe('trigger durable execution', () => {
         await run(requestId);
       const recorded = receipts();
 
-      // Refused before anything is recorded: a name given by both flags, and an assignment
-      // without '='.
+      // Refused before anything is recorded: a name given by both flags, an assignment
+      // without '=', and a name no workflow can declare, from either flag.
       await expect(
         fire(host, { config: mappedConfig, inputs, input: ['key=issue-947'] })
       ).rejects.toThrow("Input 'key' is given by both --inputs and --input");
       const malformed = fire(host, { config: mappedConfig, input: ['hunter2'] });
-      await expect(malformed).rejects.toThrow('Invalid input assignment');
+      await expect(malformed).rejects.toThrow("number 1 has no '='");
       await expect(malformed).rejects.not.toThrow('hunter2');
+      const misnamed = join(root, 'misnamed.json');
+      writeFileSync(misnamed, JSON.stringify({ '1x': 'v' }));
+      for (const given of [{ input: ['1x=v'] }, { inputs: misnamed }])
+        await expect(fire(host, { config: mappedConfig, ...given })).rejects.toThrow(
+          "Invalid input name '1x'"
+        );
       expect(receipts()).toBe(recorded);
 
       // An --input value is an event input, not a launch literal: a workflow that declares no
@@ -578,7 +614,9 @@ describe('trigger durable execution', () => {
       // The run fires into the other project with no item while that project is unregistered
       // and again once it is registered, and in between with an item named. Each refusal is
       // before a receipt.
-      await expect(fire(host, { config: otherConfig }, node)).rejects.toThrow();
+      await expect(fire(host, { config: otherConfig }, node)).rejects.toMatchObject({
+        refusal: { code: 'fire_refused' },
+      });
       const [other] = await fire(
         host,
         { config: otherConfig, deliveryId: 'delivery-1', item: 'item-1' },
@@ -586,7 +624,9 @@ describe('trigger durable execution', () => {
       );
       // A redelivery of the accepted start replays, though it names no item.
       expect(await fire(host, { config: otherConfig, deliveryId: 'delivery-1' }, node)).toEqual([]);
-      await expect(fire(host, { config: otherConfig }, node)).rejects.toThrow();
+      await expect(fire(host, { config: otherConfig }, node)).rejects.toMatchObject({
+        refusal: { code: 'fire_refused' },
+      });
       for (const requestId of [first, other])
         expect((await execute(host, fixture.hostId, String(requestId))).success).toBe(true);
     });
@@ -606,7 +646,10 @@ describe('trigger durable execution', () => {
     const fixture = await heldTriggerRun('priority');
     fixture.writeWorkflow('echo done');
     await inProcess(fixture.archonHome, async host => {
-      await expect(fixture.fire(host, { noItem: true, priority: true })).rejects.toThrow();
+      // A flag that asks for the impossible is a wrong use, not a refusal.
+      await expect(fixture.fire(host, { noItem: true, priority: true })).rejects.toMatchObject({
+        code: 'priority_without_item',
+      });
       expect(fixture.requests()).toEqual([]);
       const [requestId] = await fixture.fire(host, { item: 'urgent', priority: true });
       expect((await execute(host, fixture.hostId, String(requestId))).success).toBe(true);
@@ -722,7 +765,7 @@ describe('trigger durable execution', () => {
     expect(requests()).toHaveLength(2);
     const runs = readRows<RunRow>(
       archonHome,
-      'SELECT id,status,metadata,output_root FROM remote_agent_workflow_runs ORDER BY started_at'
+      'SELECT id,status,metadata,output_root FROM remote_agent_workflow_runs ORDER BY started_at, rowid'
     );
     expect(runs.map(run => run.status)).toEqual(['completed', 'completed']);
     for (const run of runs) {

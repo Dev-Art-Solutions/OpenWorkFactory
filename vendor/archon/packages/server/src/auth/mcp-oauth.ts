@@ -64,6 +64,7 @@
  *   leave them out, so `MCP_OAUTH_WITHHELD_METADATA` strips them from both documents. A later
  *   part that tests one removes it from that list.
  */
+import { createHash } from 'node:crypto';
 import { createResourceServerChallenge } from '@better-auth/oauth-provider';
 import { APIError } from 'better-auth/api';
 import { publicUrl } from '@archon/paths/public-url';
@@ -110,6 +111,15 @@ export const MCP_OAUTH_TOKEN_PREFIX = {
   refreshToken: 'archon_rt_',
 };
 
+/**
+ * What the provider stores of a token, given without its prefix, and what `verifyMcpAccessToken`
+ * finds it by. It is the provider's own `'hashed'` form, so tokens stored under that setting
+ * stay valid.
+ */
+export function mcpTokenHash(unprefixed: string): string {
+  return createHash('sha256').update(unprefixed).digest('base64url');
+}
+
 export type McpOAuthOn = { kind: 'on'; issuer: string; resource: string };
 export type McpOAuthOffReason = 'no_web_login' | 'no_public_url' | 'public_url_has_path';
 export type McpOAuth = McpOAuthOn | { kind: 'off'; reason: McpOAuthOffReason };
@@ -149,12 +159,39 @@ export function isOAuthProviderPath(path: string): boolean {
 }
 
 /**
+ * The steps of a hosted client's sign-in that can refuse it, by path. `login` is any sign-in or
+ * sign-up; it concerns a client only when it resumes that client's authorization.
+ */
+const OAUTH_CLIENT_ENDPOINTS = {
+  '/api/auth/oauth2/register': 'register',
+  '/api/auth/oauth2/authorize': 'authorize',
+  '/api/auth/sign-in/email': 'login',
+  '/api/auth/sign-up/email': 'login',
+  '/api/auth/oauth2/consent': 'consent',
+  '/api/auth/oauth2/token': 'token',
+} as const;
+export type OAuthClientEndpoint =
+  (typeof OAUTH_CLIENT_ENDPOINTS)[keyof typeof OAUTH_CLIENT_ENDPOINTS];
+
+const ENDPOINT_BY_PATH = new Map<string, OAuthClientEndpoint>(
+  Object.entries(OAUTH_CLIENT_ENDPOINTS)
+);
+
+/** Which of those steps `path` is, or null. */
+export function oauthClientEndpoint(path: string): OAuthClientEndpoint | null {
+  return ENDPOINT_BY_PATH.get(path) ?? null;
+}
+
+/**
  * `request` as Better Auth must see it: an OAuth-provider request (the discovery documents,
  * `/api/auth/oauth2/*`) is moved onto the public origin, any other request is returned as it
  * came. Better Auth derives the issuer, every endpoint URL and the base its handlers check
  * against from the request, because web login leaves its baseURL unset so a browser on
  * localhost still signs in. Without this, a TLS proxy forwarding plain http, or a client-chosen
  * Host, would put an issuer and addresses on the wire that do not reach this server.
+ *
+ * A sign-in or sign-up that resumes a client's authorization is not moved, since Better Auth
+ * would then refuse a browser on localhost; `archonMcpOAuthPlugin` (./instance) gives it the issuer.
  */
 export function forMcpOAuth(request: Request, oauth: McpOAuth, path: string): Request {
   if (oauth.kind === 'off') return request;

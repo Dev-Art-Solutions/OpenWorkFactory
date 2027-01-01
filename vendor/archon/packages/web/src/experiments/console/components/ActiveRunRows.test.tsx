@@ -13,6 +13,7 @@ const {
   parallelRun,
   quietRun,
   startingRun,
+  pausedRun,
   titledRun,
   unreportedRun,
 } = activeRuns();
@@ -20,7 +21,13 @@ const {
 function render(runs: Run[], expanded = false): string {
   return renderToStaticMarkup(
     <MemoryRouter>
-      <ActiveRunRows runs={runs} showProject={false} selectedRunId={null} expanded={expanded} />
+      <ActiveRunRows
+        runs={runs}
+        showProject={false}
+        selectedRunId={null}
+        expanded={expanded}
+        keep={() => undefined}
+      />
     </MemoryRouter>
   );
 }
@@ -125,7 +132,7 @@ describe('an expanded row', () => {
     expect(html).toContain('Then the parser.');
     expect(visible(html)).toContain('implement · ');
     expect(visible(html)).toContain('Brancharchon/task-42');
-    expect(html).toContain('Reported cost $1.50 (may be partial)');
+    expect(render([pausedRun], true)).toContain('Reported cost $1.50 (may be partial)');
     expect(html).toContain('Origin: CLI');
     expect(visible(html)).toContain('Run0f3a9c1e');
     expect(visible(html)).toContain('InputImplement the change');

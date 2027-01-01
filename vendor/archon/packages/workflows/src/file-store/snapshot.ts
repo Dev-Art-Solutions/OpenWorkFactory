@@ -6,13 +6,14 @@
  * process has decided but not yet applied is not seen, so the snapshot is the store as it
  * was just before that commit.
  */
-import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { WorkflowRun } from '../schemas/workflow-run';
 import type { IWorkflowStore, RunFilesRetention } from '../store';
 import { listArchivedRunIds, readRunEventCount } from './commit';
+import { type FileStartReads, fileStartReads } from './admission';
 import { readHeldRuns } from './admission-transaction';
+import { readReplacedFile } from './lock';
 import { createTransactionView } from './transaction-view';
 
 /**
@@ -32,6 +33,8 @@ export interface FileStoreSnapshot {
    * run.
    */
   events: ReadonlyMap<string, number>;
+  /** The store's reads of a start by id, each over the documents as they are when it is called. */
+  starts: FileStartReads;
   /** What the store's `listRunFilesRetention` answers for these runs. */
   listRunFilesRetention(olderThanDays: number): Promise<RunFilesRetention>;
 }
@@ -41,7 +44,7 @@ export async function readFileStoreSnapshot(
   root: string,
   getCodebase: IWorkflowStore['getCodebase']
 ): Promise<FileStoreSnapshot | 'absent'> {
-  if (!existsSync(join(root, 'head.json'))) return 'absent';
+  if ((await readReplacedFile(join(root, 'head.json'))).value === undefined) return 'absent';
   const runs = new Map<string, WorkflowRun>();
   const events = new Map<string, number>();
   for (const dir of await readdir(join(root, 'runs'), { withFileTypes: true })) {
@@ -61,5 +64,10 @@ export async function readFileStoreSnapshot(
   }
   // The same view the store answers through; retention reads no events.
   const view = createTransactionView(runs, [], getCodebase, new Map(), () => readHeldRuns(root));
-  return { runs, events, listRunFilesRetention: days => view.listRunFilesRetention(days) };
+  return {
+    runs,
+    events,
+    starts: fileStartReads(root),
+    listRunFilesRetention: days => view.listRunFilesRetention(days),
+  };
 }

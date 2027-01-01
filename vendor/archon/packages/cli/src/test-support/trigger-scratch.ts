@@ -165,7 +165,7 @@ export async function fire(
 }
 
 /**
- * Runs an admitted start to its end here, as its `trigger execute` owner would. A start
+ * Runs an admitted start to its end here, as its `start execute` owner would. A start
  * refused while its checkout is prepared rejects, after the run is recorded failed.
  */
 export async function execute(
@@ -185,10 +185,10 @@ export async function execute(
   });
 }
 
-/** `trigger drain`, then runs here each start it admitted. */
+/** `trigger drain`, then runs here each start it admitted. Throws when the drain exits non-zero. */
 export async function drain(host: WorkflowHost, hostId: string): Promise<string[]> {
   const admitted: string[] = [];
-  await triggerCommand(
+  const status = await triggerCommand(
     host,
     'drain',
     [],
@@ -200,12 +200,13 @@ export async function drain(host: WorkflowHost, hostId: string): Promise<string[
       },
     }
   );
+  if (status) throw new Error(`trigger drain --host ${hostId} exited ${String(status)}`);
   for (const requestId of admitted) await execute(host, hostId, requestId);
   return admitted;
 }
 
 /**
- * Hands an admitted start to a real detached `trigger execute` process, as the CLI's own
+ * Hands an admitted start to a real detached `start execute` process, as the CLI's own
  * fire does.
  */
 export async function detach(host: WorkflowHost, requestId: string, hostId: string): Promise<void> {
@@ -273,7 +274,7 @@ nodes:
  * A trigger binding on a capacity-1 resource whose run holds its node in `sleep`, in a
  * scratch ARCHON_HOME whose store knows the binding's run-as user. `fire(host)` fires in
  * this process and returns the admitted starts unrun; `fireDetached()` hands the admitted
- * start to a real detached `trigger execute` owner and waits for it to run. The bash node
+ * start to a real detached `start execute` owner and waits for it to run. The bash node
  * records `$PPID $$`, which is that owner and the node. `holdPrefix` runs first in the
  * node's shell.
  */
@@ -321,7 +322,7 @@ export async function heldTriggerRun(label: string, holdPrefix = '') {
   const runs = (): RunRow[] =>
     readRows<RunRow>(
       archonHome,
-      'SELECT id,status,metadata,output_root FROM remote_agent_workflow_runs ORDER BY started_at'
+      'SELECT id,status,metadata,output_root FROM remote_agent_workflow_runs ORDER BY started_at, rowid'
     );
   return {
     root,

@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { operatorDeclarations } from '../operations/operator-declarations';
 import { checkoutExists } from '../services/cleanup/checkout-presence';
 import { quoteCommandArg } from '../utils/command-args';
-import { PublicMessageError } from './public-message';
 
 /**
  * How an operator is told to move a project to another checkout path: the `projectMove`
@@ -13,7 +12,7 @@ import { PublicMessageError } from './public-message';
  * warning that offers a move names it through here. Without `path` only the CLI spelling shows a
  * placeholder; the half every surface reads says in words what to give.
  */
-export function moveProjectRemedy(project = '<id|name>', path?: string): string {
+export function moveProjectRemedy(project = '<id|name|key>', path?: string): string {
   const { name, cli } = operatorDeclarations.projectMove;
   const destination =
     path === undefined
@@ -25,14 +24,15 @@ export function moveProjectRemedy(project = '<id|name>', path?: string): string 
   );
 }
 
-export class InvalidCodebaseDefaultCwdError extends PublicMessageError {
+export class InvalidCodebaseDefaultCwdError extends Error {
   constructor(
     public project: string,
     public defaultCwd: string
   ) {
-    const problem = `Project ${quoteCommandArg(project)} has a stored default_cwd that is not absolute`;
-    const repair = `Repair it by moving the project to its checkout: ${moveProjectRemedy(project)}.`;
-    super(`${problem}: ${defaultCwd}. ${repair}`, { publicMessage: `${problem}. ${repair}` });
+    super(
+      `Project ${quoteCommandArg(project)} has a stored default_cwd that is not absolute: ${defaultCwd}. ` +
+        `Repair it by moving the project to its checkout: ${moveProjectRemedy(project)}.`
+    );
     this.name = 'InvalidCodebaseDefaultCwdError';
   }
 }
@@ -63,28 +63,49 @@ export function missingCheckoutMessage(project: string, path: string): string {
 
 /** Why a stored checkout cannot be used: `kind` for a reader that acts on it, `message` for one that reads it. */
 export const storedCheckoutProblemSchema = z.object({
-  /** `relative_path`: the stored path is not absolute; `missing_checkout`: nothing is at it. */
-  kind: z.enum(['relative_path', 'missing_checkout']),
+  /**
+   * `relative_path`: the stored path is not absolute; `missing_checkout`: nothing is at it;
+   * `unreadable_checkout`: the system refused to say what is at it.
+   */
+  kind: z.enum(['relative_path', 'missing_checkout', 'unreadable_checkout']),
   /** What is wrong, with the `projectMove` that repairs it. */
   message: z.string(),
 });
 
 export type StoredCheckoutProblem = z.infer<typeof storedCheckoutProblemSchema>;
 
+/** `defaultCwdProblem` as a result reports it, without reading the disk; null when the path is absolute. */
+export function relativePathProblem(
+  defaultCwd: string,
+  project: string
+): StoredCheckoutProblem | null {
+  const invalid = defaultCwdProblem(defaultCwd, project);
+  return invalid && { kind: 'relative_path', message: invalid.message };
+}
+
 /**
  * What is wrong with a stored checkout as it stands now, or null when it can be used: a path
- * that is not absolute (`defaultCwdProblem`), or nothing at the path (`checkoutExists`, which
- * cleanup reads too; any other failure to read the path is thrown, not reported as missing).
+ * that is not absolute (`relativePathProblem`), nothing at the path (`checkoutExists`, which
+ * cleanup reads too), or a path that cannot be read. It never throws for the path, so one bad
+ * checkout does not cost a listing its other rows.
  */
 export async function storedCheckoutProblem(
   defaultCwd: string,
   project: string
 ): Promise<StoredCheckoutProblem | null> {
-  const invalid = defaultCwdProblem(defaultCwd, project);
-  if (invalid) return { kind: 'relative_path', message: invalid.message };
-  return (await checkoutExists(defaultCwd))
-    ? null
-    : { kind: 'missing_checkout', message: missingCheckoutMessage(project, defaultCwd) };
+  const relative = relativePathProblem(defaultCwd, project);
+  if (relative) return relative;
+  try {
+    return (await checkoutExists(defaultCwd))
+      ? null
+      : { kind: 'missing_checkout', message: missingCheckoutMessage(project, defaultCwd) };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      kind: 'unreadable_checkout',
+      message: `Project ${quoteCommandArg(project)} checkout at ${defaultCwd} cannot be read: ${reason}. Make that path readable, or move the project: ${moveProjectRemedy(project)}.`,
+    };
+  }
 }
 
 type DefaultCwdPathApi = Pick<PlatformPath, 'normalize' | 'parse' | 'sep'>;

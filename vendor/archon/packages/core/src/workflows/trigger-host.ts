@@ -26,13 +26,13 @@
  * once `archon trigger drain --host <id>` shows nothing queued there. A running server
  * reads the file at boot, so an edit takes effect at its restart.
  *
- * `fileHostIds` lists every host a trigger file in this home has named
- * (`rememberTriggerFileHosts`), kept after the file is gone: a run-caused start waiting on
- * that host is still drained here, and refused on its item because its binding was removed,
- * instead of launching with the intent of a binding that no longer exists. Nothing removes
- * an entry; the operator releases a host under the rule for adopted ids, and a host a file
- * still names comes back at the next read. Older engines read the file without it and never
- * rewrite it.
+ * `fileHostIds` lists every host a trigger file in this home, or an event binding of a source
+ * this install observes, has named (`rememberFileHosts`), kept after the file is gone: a start
+ * waiting on that host is still drained here, and one a run caused is refused on its item
+ * because its binding was removed, instead of launching with the intent of a binding that no
+ * longer exists. An event binding's host never becomes `hostId`. Nothing removes an entry; the
+ * operator releases a host under the rule for adopted ids, and a host a file still names comes
+ * back at the next read. Older engines read the file without it and never rewrite it.
  */
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
@@ -43,6 +43,7 @@ import { isMissingPathError } from '@archon/paths/missing-path';
 import { publishOnce } from '@archon/paths/publish-once';
 import { replaceFile } from '@archon/paths/replace-file';
 import type { IResourceStartStore } from '@archon/workflows/resource-start-store';
+import { readObservedBindingHosts } from './event-files';
 import { getTriggersPath, readTriggerFileHosts, type TriggerFileError } from './trigger-files';
 
 /** What creating the file reads from the store: the hosts queued starts were recorded on. */
@@ -145,19 +146,13 @@ function publishTriggerHostFile(
 }
 
 /**
- * The host this install records its starts on, and the other ids it still drains. Creates
- * `trigger-host.json` on first use unless `ARCHON_TRIGGER_HOST` is set, and otherwise never
- * writes it (`rememberTriggerFileHosts` does). Throws when the file does not read: it is
- * never chosen again silently.
+ * The host already chosen for this install: the `ARCHON_TRIGGER_HOST` pin, else the one
+ * `trigger-host.json` keeps, else null. Writes nothing. Throws when the file does not read,
+ * under the pin too.
  */
-export async function installTriggerHost(
-  store: RecordedHostsStore,
-  env: NodeJS.ProcessEnv = process.env,
-  machineName: () => string = hostname
-): Promise<InstallTriggerHost> {
-  const path = getTriggerHostPath();
+function chosenTriggerHost(env: NodeJS.ProcessEnv = process.env): InstallTriggerHost | null {
+  const file = readTriggerHostFile(getTriggerHostPath());
   const pinned = env.ARCHON_TRIGGER_HOST?.trim();
-  let file = readTriggerHostFile(path);
   if (pinned)
     return {
       hostId: pinned,
@@ -165,28 +160,48 @@ export async function installTriggerHost(
       fileHostIds: file?.fileHostIds ?? [],
       from: 'ARCHON_TRIGGER_HOST',
     };
-  if (!file) {
-    const named = await readTriggerFileHosts(getTriggersPath());
-    file = await createTriggerHostFile(store, path, machineName().trim(), named.hostIds);
-  }
+  return file && { ...file, fileHostIds: file.fileHostIds ?? [], from: 'trigger-host.json' };
+}
+
+/**
+ * The host this install records its starts on, and the other ids it still drains. Creates
+ * `trigger-host.json` on first use unless `ARCHON_TRIGGER_HOST` is set, and otherwise never
+ * writes it (`rememberFileHosts` does). Throws when the file does not read: it is
+ * never chosen again silently.
+ */
+export async function installTriggerHost(
+  store: RecordedHostsStore,
+  env: NodeJS.ProcessEnv = process.env,
+  machineName: () => string = hostname
+): Promise<InstallTriggerHost> {
+  const chosen = chosenTriggerHost(env);
+  if (chosen) return chosen;
+  const named = await readTriggerFileHosts(getTriggersPath());
+  const file = await createTriggerHostFile(
+    store,
+    getTriggerHostPath(),
+    machineName().trim(),
+    named.hostIds
+  );
   return { ...file, fileHostIds: file.fileHostIds ?? [], from: 'trigger-host.json' };
 }
 
 /**
- * Add every host the trigger files name now to `fileHostIds`, creating `trigger-host.json`
- * when it is missing, under `ARCHON_TRIGGER_HOST` too, where it takes the pinned host: the
- * pin still decides the host every reader records on, and the file keeps the hosts. Writes
- * only when a host is new, by a rename, so a reader never sees half a file. Two writers
- * adding different hosts at once can lose one; the next read adds it again while a file
- * names it. Returns the trigger files that did not read. Throws, naming the file, when it
- * does not read or cannot be written.
+ * Add every host the trigger files and the bindings of observing event sources name now to
+ * `fileHostIds`, creating `trigger-host.json` when it is missing, from the trigger files alone,
+ * under `ARCHON_TRIGGER_HOST` too, where it takes the pinned host: the pin still decides the
+ * host every reader records on, and the file keeps the hosts. Writes only when a host is new,
+ * by a rename, so a reader never sees half a file. Two writers adding different hosts at once
+ * can lose one; the next read adds it again while a file names it. Returns the trigger files
+ * that did not read. Throws, naming the file, when it does not read or cannot be written.
  */
-export async function rememberTriggerFileHosts(
+export async function rememberFileHosts(
   store: RecordedHostsStore,
   env: NodeJS.ProcessEnv = process.env,
   machineName: () => string = hostname
 ): Promise<{ failures: TriggerFileError[] }> {
   const named = await readTriggerFileHosts(getTriggersPath());
+  const bound = await readObservedBindingHosts();
   const path = getTriggerHostPath();
   const document = readTriggerHostDocument(path) ?? {
     file: await createTriggerHostFile(
@@ -199,7 +214,8 @@ export async function rememberTriggerFileHosts(
     written: {},
   };
   const kept = document.file.fileHostIds ?? [];
-  const added = named.hostIds.filter(id => !kept.includes(id));
+  const now = new Set([...named.hostIds, ...bound]);
+  const added = [...now].filter(id => !kept.includes(id));
   if (added.length > 0 || document.file.fileHostIds === undefined) {
     const content = { ...document.written, ...document.file, fileHostIds: [...kept, ...added] };
     try {
@@ -215,30 +231,41 @@ export async function rememberTriggerFileHosts(
   return { failures: named.failures };
 }
 
+/** The hosts this install drains, as `trigger-host.json` keeps them. */
+function keptHosts(install: InstallTriggerHost): string[] {
+  return [...serverDrainedHosts(install), ...install.fileHostIds];
+}
+
 /**
  * The hosts a drain from this install covers, and judges a removed trigger file on, with the
  * trigger files that did not read: the install host, its adopted ids and every host a trigger
- * file has named (`rememberTriggerFileHosts`, which this read keeps current). `executorHost`
- * is the `--host` of a `trigger execute` process, for its run end only: a drain of that host
- * handed it its run.
+ * file or a binding of an observing event source has named (`rememberFileHosts`, which this
+ * read keeps current). `executorHost` is the `--host` of a `start execute` process, for its
+ * run end only: a drain of that host handed it its run.
  */
 export async function installHosts(
   store: RecordedHostsStore,
   executorHost?: string
 ): Promise<{ hostIds: string[]; failures: TriggerFileError[] }> {
-  const { failures } = await rememberTriggerFileHosts(store);
+  const { failures } = await rememberFileHosts(store);
   const install = await installTriggerHost(store);
   return {
     hostIds: [
-      ...new Set([
-        ...(executorHost === undefined ? [] : [executorHost]),
-        install.hostId,
-        ...install.adoptedHostIds,
-        ...install.fileHostIds,
-      ]),
+      ...new Set([...(executorHost === undefined ? [] : [executorHost]), ...keptHosts(install)]),
     ],
     failures,
   };
+}
+
+/**
+ * The hosts `archon serve` drains: the install's trigger host and the ids it adopted. The other
+ * hosts its trigger files name are drained by CLI run ends and wake passes.
+ */
+export function serverDrainedHosts({
+  hostId,
+  adoptedHostIds,
+}: Pick<InstallTriggerHost, 'hostId' | 'adoptedHostIds'>): [string, ...string[]] {
+  return [hostId, ...adoptedHostIds];
 }
 
 /**
@@ -247,4 +274,43 @@ export async function installHosts(
  */
 export async function drainedHosts(store: RecordedHostsStore): Promise<ReadonlySet<string>> {
   return new Set((await installHosts(store)).hostIds);
+}
+
+/** The hosts this install drains, as far as they can be known now. */
+export interface KnownDrainedHosts {
+  hostIds: ReadonlySet<string>;
+  /** False only when the triggers directory cannot be listed: its files may name other hosts. */
+  complete: boolean;
+}
+
+/**
+ * `drainedHosts` for the attention queue, which still lists everything else while the triggers
+ * directory cannot be listed. The hosts are then the ones `trigger-host.json` keeps, which this
+ * does not write, and `complete` is false: a host outside them may be one only an unlisted file
+ * names. The queue's `unread_trigger_files` item reports the directory. Any other fault throws.
+ */
+export async function knownDrainedHosts(store: RecordedHostsStore): Promise<KnownDrainedHosts> {
+  try {
+    return { hostIds: await drainedHosts(store), complete: true };
+  } catch (error) {
+    // This read throws only when the directory cannot be listed; a broken file is one of its failures.
+    const listed = await readTriggerFileHosts(getTriggersPath()).then(
+      () => true,
+      () => false
+    );
+    if (listed) throw error;
+  }
+  const chosen = chosenTriggerHost();
+  return { hostIds: new Set(chosen ? keptHosts(chosen) : []), complete: false };
+}
+
+/**
+ * Whether this install drains host `hostId`. The trigger files are read only for a host
+ * `trigger-host.json` does not keep yet, so a known host is answered while they cannot be read.
+ */
+export async function drainsHere(store: RecordedHostsStore, hostId: string): Promise<boolean> {
+  return (
+    keptHosts(await installTriggerHost(store)).includes(hostId) ||
+    (await drainedHosts(store)).has(hostId)
+  );
 }

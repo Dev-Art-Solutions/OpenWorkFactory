@@ -39,6 +39,7 @@ import { CODEX_CREDENTIAL_ENV } from './credential-env';
 import { type CodexBinary, resolveCodexBinaryWithSource } from './binary-resolver';
 import { createLogger } from '@archon/paths';
 import { closeOpenToolCalls } from '../shared/tool-calls';
+import { abortRace } from '../shared/abort-race';
 import { settlesWithin } from '../shared/settles-within';
 import {
   AppServerConnection,
@@ -47,7 +48,6 @@ import {
   errorEvidence,
   withAppServer,
   type Spawner,
-  type ProcessGroupOwner,
 } from './app-server';
 import { failureClassOfStop, withModelAccessAdvice } from './turn-error';
 import { codexLaunch, codexLogin, type CodexLogin } from './login';
@@ -107,6 +107,8 @@ const FINAL_ANSWER_INSTRUCTION =
 interface CodexRun {
   connection: AppServerConnection | undefined;
   threadId: string | undefined;
+  /** Codex no longer has the thread a turn asked to continue. */
+  threadGone: boolean;
   turnId: string | undefined;
   /** The context window Codex last reported for the thread's model. */
   contextWindow: number | undefined;
@@ -145,7 +147,7 @@ async function* nodeMcpServers(
 ): AsyncGenerator<MessageChunk, CodexConfig | undefined> {
   const mcpPath = requestOptions?.nodeConfig?.mcp;
   if (titleRequest || !mcpPath) return undefined;
-  const { mcpServers, warnings } = await loadNodeMcpServers(mcpPath, cwd, requestOptions.env);
+  const { mcpServers, warnings } = await loadNodeMcpServers(mcpPath, cwd, requestOptions);
   for (const warning of warnings) {
     yield { type: 'warning', ...warning };
   }
@@ -170,22 +172,6 @@ function appServerArgs(
     // TOML basic strings take JSON string escapes, so a Windows path survives.
     ...(modelCatalogPath ? ['-c', `model_catalog_json=${JSON.stringify(modelCatalogPath)}`] : []),
   ];
-}
-
-/**
- * A promise that rejects with `signal`'s abort reason; `release` stops listening. Create it
- * only once an await will race it, so its rejection is always observed.
- */
-function abortRace(signal: AbortSignal): { aborted: Promise<never>; release: () => void } {
-  let onAbort: () => void = () => undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = (): void => {
-      const reason: unknown = signal.reason;
-      reject(reason instanceof Error ? reason : new Error(String(reason)));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  return { aborted, release: () => signal.removeEventListener('abort', onAbort) };
 }
 
 /** A turn's result as `sendQuery` reports it, with the thread id as Archon's session id. */
@@ -251,6 +237,9 @@ async function* stoppedCallChunks(
     threadId: run.threadId,
     catalogId: stop.catalogId,
   });
+  // A split call's final turn continues the call's own thread, after model work: a fresh
+  // retry would repeat that work, so losing the thread there stays a plain failure.
+  if (run.threadGone && !call.toolTurnResult) result.sessionNotFound = true;
   yield withToolTurnOf(result, call.toolTurnResult);
 }
 
@@ -276,8 +265,7 @@ export class CodexProvider implements IAgentProvider {
    */
   constructor(
     private readonly spawner?: Spawner,
-    private readonly shutdownGraceMs = SHUTDOWN_GRACE_MS,
-    private readonly processGroupOwner: ProcessGroupOwner = 'connection'
+    private readonly shutdownGraceMs = SHUTDOWN_GRACE_MS
   ) {}
 
   async checkCredential(
@@ -356,7 +344,6 @@ export class CodexProvider implements IAgentProvider {
         env,
         login,
         spawner: this.spawner,
-        processGroupOwner: this.processGroupOwner,
         shutdownGraceMs: this.shutdownGraceMs,
         signal,
         aborted,
@@ -431,6 +418,7 @@ export class CodexProvider implements IAgentProvider {
     const run: CodexRun = {
       connection: undefined,
       threadId: undefined,
+      threadGone: false,
       turnId: undefined,
       contextWindow: undefined,
     };
@@ -499,7 +487,6 @@ export class CodexProvider implements IAgentProvider {
           {
             protectedEnvKeys: requestOptions?.protectedEnvKeys,
             runId,
-            processGroupOwner: this.processGroupOwner,
           }
         );
       run.connection = startAppServer(nodePlugins);
@@ -626,7 +613,6 @@ export class CodexProvider implements IAgentProvider {
       },
       'codex.app_server_abnormal_exit'
     );
-    if (end.kind === 'cleanup_failed') throw error;
     return false;
   }
 
@@ -784,6 +770,9 @@ function turnRequestOf(
     model,
     onThread: id => {
       run.threadId = id;
+    },
+    onThreadGone: () => {
+      run.threadGone = true;
     },
     onTurn: id => {
       run.turnId = id;

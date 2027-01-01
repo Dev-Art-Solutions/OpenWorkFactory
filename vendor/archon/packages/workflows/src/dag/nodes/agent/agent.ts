@@ -2,7 +2,7 @@ import { finishNodeExecution } from '../../../node-execution';
 import type { InvocationListings } from '../../../invocation-listings';
 import { type NodeExecutionResult } from '../../../node-record-serialization';
 import { type NodeFailureKind } from '../../../schemas/node-execution';
-import { recordNodeState } from '../../../node-event-write';
+import { recordNodeState, recordedNodeError } from '../../../node-event-write';
 import type { SendQueryOptions, ProviderFailure } from '@archon/provider-contract';
 import type { AgentNode, EffortLevel, NamedSessionRecord } from '../../../schemas';
 import { isNodeContextResume } from '../../../schemas';
@@ -19,6 +19,7 @@ import {
   type SessionCheckpoint,
   type SessionResumeIntent,
 } from '../../run-context';
+import { type AttemptCheckout, withNotice } from '../../attempt-checkout';
 import type { ResumeFork } from '../../resume-lineage';
 import { substituteLoopBodyText } from '../../loop-scope';
 import { attemptSessionRequest, slotWaitRecorder } from '../../ai-turn';
@@ -43,7 +44,8 @@ export async function executeAgentNode(
   iteration?: number,
   checkpointSession?: SessionCheckpoint,
   listings?: InvocationListings,
-  sessionStart: SessionStart = { intent: 'ordinary' }
+  sessionStart: SessionStart = { intent: 'ordinary' },
+  checkout?: AttemptCheckout
 ): Promise<NodeExecutionResult> {
   const { deps, platform, conversationId, workflowRun, logDir } = ctx;
   const nodeStartTime = Date.now();
@@ -127,7 +129,7 @@ export async function executeAgentNode(
       await safeSendMessage(
         platform,
         conversationId,
-        `Node '${node.id}' failed: ${prompt.error}`,
+        `Node '${node.id}' failed: ${recordedNodeError(result)}`,
         nodeContext
       );
     }
@@ -144,7 +146,10 @@ export async function executeAgentNode(
     capabilities: binding.capabilities,
     configuredMcpServers: nodeMcp.kind === 'load' ? nodeMcp.servers : new Set(),
     aiClient: binding.aiClient,
-    queryOptions: attemptQueryOptions(ctx, binding, nodeOptions, session, abortController),
+    queryOptions: {
+      ...attemptQueryOptions(ctx, binding, nodeOptions, session, abortController),
+      ...(checkout ? { onProcesses: checkout.onProcesses } : {}),
+    },
     attemptEvents: createAttemptEventSequence(execution.attempt.id),
     nodeContext,
     streamingMode: platform.getStreamingMode(),
@@ -153,6 +158,7 @@ export async function executeAgentNode(
     statusCheckAt: 0,
     activity: { at: 0 },
     nodeStartTime,
+    earlierMiss: checkout?.missedFormat,
     staleResumeRetry: session.namedResumeSourceNodeId === undefined,
     recordSlotWait: slotWaitRecorder({
       store: deps.store,
@@ -188,7 +194,7 @@ export async function executeAgentNode(
       : failAgentNode(withMcpDiagnostic(failure.error), failure.failureKind, {
           providerFailure: failure.providerFailure,
         });
-  const verdict = await runAgentTurn(pc, state, prompt.prompt, {
+  const verdict = await runAgentTurn(pc, state, withNotice(prompt.prompt, checkout?.notice()), {
     resumeSessionId: session.resumeSessionId,
     forksNamedSource: session.resumeIntent === 'source-fork',
   });

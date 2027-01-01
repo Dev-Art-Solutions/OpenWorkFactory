@@ -7,11 +7,14 @@ import {
   codebaseSourceSchema,
   projectBaseBranchInspectionSchema,
 } from '@archon/core/schemas/codebase';
+import { targetProjectSchema } from '@archon/core/operations/run-target';
+import { storedCheckoutProblemSchema } from '@archon/core/utils/codebase-path';
 
 /** A codebase record (wire shape with ISO string dates). */
 export const codebaseSchema = codebaseRowSchema
-  // `project list` answers the project's key; the stored column is not part of the API.
-  .omit({ storage_key: true })
+  // Stored columns that are not part of the API: `project list` answers the project's key, and
+  // `commands` is a copy no longer kept.
+  .omit({ storage_key: true, commands: true })
   .extend({
     created_at: z.string().datetime(),
     updated_at: z.string().datetime(),
@@ -25,6 +28,14 @@ export const codebaseListResponseSchema = z
       item_packs: z.array(z.string()).nullable().openapi({
         description:
           'The keys of the workflow packs with a run on an item of this project, as GET /api/packs/{pack}/graph takes them. Empty when the project has no item on a pack stage; null when the item runs could not be scanned.',
+      }),
+      duplicate_of: targetProjectSchema.optional().openapi({
+        description:
+          'The project that stands for the remote of this one, by ID and name: the oldest that shares it. Absent when this project stands for its own remote, has none, or remotes could not be compared. A client that wants one row for each remote leaves out the rows that have it.',
+      }),
+      problem: storedCheckoutProblemSchema.optional().openapi({
+        description:
+          'What is wrong with the checkout of this project, with the operation that repairs it. Absent when the checkout can be used.',
       }),
     })
   )

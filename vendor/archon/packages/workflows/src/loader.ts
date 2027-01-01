@@ -41,10 +41,12 @@ import {
 import { parseDagNodes } from './loader/node-parse';
 import { withoutDisplayProblems } from './loader/display-contract';
 import { validateDagStructure } from './loader/dag-structure';
-import { locateYamlError, parseYaml } from './loader/yaml';
+import { locateYamlError, numbersAsWritten, parseYaml } from './loader/yaml';
 import { resolveNamedSchemas, type PackParseContext } from './pack-schemas';
 import { isValidWorkflowName, WORKFLOW_NAME_RULE } from './command-validation';
-import { sessionInputNames } from './workflow-inputs';
+import { declaredInputNames, sessionInputNames } from './workflow-inputs';
+import { undeclaredInputProblems } from './loader/input-references';
+import { nodeProblemsText } from './loader/node-problems';
 import { sessionValueError, unusedSessionInputWarnings } from './loader/session-inputs';
 
 export { parseYaml } from './loader/yaml';
@@ -52,6 +54,20 @@ export { parseYaml } from './loader/yaml';
 export type ParseResult =
   | { workflow: WorkflowDefinition; error: null; warnings: string[] }
   | { workflow: null; error: WorkflowLoadError; warnings?: never };
+
+/** What parsing a workflow needs to know about the caller, beyond the file itself. */
+export interface ParseContext {
+  /** Env names the exec env-read checker treats as supplied. */
+  configuredEnvNames?: ReadonlySet<string>;
+  /**
+   * The workflow is read to continue a run already admitted. Its graph is returned as
+   * recorded: a refusal newer than the run (an empty command file, a reference to a node
+   * that is not upstream, `$INPUTS.<name>` in a script or with an undeclared name) is not
+   * applied, and the run meets it at the node instead. An input declaration that cannot be
+   * honoured is dropped with a warning.
+   */
+  admittedRun?: boolean;
+}
 
 interface WorkflowHeader {
   readonly name: string;
@@ -112,9 +128,10 @@ function parseWorkflowHeader(
 function nodeGraphError(
   dagNodes: readonly AuthoredNode[],
   filename: string,
-  sessionInputs: ReadonlySet<string>
+  sessionInputs: ReadonlySet<string>,
+  admittedRun: boolean | undefined
 ): string | null {
-  const structureError = validateDagStructure(dagNodes, { sessionInputs });
+  const structureError = validateDagStructure(dagNodes, { sessionInputs, admittedRun });
   if (structureError) {
     getLog().debug({ filename, structureError }, 'dag_structure_invalid');
     return structureError;
@@ -138,12 +155,12 @@ function nodeGraphError(
 export function parseWorkflow(
   content: string,
   filename: string,
-  configuredEnvNames?: ReadonlySet<string>,
+  context: ParseContext = {},
   pack?: PackParseContext
 ): ParseResult {
   try {
     const raw = parseYaml(content) as Record<string, unknown>;
-    return parseWorkflowDocument(raw, filename, configuredEnvNames, pack);
+    return parseWorkflowDocument(raw, content, filename, context, pack);
   } catch (error) {
     return yamlParseFailure(filename, content, error as Error);
   }
@@ -152,8 +169,9 @@ export function parseWorkflow(
 /** Header, nodes and graph first, then the workflow-level fields, then whole-workflow contracts. */
 function parseWorkflowDocument(
   raw: Record<string, unknown>,
+  content: string,
   filename: string,
-  configuredEnvNames: ReadonlySet<string> | undefined,
+  context: ParseContext,
   pack: PackParseContext | undefined
 ): ParseResult {
   // Every rejection of a document that declares a name carries it, so a lookup by that
@@ -204,11 +222,16 @@ function parseWorkflowDocument(
   if ('error' in parsedNodes) return reject(parsedNodes.error, parsedNodes.problems);
   const { nodes: dagNodes, warnings: parseWarnings } = parsedNodes;
 
-  const inputs = parseInputs(raw.inputs, filename);
+  const inputs = parseInputs(raw.inputs, filename, {
+    settings: pack?.pack.settings,
+    asWritten: numbersAsWritten(content),
+    admittedRun: context.admittedRun,
+  });
   if ('error' in inputs) return reject(inputs.error);
   const sessionInputs = sessionInputNames(inputs.value);
   const graphError =
-    sessionValueError(dagNodes, sessionInputs) ?? nodeGraphError(dagNodes, filename, sessionInputs);
+    sessionValueError(dagNodes, sessionInputs) ??
+    nodeGraphError(dagNodes, filename, sessionInputs, context.admittedRun);
   if (graphError !== null) return reject(graphError);
 
   parseWarnings.push(...unusedSessionInputWarnings(header.name, dagNodes, sessionInputs));
@@ -231,8 +254,8 @@ function parseWorkflowDocument(
   );
   parseWarnings.push(...words.warnings);
   const workflow = words.workflow;
-  const contractError = workflowContractError(workflow, configuredEnvNames, parseWarnings);
-  if (contractError !== null) return reject(contractError);
+  const refusal = workflowRefusal(workflow, context, parseWarnings);
+  if (refusal !== null) return reject(refusal.error, refusal.problems);
 
   return {
     workflow,
@@ -391,26 +414,35 @@ function runPolicies(fields: WorkflowFields): Partial<WorkflowDefinition> {
   };
 }
 
+/** What refuses a workflow whose fields all parsed: a broken contract, else undeclared inputs. */
+function workflowRefusal(
+  workflow: WorkflowDefinition,
+  context: ParseContext,
+  parseWarnings: string[]
+): Pick<WorkflowLoadError, 'error' | 'problems'> | null {
+  const error = workflowContractError(workflow, context, parseWarnings);
+  if (error !== null) return { error };
+  const problems = context.admittedRun ? [] : undeclaredInputProblems(workflow);
+  return problems.length > 0 ? { error: nodeProblemsText(problems), problems } : null;
+}
+
 /** The first error in the contracts that span the whole workflow: exec inputs, outcome, budget. */
 function workflowContractError(
   workflow: WorkflowDefinition,
-  configuredEnvNames: ReadonlySet<string> | undefined,
+  context: ParseContext,
   parseWarnings: string[]
 ): string | null {
   // A pack setting is delivered as an input, so it shares the inputs' env-key space. The
   // same name in both is the workflow overriding the pack's value, not a collision.
   if (workflow.pack?.settings !== undefined) {
-    const collision = inputEnvKeyCollision([
-      ...Object.keys(workflow.inputs ?? {}),
-      ...Object.keys(workflow.pack.settings),
-    ]);
+    const collision = inputEnvKeyCollision(declaredInputNames(workflow));
     if (collision !== null) return `${collision} (workflow inputs and pack settings)`;
   }
   const packDirInclude = includePassingPackDir(workflow.nodes);
   if (packDirInclude !== undefined) {
     return `Node '${packDirInclude}' passes $PACK_DIR through 'with:'. An included block resolves its text in its own pack, so the value would name the block's pack, not this file's. Reference $PACK_DIR inside the block instead.`;
   }
-  const execInputValidation = validateInlineExecInputs(workflow, configuredEnvNames);
+  const execInputValidation = validateInlineExecInputs(workflow, context);
   parseWarnings.push(...execInputValidation.warnings);
   if (execInputValidation.errors.length > 0) return execInputValidation.errors.join(' ');
   return validateWorkflowResultContract(workflow) ?? validateRunBudgetShape(workflow);

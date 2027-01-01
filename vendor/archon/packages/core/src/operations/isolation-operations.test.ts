@@ -1,6 +1,7 @@
 // @archon-test-isolated
 import { setPlatformPolicies } from '../platforms/registry';
-import { describe, test, expect, mock, beforeEach } from 'bun:test';
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import * as git from '@archon/git';
 import type * as IsolationDb from '../db/isolation-environments';
 import type * as Codebases from '../db/codebases';
 import type * as CompletionChecks from '../services/cleanup/completion-checks';
@@ -8,9 +9,14 @@ import type * as Containers from '../services/cleanup/containers';
 import type * as MergedSweep from '../services/cleanup/merged-sweep';
 import type * as RemoveEnvironment from '../services/cleanup/remove-environment';
 import type * as RunLock from '../services/cleanup/run-lock';
+import type * as StaleVerdict from '../services/cleanup/stale-verdict';
 import { IsolationFailure, type CheckoutHolder } from '@archon/isolation';
 
-beforeEach(() => setPlatformPolicies([{ id: 'web', workspaceRetention: 'age-based' }]));
+const isWorktreeRegisteredSpy = spyOn(git, 'isWorktreeRegistered');
+beforeEach(() => {
+  setPlatformPolicies([{ id: 'web', workspaceRetention: 'age-based' }]);
+  isWorktreeRegisteredSpy.mockReset().mockResolvedValue(true);
+});
 
 // ---------------------------------------------------------------------------
 // Mock modules before importing the module under test
@@ -75,6 +81,12 @@ mock.module('../services/cleanup/run-lock', () => ({
   ...runLock,
   sweepRemoteTips: () => sweepTipsReader,
   checkRemoval: mockCheckRemoval,
+}));
+const mockJudgeSweptBranch = mock<typeof StaleVerdict.judgeSweptBranch>();
+const mockJudgeStaleness = mock<typeof StaleVerdict.judgeStaleness>();
+mock.module('../services/cleanup/stale-verdict', () => ({
+  judgeSweptBranch: mockJudgeSweptBranch,
+  judgeStaleness: mockJudgeStaleness,
 }));
 const mockRemoveEnvironment = mock<typeof RemoveEnvironment.removeEnvironment>();
 const mockReadRetainedRemoteBranch = mock<typeof RemoveEnvironment.readRetainedRemoteBranch>();
@@ -153,6 +165,23 @@ function makeEnvWithAge(overrides: Partial<EnvWithAge> = {}): EnvWithAge {
   };
 }
 
+/** Stored paths an older version could leave; `.` names a directory that always exists. */
+const RELATIVE_PATHS = ['code/broken', '.'];
+const REPAIR = 'archon project move --project broken';
+
+/** One active worktree each of a project stored at the relative path `stored` and a healthy one. */
+function brokenThenHealthy(stored: string): ActiveEnv[] {
+  return [
+    makeActiveEnv({
+      id: 'env-broken',
+      codebase_id: 'broken',
+      codebase_name: 'broken',
+      codebase_default_cwd: stored,
+    }),
+    makeActiveEnv({ id: 'env-healthy', codebase_id: 'healthy', codebase_name: 'healthy' }),
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -191,6 +220,28 @@ describe('listEnvironments', () => {
       "platform 'removed-chat' is not registered"
     );
   });
+
+  test.each(RELATIVE_PATHS)('lists a project stored at %j with its repair', async stored => {
+    mockListAllActiveWithCodebase.mockResolvedValueOnce(brokenThenHealthy(stored));
+    mockListByCodebaseWithAge.mockImplementation(async id => [
+      makeEnvWithAge({ id: `env-${id}`, codebase_id: id }),
+    ]);
+
+    const listed = await listEnvironments();
+
+    expect(listed.map(({ codebaseId, environments }) => [codebaseId, environments[0]?.id])).toEqual(
+      [
+        ['broken', 'env-broken'],
+        ['healthy', 'env-healthy'],
+      ]
+    );
+    expect(listed[0]?.problem).toEqual({
+      kind: 'relative_path',
+      message: expect.stringContaining(REPAIR),
+    });
+    expect(listed[1]).not.toHaveProperty('problem');
+    expect(mockLstat).not.toHaveBeenCalled();
+  });
 });
 
 describe('listWorktreeCodebases', () => {
@@ -208,7 +259,12 @@ describe('listWorktreeCodebases', () => {
     mockLstat.mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
 
     expect(await listWorktreeCodebases()).toEqual([
-      { codebaseId: 'cb-1', repositoryUrl: 'https://github.com/owner/repo', defaultCwd: '/gone' },
+      {
+        codebaseId: 'cb-1',
+        name: 'test-project',
+        repositoryUrl: 'https://github.com/owner/repo',
+        defaultCwd: '/gone',
+      },
     ]);
     expect(mockWithCheckoutRemoval).not.toHaveBeenCalled();
   });
@@ -272,6 +328,20 @@ describe('sweepMergedCleanup', () => {
       releaseGone: false,
     });
     expect(totals).toEqual({ cleaned: 1, skipped: 0, failed: 1, notChecked: 0 });
+  });
+
+  // On releaseGone a relative path that looks missing would release the project's records.
+  test.each(RELATIVE_PATHS)('never sweeps a project stored at %j', async stored => {
+    mockListAllActiveWithCodebase.mockResolvedValueOnce(brokenThenHealthy(stored));
+
+    const { projects, totals } = await sweepMergedCleanup({ releaseGone: true });
+
+    expect(projects).toMatchObject([
+      { codebaseId: 'broken', kind: 'failed', error: expect.stringContaining(REPAIR) },
+      { codebaseId: 'healthy', kind: 'swept' },
+    ]);
+    expect(mockCleanupMergedWorktrees.mock.calls.map(([id]) => id)).toEqual(['healthy']);
+    expect(totals.failed).toBe(1);
   });
 
   test("counts a gone repository's records as not checked, or by what releasing did", async () => {
@@ -348,6 +418,10 @@ describe('sweepStaleCleanup', () => {
     holder = null;
     mockFindStaleEnvironments.mockReset();
     mockFindStaleEnvironments.mockResolvedValue([stale]);
+    mockJudgeSweptBranch.mockReset();
+    mockJudgeSweptBranch.mockResolvedValue({ kind: 'unmerged' });
+    mockJudgeStaleness.mockReset();
+    mockJudgeStaleness.mockResolvedValue({ kind: 'stale' });
     mockCheckRemoval.mockReset();
     mockCheckRemoval.mockResolvedValue(freeRemoval);
     mockRemoveEnvironment.mockReset();
@@ -387,6 +461,31 @@ describe('sweepStaleCleanup', () => {
     expect(mockRemoveEnvironment).toHaveBeenCalledWith(stale, { release: freeRemoval.release });
     expect(mockReapContainerEnvironments).toHaveBeenCalledWith(3, 'cb-1');
     expect(totals).toEqual({ cleaned: 1, skipped: 0, failed: 0, notChecked: 0 });
+  });
+
+  test('keeps a worktree the shared judgment keeps, before any removal check', async () => {
+    mockJudgeStaleness.mockResolvedValueOnce({ kind: 'kept', reason: 'PR is open' });
+
+    const { project, totals } = await sweptProject();
+
+    expect(project.worktrees).toMatchObject([{ outcome: 'skipped', reason: 'PR is open' }]);
+    expect(mockCheckRemoval).not.toHaveBeenCalled();
+    expect(mockRemoveEnvironment).not.toHaveBeenCalled();
+    expect(totals).toEqual({ cleaned: 0, skipped: 1, failed: 0, notChecked: 0 });
+  });
+
+  test('reports a judgment that failed, never as age, and goes on to the next', async () => {
+    mockFindStaleEnvironments.mockResolvedValueOnce([stale, stale]);
+    mockJudgeSweptBranch.mockRejectedValueOnce(new Error('fetch failed'));
+
+    const { project, totals } = await sweptProject();
+
+    expect(project.worktrees).toMatchObject([
+      { outcome: 'failed', reason: 'fetch failed' },
+      { outcome: 'cleaned' },
+    ]);
+    expect(mockRemoveEnvironment).toHaveBeenCalledTimes(1);
+    expect(totals).toEqual({ cleaned: 1, skipped: 0, failed: 1, notChecked: 0 });
   });
 
   test('keeps a worktree the check blocks, or the removal claim refuses or holds', async () => {
@@ -436,6 +535,19 @@ describe('sweepStaleCleanup', () => {
       { outcome: 'cleaned' },
     ]);
     expect(totals).toEqual({ cleaned: 1, skipped: 0, failed: 2, notChecked: 0 });
+  });
+
+  test('a failed check says what to do about a directory Git no longer tracks', async () => {
+    mockFindStaleEnvironments.mockResolvedValueOnce([stale]);
+    mockCheckRemoval.mockRejectedValueOnce(new Error('fatal: not a git repository'));
+    isWorktreeRegisteredSpy.mockResolvedValue(false);
+
+    expect((await sweptProject()).project.worktrees).toMatchObject([
+      {
+        outcome: 'failed',
+        reason: `fatal: not a git repository. Archon keeps the directory at ${stale.working_path} because it cannot verify it as its worktree: check it, and if nothing in it is needed, delete it by hand and the next cleanup clears the environment.`,
+      },
+    ]);
   });
 
   test('counts container failures with the worktrees', async () => {
@@ -490,6 +602,36 @@ describe('sweepStaleCleanup', () => {
     ]);
     expect(projects[2]?.error).toBeUndefined();
     expect(totals).toEqual({ cleaned: 2, skipped: 0, failed: 2, notChecked: 0 });
+  });
+
+  test.each(RELATIVE_PATHS)('leaves a project stored at %j alone, containers too', async stored => {
+    const [broken, healthy] = brokenThenHealthy(stored);
+    mockListAllActiveWithCodebase.mockResolvedValueOnce([broken, healthy]);
+    // Unguarded, the broken project's record would be retired as a ghost.
+    mockListByCodebaseWithAge.mockImplementation(async id =>
+      id === 'broken' ? [makeEnvWithAge({ id: 'env-broken', working_path: '/w/ghost' })] : []
+    );
+    missing('/w/ghost');
+    mockFindStaleEnvironments.mockResolvedValueOnce([broken, healthy]);
+
+    const { projects, totals } = await sweepStaleCleanup(7);
+
+    expect(projects).toMatchObject([
+      {
+        codebaseId: 'broken',
+        error: expect.stringContaining(REPAIR),
+        ghostsReconciled: 0,
+        worktrees: [],
+      },
+      { codebaseId: 'healthy', worktrees: [{ envId: 'env-healthy', outcome: 'cleaned' }] },
+    ]);
+    expect(mockLstat.mock.calls.map(([path]) => path)).not.toContain(stored);
+    expect(mockWithCheckoutRemoval).not.toHaveBeenCalled();
+    expect(mockCheckRemoval.mock.calls.map(([env, repo]) => [env.id, repo])).toEqual([
+      ['env-healthy', '/repo'],
+    ]);
+    expect(mockReapContainerEnvironments.mock.calls).toEqual([[7, 'healthy']]);
+    expect(totals).toEqual({ cleaned: 1, skipped: 0, failed: 1, notChecked: 0 });
   });
 
   // Age says nothing about whether a disk is unplugged: only the merged cleanup releases
@@ -750,7 +892,7 @@ describe('completeBranch', () => {
         ok: false,
         refusal: {
           code: 'not_removable',
-          message: `Branch done kept: ${unproven.message}; force does not override an ownership check`,
+          message: `Branch done kept: ${unproven.message}; force does not override an ownership check. Archon keeps the directory at /w/done because it cannot verify it as its worktree: check it, and if nothing in it is needed, delete it by hand and complete the branch again.`,
         },
       });
     }
@@ -773,7 +915,7 @@ describe('completeBranch', () => {
       refusal: {
         code: 'removal_incomplete',
         message:
-          'Completing done did not finish: its worktree was removed but the directory is not clean, and its local branch was not attempted. Its registration stays active; completing it again finishes the removal. Warnings: could not prune.',
+          'Completing done did not finish: its worktree was removed but the directory is not clean, and its local branch was not attempted. Its registration stays active. Once nothing is left at /w/done, completing it again finishes the removal. Warnings: could not prune.',
       },
     });
   });

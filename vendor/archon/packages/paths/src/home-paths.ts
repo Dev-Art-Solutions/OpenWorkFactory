@@ -152,8 +152,9 @@ function trimTrailingSep(p: string, pathApi: PathSemantics): string {
 }
 
 /**
- * True when `candidate` is inside this host's Archon workspaces root, the tree
- * Archon clones into and manages. The one answer to "is this path Archon-managed".
+ * True when `candidate` is inside this host's Archon workspaces root. It says where a path is,
+ * not whose it is: an operator can register a directory of their own there. Whether Archon
+ * cloned a project's checkout is `managedCheckoutPath`.
  */
 export function isInsideArchonWorkspaces(candidate: string): boolean {
   return isPathInside(getArchonWorkspacesPath(), candidate);
@@ -212,6 +213,11 @@ export function getTriggerHostPath(archonHome: string = getArchonHome()): string
 /** Where forge plugins keep answers to observe reads (`<ARCHON_HOME>/cache/forge`), one directory each. */
 export function getForgeReadCachePath(archonHome: string = getArchonHome()): string {
   return join(archonHome, 'cache', 'forge');
+}
+
+/** Where `archon docs` writes its version's documentation (`<ARCHON_HOME>/cache/docs`), one folder per version. */
+export function getDocsCachePath(archonHome: string = getArchonHome()): string {
+  return join(archonHome, 'cache', 'docs');
 }
 
 /** Path to the compiled CLI discovery manifest (`<ARCHON_HOME>/install.json`). */

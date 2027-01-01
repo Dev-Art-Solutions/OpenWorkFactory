@@ -11,7 +11,7 @@ export const projectDeclarations = declareOperations({
     http: {
       method: 'get',
       summary:
-        'Every registered project: its id and name, which every operation that names a project takes, its kind, its project key, which the hold, attention and state operations also take, its checkout path and its base branch. A row whose stored path is not absolute, or whose checkout no longer exists, is still listed and carries a problem: its kind (relative_path or missing_checkout) and a message naming its repair',
+        'Every registered project: its id, name and project key, any of which every operation that names a project takes, its kind, its checkout path and its base branch. The key is null for a project whose stored path gives it none. A row whose stored path is not absolute, or whose checkout no longer exists or cannot be read, is still listed and carries a problem: its kind (relative_path, missing_checkout or unreadable_checkout) and a message naming its repair. When several projects share a remote, the oldest stands for it and each other row names that project in duplicateOf',
       failure: 'Failed to read the projects',
     },
   },
@@ -22,6 +22,7 @@ export const projectDeclarations = declareOperations({
     // every run in it.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         url: {
@@ -63,13 +64,14 @@ export const projectDeclarations = declareOperations({
     action: 'rename',
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         project: {
           kind: 'string',
           required: true,
-          value: '<id|name>',
-          description: 'The project, by ID or exact name',
+          value: '<id|name|key>',
+          description: 'The project, by id, name or key',
         },
         name: {
           kind: 'string',
@@ -98,13 +100,14 @@ export const projectDeclarations = declareOperations({
     action: 'move',
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         project: {
           kind: 'string',
           required: true,
-          value: '<id|name>',
-          description: 'The project, by ID or exact name',
+          value: '<id|name|key>',
+          description: 'The project, by id, name or key',
         },
         path: {
           kind: 'path',
@@ -126,13 +129,14 @@ export const projectDeclarations = declareOperations({
     action: 'set',
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         project: {
           kind: 'string',
           required: true,
-          value: '<id|name>',
-          description: 'The project, by ID or exact name',
+          value: '<id|name|key>',
+          description: 'The project, by id, name or key',
         },
         baseBranch: {
           kind: 'string',
@@ -157,13 +161,15 @@ export const projectDeclarations = declareOperations({
     action: 'remove',
     permission: 'admin',
     readOnly: false,
+    deletes:
+      "The worktrees of the project, with the git-ignored files in them, its registration and its stored env vars. A worktree with uncommitted changes keeps the project. When the project's own folder is gone, worktree folders stay on disk and the result names them.\nFor a project Archon cloned, the whole clone: uncommitted files, unpushed commits and local branches. A directory registered in place is kept, and the result names its path. A repository registered at the exact folder Archon would clone it into counts as the clone.\nLogs, artifacts and state are kept, and the result names their folder.\nWith force: also checkouts that a run, a waiting start or an open ask still holds, and any checkout of another project inside the clone.",
     cli: {
       input: {
         project: {
           kind: 'string',
           required: true,
-          value: '<id|name>',
-          description: 'The project, by ID or exact name',
+          value: '<id|name|key>',
+          description: 'The project, by id, name or key',
         },
         force: {
           kind: 'boolean',

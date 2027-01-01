@@ -24,7 +24,8 @@ export const NODE_STATE_EVENT_TYPES = [
   ...Object.values(NODE_EXECUTION_EVENT_TYPES),
   ...Object.values(NODE_REPLAY_EVENT_TYPES),
   // Follows the failed attempt's own `node_failed`. `data` carries `nodeId`, `retry_class`,
-  // `retry_attempt`, `max_retries`, `delay_ms` and, for a loop iteration, `iteration`.
+  // `retry_attempt`, `max_retries`, `delay_ms`, for a loop iteration `iteration`, and for an
+  // agent attempt `checkout_recovery`.
   NODE_RETRY_SCHEDULED_EVENT_TYPE,
 ] as const;
 
@@ -111,9 +112,7 @@ export const DURABLE_WORKFLOW_EVENT_TYPES = [
 ] as const;
 export type DurableWorkflowEventType = (typeof DURABLE_WORKFLOW_EVENT_TYPES)[number];
 export type DurableNodeEventInput =
-  | NodeStateEventInput
-  | SerializedDeferredNodeUsageEvent
-  | RunBudgetWorkUnitEvent;
+  NodeStateEventInput | SerializedDeferredNodeUsageEvent | RunBudgetWorkUnitEvent;
 
 export const WORKFLOW_EVENT_TYPES = [
   'run_attention_changed',
@@ -184,8 +183,8 @@ export const WORKFLOW_EVENT_TYPES = [
   // paused instead of failed. `data` carries `node_id`, `path` (when known), `error` and
   // `retry_at`; any host that can read the source continues it.
   'source_released',
-  // An operator's pause request took effect at a node boundary: the run moved from running
-  // to paused in the same transaction. `data` carries `requested` (who asked, through
+  // An operator's pause request took effect between nodes, loop rounds or list items: the run
+  // moved from running to paused in the same transaction. `data` carries `requested` (who asked, through
   // which surface, when) and `paused_at`.
   'operator_paused',
   'workflow_artifact',

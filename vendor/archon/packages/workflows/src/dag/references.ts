@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { InvocationListings } from '../invocation-listings';
 import {
   type WorkflowRun,
@@ -29,11 +29,18 @@ import {
   assertSupportedOutputRefs,
   substituteTemplate,
   inputRefToken,
+  type InputScope,
   isAbsentInputForward,
   resolveInputValue,
 } from '../output-ref';
+import { shellInputRefToken } from '../exec-input-references';
 import { readComposedMeta } from '../compiled-command';
-import { substituteWorkflowVariables, type TemplateReferences } from '../workflow-variables';
+import {
+  substituteWorkflowVariables,
+  waitQuestionTokens,
+  type TemplateReferences,
+  type WaitQuestionValues,
+} from '../workflow-variables';
 import {
   type AttentionOption,
   type AttentionRecommendation,
@@ -43,6 +50,7 @@ import {
   attentionRecommendationSchema,
   type WaitCondition,
 } from '../schemas/wait-node';
+import { artifactPointerSchema, type ArtifactPointer } from '../schemas/artifact-pointer';
 import { getLog } from './log';
 import type { RunLayersContext } from './run-context';
 import { type LoopBodyScope, loopScopeTokens, substituteLoopBodyText } from './loop-scope';
@@ -52,8 +60,7 @@ import { shellQuoteOrFile } from './shell-quote';
  * Resolve this run's named inputs (#2470) from its row's `metadata.inputs`. A fresh run
  * writes its complete `$INPUTS` there when it starts (pack settings, declared defaults,
  * supplied values); a `workflow:` child's parent first stamps its `with:` map there at
- * spawn. Threaded into every AI/prompt substitution so `$INPUTS.<name>`
- * resolves, and mangled to `INPUTS_<UPPER_SNAKE>` env vars for bash/script nodes.
+ * spawn. Nodes read it as `RunDerived.inputs`, never from the row.
  * Values are logical JSON values (#2637): `readSubrunMetadata` prefers the
  * `inputs_values` sibling key and degrades to the legacy text map.
  */
@@ -70,12 +77,13 @@ export function resolveRunInputs(
  * their full run unchanged.
  */
 export interface ShellInputContext {
-  workflowRun: Pick<WorkflowRun, 'id' | 'user_message' | 'metadata'>;
+  workflowRun: Pick<WorkflowRun, 'id' | 'user_message'>;
+  /** The run's `$INPUTS`. */
+  inputs: InputScope;
   artifactsDir: string;
   stateDir: string;
   baseBranch: string;
   docsDir: string;
-  issueContext?: string;
   nodeOutputs: Map<string, NodeOutput>;
   loopBodyScopes: readonly LoopBodyScope[];
 }
@@ -88,33 +96,28 @@ export interface ShellInputContext {
  *   - the node's COMPOSED inputs (#1764) — the contract-resolved `inputs:` of the workflow
  *     this node was authored in, stamped at expansion when it arrived through `include:`.
  *     These win: a node's own file is the nearer contract. This bag is their only channel
- *     into a shell or script: the include `$INPUTS` macro rewrites a bash body to a quoted
- *     reference to it and refuses an inline script body (#2115). A directive (#5760) resolves.
+ *     into a shell or script: `$INPUTS.<name>` in a bash body is rendered as a read of it
+ *     (exec-input-references.ts), and a script body that names one is refused (#2115).
  *   - node-local `with:` bindings on script nodes (#2637), the nearest contract.
  *
- * A composed value resolves like a `workflow:` node's `with:` template — workflow variables
- * (NOT shell-safe: these become env values, never shell source) and `$node.output` refs —
- * resolved here rather than at load because a value may hold
+ * A composed value resolves like a `workflow:` node's `with:` value, through
+ * {@link resolveWorkflowValue} (its text is NOT shell-safe: these become env values, never
+ * shell source), and here rather than at load because a value may hold
  * `$ARTIFACTS_DIR` or a ref that only exists at run time. Values are never shell-escaped:
  * the env bag is itself the injection-safe channel (#2115), which is why they never touch
  * the script source.
  *
- * `runInputs` is explicit for the same reason as in {@link resolveNodeBindings}: the
- * dry-run simulator builds the bag with this function and passes its effective input map,
- * so the preview cannot drift from the real run.
+ * The dry-run simulator builds the bag with this function too, so the preview cannot drift
+ * from the real run.
  */
-export function inputEnvVars(
-  node: DagNode,
-  ctx: ShellInputContext,
-  runInputs: Record<string, JsonValue> | undefined = resolveRunInputs(ctx.workflowRun)
-): NodeInputEnvironment {
+export function inputEnvVars(node: DagNode, ctx: ShellInputContext): NodeInputEnvironment {
   const env: NodeJS.ProcessEnv = {};
   const names = new Map<string, string>();
   const set = (name: string, text: string): void => {
     env[inputEnvKey(name)] = text;
     names.set(inputEnvKey(name), name);
   };
-  for (const [name, value] of Object.entries(runInputs ?? {})) {
+  for (const [name, value] of Object.entries(ctx.inputs.values)) {
     // Canonical text (#2637): env vars are text, so a typed input rides its one
     // deterministic representation (strings raw, everything else JSON text).
     set(name, canonicalValueText(value));
@@ -126,16 +129,14 @@ export function inputEnvVars(
     // Overridden by the node's own binding below, so never resolved (it could fail the node).
     if (
       !Object.hasOwn(ownWith ?? {}, name) &&
-      !isAbsentInputForward(name, value, runInputs, composed?.forwarded ?? [])
+      !isAbsentInputForward(name, value, ctx.inputs, composed?.forwarded ?? [])
     )
-      set(name, composedInputText(node.id, name, value, ctx, runInputs));
+      set(name, canonicalValueText(resolveWorkflowValue(node.id, name, value, ctx, false)));
   }
   // Node-local bindings (#2637): a script node's own `with:` map, the NEAREST source, so it
   // wins over composed and run inputs. Resolution failures throw and fail the node.
   if (ownWith !== undefined) {
-    for (const [name, value] of Object.entries(
-      resolveNodeBindings(node.id, ownWith, ctx, runInputs)
-    )) {
+    for (const [name, value] of Object.entries(resolveNodeBindings(node.id, ownWith, ctx))) {
       set(name, canonicalValueText(value));
     }
   }
@@ -148,88 +149,67 @@ export interface NodeInputEnvironment {
   readonly names: ReadonlyMap<string, string>;
 }
 
-/** Only strings carry templates/refs; a directive resolves; other typed values pass as-is. */
-function composedInputText(
-  nodeId: string,
-  name: string,
-  value: JsonValue,
-  ctx: ShellInputContext,
-  runInputs: Record<string, JsonValue> | undefined
-): string {
-  if (typeof value === 'string') return resolveValueTemplate(value, ctx, runInputs);
-  if (isBindingDirectiveShape(value))
-    return canonicalValueText(resolveBindingDirective(nodeId, name, value, ctx));
-  return canonicalValueText(value);
-}
-
 /**
  * The logical value of one whole `$node.output[.field]` reference (#2637): the
  * producer's parsed structured payload when it has one (else its output text) for
  * the unfielded form, and the raw field value under the strict no-silent-drop
  * contract for the fielded form (declared-optional-absent → '').
  *
- * A failed producer never resolves here, fielded or not (#2713): `resolveBindingDirective`
- * already guards its own call below before reaching this function, so the check below only
- * ever fires for this function's OTHER caller, `resolveWorkflowValue`'s whole-ref tier — the
- * plain (non-directive) `with:` value on a script/command node, a `workflow:` node's `with:`,
- * or `fan_out`'s static `with:`, none of which had #2710's guard. Routes through
- * `assertProducerNotFailed` in output-ref.ts (#2722), which every other whole-text reader
- * of `nodeOutputs` shares.
+ * The unfielded form does not look at the producer's state: `resolveBindingDirective`, its
+ * only caller for that form, has already refused a producer that did not run or failed. The
+ * fielded form is refused inside `resolveNodeOutputField` (#2713).
  */
-export function wholeRefLogicalValue(
+function wholeRefLogicalValue(
   producer: NodeOutput,
   nodeId: string,
   field: string | undefined,
   reference: string
 ): JsonValue {
   if (field === undefined) {
-    assertProducerNotFailed(
-      producer,
-      failed =>
-        `Binding value '$${nodeId}.output' references node '${nodeId}', but it failed ` +
-        `(${failed.error}), so its output cannot be trusted. Fix the failure, or guard ` +
-        "the referencing node with a 'when:' condition that excludes the failed branch."
-    );
     const structured = 'structuredOutput' in producer ? producer.structuredOutput : undefined;
     // Provider payloads are ajv-validated / DB-round-tripped JSON, so the cast
     // asserts what production already guarantees.
     return structured !== undefined ? (structured as JsonValue) : producer.output;
   }
-  // A failed producer's fielded form is rejected inside resolveNodeOutputField itself
-  // (#2713) — the same 'producer-failed' guard as the unfielded branch above.
   const resolution = resolveNodeOutputField(producer, nodeId, field, reference);
   return resolution.kind === 'empty' ? '' : (resolution.value as JsonValue);
 }
 
 /**
- * Resolve one `with:` value to its logical JSON value (#2637).
+ * Resolve one `with:` value to its logical JSON value (#2637). `consumerId` and `name` are
+ * the node and binding a refusal names.
  *
- * Three tiers, in order:
- *  - a non-string literal (boolean/number/null/array/object) passes through as-is;
- *  - a string that is EXACTLY one whole `$INPUTS.<name>` or `$node.output[.field]`
- *    reference resolves to the LOGICAL value (type preserved);
+ * In order:
+ *  - a binding directive `{ from, if_skipped? }` resolves as {@link resolveBindingDirective};
+ *  - any other non-string literal (boolean/number/null/array/object) passes through as-is;
+ *  - a string that is EXACTLY one whole `$INPUTS.<name>` reference resolves to the
+ *    LOGICAL value (type preserved);
+ *  - a string that is EXACTLY one whole `$node.output[.field]` reference means
+ *    `{ from: <reference> }`, so a producer that did not run, or failed, throws (#8609);
  *  - any other string is a template: text substitution (workflow vars and
  *    `$node.output` refs), exactly as `input:` resolves.
  *
- * `strictWholeRef` selects the unknown-producer posture for the unfielded whole-ref
- * form: node-local bindings are a new surface and FAIL (with a did-you-mean hint);
- * `workflow:`/fan-out `with:` values keep the template path's historical lenient ''
- * so pre-#2637 workflows resolve byte-identically. Fielded refs fail everywhere.
+ * `strictWholeRef` only decides what an unfielded reference to a node with NO recorded
+ * output does: node-local bindings FAIL (with a did-you-mean hint); `workflow:`/fan-out
+ * `with:` values and composed inputs keep the template path's lenient ''. Fielded refs
+ * fail everywhere.
  */
 export function resolveWorkflowValue(
+  consumerId: string,
+  name: string,
   rawValue: JsonValue,
   ctx: ShellInputContext,
-  runInputs: Record<string, JsonValue> | undefined,
   strictWholeRef: boolean
 ): JsonValue {
+  if (isBindingDirectiveShape(rawValue))
+    return resolveBindingDirective(consumerId, name, rawValue, ctx);
   if (typeof rawValue !== 'string') return rawValue;
   const inputsName = parseWholeInputsRef(rawValue);
-  if (inputsName !== undefined) return resolveInputValue(inputsName, runInputs);
+  if (inputsName !== undefined) return resolveInputValue(inputsName, ctx.inputs);
   const wholeRef = parseWholeOutputRef(rawValue);
   if (wholeRef !== undefined) {
-    const producer = ctx.nodeOutputs.get(wholeRef.nodeId);
-    if (producer !== undefined) {
-      return wholeRefLogicalValue(producer, wholeRef.nodeId, wholeRef.field, rawValue.trim());
+    if (ctx.nodeOutputs.has(wholeRef.nodeId)) {
+      return resolveBindingDirective(consumerId, name, { from: rawValue.trim() }, ctx);
     }
     if (wholeRef.field !== undefined) {
       throw new OutputRefError(wholeRef.nodeId, wholeRef.field, 'unknown-node', {
@@ -248,22 +228,19 @@ export function resolveWorkflowValue(
           `${hint} Fix the id, or add '${wholeRef.nodeId}' to depends_on.`
       );
     }
-    // Lenient legacy surface: fall through to the template path, which resolves the
-    // unknown whole-text ref to '' with a warn — byte-identical to pre-#2637.
+    // Lenient surface: fall through to the template path, which resolves the unknown
+    // whole-text ref to '' with a warn.
   }
-  return resolveValueTemplate(rawValue, ctx, runInputs);
+  return resolveValueTemplate(rawValue, ctx);
 }
 
 /**
- * Resolve a value template (a `with:` value, a composed input) to text: workflow variables
- * — never shell-safe, a value is delivered as data, not shell source — and `$node.output`
+ * Resolve a value template to text: a `with:` value that is not one whole reference,
+ * `fan_out.items`, or a `workflow:` node's `input:`. It replaces workflow variables — never
+ * shell-safe, a value is delivered as data, not shell source — and `$node.output`
  * references, in one pass.
  */
-export function resolveValueTemplate(
-  template: string,
-  ctx: ShellInputContext,
-  runInputs: Record<string, JsonValue> | undefined
-): string {
+export function resolveValueTemplate(template: string, ctx: ShellInputContext): string {
   return substituteWorkflowVariables(
     template,
     ctx.workflowRun.id,
@@ -271,14 +248,13 @@ export function resolveValueTemplate(
     ctx.artifactsDir,
     ctx.baseBranch,
     ctx.docsDir,
-    ctx.issueContext,
     undefined,
     {
       stateDir: ctx.stateDir,
-      inputs: runInputs,
+      inputs: ctx.inputs,
       references: nodeTemplateReferences(template, ctx),
     }
-  ).prompt;
+  );
 }
 
 /**
@@ -287,23 +263,21 @@ export function resolveValueTemplate(
  * A plain-object value is the explicit binding directive `{ from, if_skipped? }`:
  * `from` reads one whole upstream ref; a producer that did not run (skipped or
  * pending — reachable under `trigger_rule: all_done` across a skipped branch)
- * takes `if_skipped` instead, and without one the node fails with the fix named.
+ * takes `if_skipped` instead, and without one the node fails with the fix named. A plain
+ * whole reference is the same read with no `if_skipped`.
  * A typed-outputs directive `{ outputs }` never reaches here unresolved: `bindTypedOutputs`
  * has already replaced it with its array, which passes through as a literal.
  * Everything else resolves through {@link resolveWorkflowValue} in strict mode.
  * The loader guarantees bound producers are upstream `depends_on`, so resolution
  * here is a per-node pre-step with no new scheduling.
  *
- * `runInputs` is explicit (not derived from ctx) so the dry-run simulator can pass
- * its effective input map — its synthetic context carries no run metadata. Exported
- * for that simulator only; it must resolve bindings with THIS function so preview
- * and execution cannot drift (#2637 R2).
+ * Exported for the dry-run simulator, which must resolve bindings with THIS function so
+ * preview and execution cannot drift (#2637 R2).
  */
 export function resolveNodeBindings(
   consumerId: string,
   withMap: Record<string, JsonValue | BindingDirective>,
-  ctx: ShellInputContext,
-  runInputs: Record<string, JsonValue> | undefined
+  ctx: ShellInputContext
 ): Record<string, JsonValue> {
   const resolved: Record<string, JsonValue> = {};
   for (const [name, rawValue] of Object.entries(withMap)) {
@@ -333,7 +307,7 @@ export function resolveNodeBindings(
     resolved[name] =
       checkoutProducer !== undefined
         ? resolveExecutionCheckoutStart(ctx.nodeOutputs.get(checkoutProducer), checkoutProducer)
-        : resolveWorkflowValue(rawValue, ctx, runInputs, true);
+        : resolveWorkflowValue(consumerId, name, rawValue, ctx, true);
   }
   return resolved;
 }
@@ -363,8 +337,9 @@ export function resolveBindingDirective(
     throw new Error(
       `Node '${consumerId}' binding '${name}' reads '${directive.from}', but node ` +
         `'${ref.nodeId}' did not run (skipped or pending), so it has no output to read. ` +
-        "Declare 'if_skipped:' on the binding to supply a default for that branch, or " +
-        `guard '${consumerId}' with a 'when:' condition.`
+        'To supply a value for that case, write the binding as ' +
+        `{ from: '${directive.from}', if_skipped: <value> }, or guard '${consumerId}' ` +
+        "with a 'when:' condition."
     );
   }
   // A failed producer never falls back to `if_skipped` (#2696): that default exists for
@@ -462,12 +437,11 @@ function missingNodeOutputRef(
   escapedForBash: boolean,
   requiredContext?: RequiredOutputRefContext
 ): string {
-  // A `.field` ref that resolves to no output (for example, a programmatically
-  // constructed definition that bypassed discovery, or a real producer whose
-  // output is unavailable on this execution path) fails the consuming node loudly,
-  // matching the strict
-  // no-silent-drop posture for known-producer field access below. The whole-text
-  // `$id.output` form stays lenient ('') by default as a long-documented surface.
+  // The loader refuses a reference to a node that is not upstream, so this is reached
+  // only by a definition built in code that skipped the loader, or by a run admitted
+  // before the loader refused it. A `.field` ref fails the consuming node loudly,
+  // matching the strict no-silent-drop posture for known-producer field access below.
+  // The whole-text `$id.output` form stays lenient ('') so an admitted run goes on.
   // `until_bash` opts into requiredContext because empty text would become an
   // input to a completion decision rather than merely missing display text.
   if (field) {
@@ -589,8 +563,8 @@ export type TextSurface = 'prompt' | 'shell' | 'script';
 /**
  * The reference grammars a node's own template resolves in the same pass as its workflow
  * variables (#4046): every enclosing loop_group scope, outermost first, then `$node.output`.
- * Unsupported output paths are rejected on the template itself, never on a value
- * substituted into it.
+ * A shell template's `$INPUTS.<name>` comes first, as a read of the environment. Unsupported
+ * output paths are rejected on the template itself, never on a value substituted into it.
  */
 export function nodeTemplateReferences(
   template: string,
@@ -600,7 +574,10 @@ export function nodeTemplateReferences(
 ): TemplateReferences {
   assertSupportedOutputRefs(template);
   return {
-    before: sources.loopBodyScopes.flatMap(scope => loopScopeTokens(scope, surface)),
+    before: [
+      ...(surface === 'shell' ? [shellInputRefToken(template)] : []),
+      ...sources.loopBodyScopes.flatMap(scope => loopScopeTokens(scope, surface)),
+    ],
     after: [
       nodeOutputRefToken(
         sources.nodeOutputs,
@@ -635,17 +612,25 @@ export function substituteNodeOutputRefs(
 }
 
 /**
- * Substitute an attention wait's message: node outputs, enclosing loop scopes and
- * `$INPUTS`, and no other workflow variable. The dry run renders the same field through
- * this function so its preview cannot drift from what the operator receives.
+ * Substitute a wait's text: node outputs, enclosing loop scopes and `$INPUTS`. An attention
+ * wait's question also passes the run's `values`, which fill `WAIT_QUESTION_VARIABLES`; every
+ * other workflow variable stays literal, and `archon validate workflows` reports it. An event
+ * name passes none, so the signal that wakes it does not change. The dry run renders the
+ * question through this function so its preview cannot drift from what the operator receives.
  */
 export function substituteWaitMessage(
   text: string,
   sources: TemplateSources,
-  inputs: Record<string, JsonValue> | undefined
+  inputs: InputScope,
+  values?: WaitQuestionValues
 ): string {
   const { before, after } = nodeTemplateReferences(text, sources);
-  return substituteTemplate(text, [...before, inputRefToken(inputs), ...after]);
+  return substituteTemplate(text, [
+    ...before,
+    ...(values === undefined ? [] : waitQuestionTokens(values)),
+    inputRefToken(inputs),
+    ...after,
+  ]);
 }
 
 /**
@@ -704,15 +689,47 @@ export function resolveAttentionOptions(
 }
 
 /**
- * Resolve everything an attention wait asks with when it pauses: its options and its
- * recommendation, references read and held to the literal rules, and the two checked
- * against each other as the load check checks literal ones.
+ * Resolve the files an attention wait names, from its literal pointers, whose text `render`
+ * fills, or from one whole reference. Whether each file is there is the pause's to find out.
+ */
+function resolveAttentionArtifacts(
+  nodeId: string,
+  artifacts: ArtifactPointer[] | string | undefined,
+  nodeOutputs: ReadonlyMap<string, NodeOutput>,
+  render: (text: string) => string
+): ArtifactPointer[] | undefined {
+  if (typeof artifacts !== 'string')
+    return artifacts?.map(file => ({
+      ...file,
+      run_id: render(file.run_id),
+      path: render(file.path),
+    }));
+  return resolveAttentionField(
+    nodeId,
+    'artifacts',
+    artifacts,
+    z.array(artifactPointerSchema),
+    'are not a valid list of artifact pointers (an array of { type, run_id, path })',
+    nodeOutputs
+  );
+}
+
+/**
+ * Resolve everything an attention wait asks with besides its text when it pauses: its
+ * options, its recommendation and the files it names, references read and held to the
+ * literal rules, and a recommendation checked against the options as the load check checks
+ * literal ones.
  */
 export function resolveAttentionDeclaration(
   nodeId: string,
   condition: Extract<WaitCondition, { kind: 'attention' }>,
-  nodeOutputs: ReadonlyMap<string, NodeOutput>
-): { options?: AttentionOption[]; recommendation?: AttentionRecommendation } {
+  nodeOutputs: ReadonlyMap<string, NodeOutput>,
+  render: (text: string) => string
+): {
+  options?: AttentionOption[];
+  recommendation?: AttentionRecommendation;
+  artifacts?: ArtifactPointer[];
+} {
   const declared = resolveAttentionOptions(nodeId, condition.options, nodeOutputs);
   const recommendation =
     typeof condition.recommendation === 'string'
@@ -730,13 +747,16 @@ export function resolveAttentionDeclaration(
     ...(declared !== undefined ? { options: declared } : {}),
     ...(recommendation !== undefined ? { recommendation } : {}),
     ...(condition.other === true ? { other: true } : {}),
+    ...(condition.deadlineMs !== undefined ? { deadline: true } : {}),
   });
   if (problem !== undefined) throw new Error(`Wait node '${nodeId}': ${problem}`);
   const options =
     condition.other === true ? [...(declared ?? []), OTHER_ATTENTION_OPTION] : declared;
+  const artifacts = resolveAttentionArtifacts(nodeId, condition.artifacts, nodeOutputs, render);
   return {
     ...(options !== undefined ? { options } : {}),
     ...(recommendation !== undefined ? { recommendation } : {}),
+    ...(artifacts !== undefined ? { artifacts } : {}),
   };
 }
 
@@ -754,10 +774,10 @@ export function aiConfigTextResolver(
     | 'artifactsDir'
     | 'baseBranch'
     | 'docsDir'
-    | 'issueContext'
     | 'stateDir'
     | 'nodeOutputs'
     | 'loopBodyScopes'
+    | 'inputs'
   >,
   listings: InvocationListings
 ): (text: string) => string {
@@ -769,13 +789,12 @@ export function aiConfigTextResolver(
       ctx.artifactsDir,
       ctx.baseBranch,
       ctx.docsDir,
-      ctx.issueContext,
       undefined,
       {
         stateDir: ctx.stateDir,
-        inputs: resolveRunInputs(ctx.workflowRun),
+        inputs: ctx.inputs,
         ...listings,
         references: nodeTemplateReferences(text, ctx),
       }
-    ).prompt;
+    );
 }

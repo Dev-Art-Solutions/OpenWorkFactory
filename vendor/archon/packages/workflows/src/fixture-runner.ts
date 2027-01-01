@@ -19,11 +19,16 @@
  *       review: { area: delivery }
  *     session-continues:         # the session a named resume's first reached turn
  *       report: fix              # continues: its source, or a newer upstream resumer
+ *     state:                     # state documents executed code finds, by name (exec-code only)
+ *       review/ledger: { seen: [] }
+ *     outputs:                   # what executed code must return, or part of it
+ *       check: { answer: "" }
+ *     returns: { answer: "" }    # what the workflow must return, or part of it
  *   exec-code: false             # opt into unstubbed executable bodies and loop probes
  *
  * Every remaining key is a node-id → stub-output entry, exactly what
  * `workflow run --dry-run --stubs` accepts. The only execution path is
- * `dryRunWorkflow`, so a fixture can never trigger a real run or provider call.
+ * `simulateWorkflow`, so a fixture can never trigger a real run or provider call.
  *
  * A fixture run reproduces both halves of a real run's source/target split (#2851).
  * SOURCE — named scripts and command files — resolves through one frozen
@@ -32,14 +37,13 @@
  * The TARGET that `exec-code: true` nodes execute against is a scratch worktree of the
  * caller repo's HEAD (see {@link withExecWorkspace}), never the operator's tree.
  */
-import { readdir, realpath, rm, stat } from 'node:fs/promises';
+import { realpath, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { createLogger, getArchonTempPath, isPathInside } from '@archon/paths';
 import { execFileAsync } from '@archon/git';
 import { runWorktreeCommand } from '@archon/git/worktree-command';
-import { readBundleIndex } from './defaults/bundle-inventory';
 import { isBinaryBuild } from './defaults/bundled-defaults';
 import {
   RESERVED_FIXTURE_KEYS,
@@ -47,15 +51,17 @@ import {
   dryRunIterationStubsSchema,
   type DryRunIterationStubs,
   dryRunResultSchema,
-  dryRunWorkflow,
   DryRunProbeTreeSurvivedError,
   formatDryRunTraceLine,
+  simulateWorkflow,
   summarizeTraceEntry,
   type DryRunResult,
+  type DryRunSimulation,
   type DryRunTraceEntry,
   type DryRunTraceSummary,
   type DryRunStubs,
 } from './dry-run';
+import { configCredentialValues } from './config-credentials';
 import type { WorkflowWithSource } from './schemas/workflow';
 import type { WorkflowConfig } from './deps';
 import type { ResolvedAiProfile } from './model-validation';
@@ -68,17 +74,20 @@ import {
   type WorkflowSourceRoots,
 } from './workflow-source';
 import type { LiveWorkflowSourceRoots } from './workflow-source/roots';
-import { FIXTURE_SUFFIX, FIXTURES_DIR } from './fixture-layout';
-import { parseYaml } from './loader';
+import { discoverFixtures, exists, type DiscoveredFixture } from './fixture-discovery';
+import { FIXTURE_SUFFIX } from './fixture-layout';
+import { jsonValueSchema } from './output-ref';
 import { attentionLabelsSchema } from './schemas/wait-node';
 import {
+  fixtureOutcomeFailure,
+  fixtureOutputsFailure,
   fixtureReachedFailure,
   fixtureResolvedTextFailure,
   fixtureSessionContinuesFailure,
   fixtureWaitLabelsFailure,
 } from './fixture-expectations';
 import { assertDisjointStubs } from './dry-run/stubs';
-import { firstOperationalFailure } from './dry-run/context';
+import { dryRunStateSchema } from './dry-run/store';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -103,6 +112,9 @@ export const fixtureDeclarationSchema = z
     'wait-labels': z.record(z.string(), attentionLabelsSchema).optional(),
     'session-continues': z.record(z.string(), z.string()).optional(),
     'iteration-stubs': dryRunIterationStubsSchema.optional(),
+    outputs: z.record(z.string(), jsonValueSchema).optional(),
+    returns: jsonValueSchema.optional(),
+    state: dryRunStateSchema.optional(),
   })
   .strict()
   .refine(decl => decl.expect !== 'failed' || decl['fail-node'] !== undefined, {
@@ -129,33 +141,25 @@ export function parseFixtureFile(text: string, path: string): ParsedFixtureFile 
     throw new Error(`Invalid fixture '${path}': expected one YAML mapping`);
   }
 
-  const entries = Object.entries(parsed as Record<string, unknown>);
-  const rest: [string, unknown][] = [];
-  let declaration: FixtureDeclaration = { expect: 'completed' };
-  let execCode = false;
-  for (const [key, value] of entries) {
-    if (!RESERVED_FIXTURE_KEYS.has(key)) {
-      rest.push([key, value]);
-      continue;
-    }
-    if (key === 'exec-code') {
-      if (typeof value !== 'boolean') {
-        throw new Error(`Invalid fixture '${path}': 'exec-code' must be true or false`);
-      }
-      execCode = value;
-      continue;
-    }
-    const result = fixtureDeclarationSchema.safeParse(value ?? {});
-    if (!result.success) {
-      const issues = result.error.issues
-        .map(issue => `${issue.path.join('.')}: ${issue.message}`)
-        .join('; ');
-      throw new Error(`Invalid fixture '${path}': 'fixture' block — ${issues}`);
-    }
-    declaration = result.data;
+  const { fixture, 'exec-code': execCode = false } = parsed as Record<string, unknown>;
+  if (typeof execCode !== 'boolean') {
+    throw new Error(`Invalid fixture '${path}': 'exec-code' must be true or false`);
   }
+  const block = fixtureDeclarationSchema.safeParse(fixture ?? {});
+  if (!block.success) {
+    const issues = block.error.issues
+      .map(issue => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ');
+    throw new Error(`Invalid fixture '${path}': 'fixture' block — ${issues}`);
+  }
+  const declaration = block.data;
+  if (declaration.state !== undefined && !execCode)
+    throw new Error(
+      `Invalid fixture '${path}': 'state' needs 'exec-code: true'; without it no code runs that could read it`
+    );
 
-  const stubsResult = dryRunStubsSchema.safeParse(Object.fromEntries(rest));
+  const nodeStubs = Object.entries(parsed).filter(([key]) => !RESERVED_FIXTURE_KEYS.has(key));
+  const stubsResult = dryRunStubsSchema.safeParse(Object.fromEntries(nodeStubs));
   if (!stubsResult.success) {
     const issues = stubsResult.error.issues
       .map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
@@ -184,139 +188,9 @@ function validateFixtureStubOwnership(
   return iterationStubs;
 }
 
-// Discovery walks user directories. This is a hang-guard margin for a pathological
-// tree, not a mirror of discovery's cap (MAX_DISCOVERY_DEPTH is 1, and the catalog
-// reaches one packaged-scanner level deeper): fixtures below the catalog's reach are
-// discovered here but can never match a loadable workflow.
-const MAX_WALK_DEPTH = 12;
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-interface DiscoveredFixture {
-  /** Display path relative to its discovery scope root, e.g. `sdlc/deliver/fixtures/clean.stubs.yaml`. */
-  readonly label: string;
-  /** Directory segments between the scope root and `fixtures/`, e.g. `['sdlc', 'deliver']`. */
-  readonly dirs: readonly string[];
-  readonly path: string;
-  readonly workflowNames: readonly string[];
-}
-
-/**
- * Collect every `*.yaml` sibling of a `fixtures/` dir and read its declared workflow
- * names. Sorted: these names reach the operator in a no-matching-workflow failure.
- */
-async function workflowNamesBeside(fixturesDir: string): Promise<string[]> {
-  const parent = join(fixturesDir, '..');
-  const names: string[] = [];
-  for (const entry of await readdir(parent)) {
-    if (!entry.endsWith('.yaml') && !entry.endsWith('.yml')) continue;
-    try {
-      const doc = parseYaml(await Bun.file(join(parent, entry)).text());
-      if (
-        doc !== null &&
-        typeof doc === 'object' &&
-        typeof (doc as { name?: unknown }).name === 'string'
-      ) {
-        names.push((doc as { name: string }).name);
-      }
-    } catch (error) {
-      getLog().debug(
-        { file: entry, error: (error as Error).message },
-        'fixture_runner.sibling_workflow_read_failed'
-      );
-    }
-  }
-  // Sorted, not merely deduped: two sibling workflow YAMLs beside one fixtures/ dir
-  // would otherwise yield names in filesystem order, and these reach the operator in
-  // a no-matching-workflow failure. Covered by the two-sibling test.
-  return [...new Set(names)].sort();
-}
-
-/** Every fixture file directly inside one `fixtures/` directory. */
-async function fixturesInDir(
-  scopeRoot: string,
-  workflowDir: string,
-  fixturesDir: string
-): Promise<DiscoveredFixture[]> {
-  const dirs = relative(scopeRoot, workflowDir)
-    .split(sep)
-    .filter(segment => segment.length > 0);
-  const workflowNames = await workflowNamesBeside(fixturesDir);
-  // No catch: the walk already saw this directory, so a read failure here is a real
-  // fault (EACCES/EIO), not an absence. Swallowing it would let `workflow test` exit 0
-  // having silently skipped a directory instead of certifying it.
-  const files = await readdir(fixturesDir);
-  return files
-    .filter(file => file.endsWith(FIXTURE_SUFFIX))
-    .map(file => ({
-      label: [...dirs, FIXTURES_DIR, file].join('/'),
-      dirs,
-      path: join(fixturesDir, file),
-      workflowNames,
-    }));
-}
-
-/** Depth-first walk below one scope root, in whatever order the filesystem yields. */
-async function walkForFixtures(
-  scopeRoot: string,
-  dir: string,
-  depth: number
-): Promise<DiscoveredFixture[]> {
-  if (depth > MAX_WALK_DEPTH) return [];
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  const found: DiscoveredFixture[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const path = join(dir, entry.name);
-    found.push(
-      ...(entry.name === FIXTURES_DIR
-        ? await fixturesInDir(scopeRoot, dir, path)
-        : await walkForFixtures(scopeRoot, path, depth + 1))
-    );
-  }
-  return found;
-}
-
-/**
- * Fixtures of every scope, in scope order and by label within a scope. The bundled root also
- * holds packs that do not ship, so there only the packs the bundle index lists are walked.
- */
-async function discoverFixtures(
-  scopes: readonly { root: string; bundled: boolean }[]
-): Promise<DiscoveredFixture[]> {
-  const seen = new Set<string>();
-  const found: DiscoveredFixture[] = [];
-  for (const { root, bundled } of scopes) {
-    if (!(await exists(root))) continue;
-    // Path targets compare against fixture paths by real path, so discovery reports
-    // canonical spellings and a target spelled through a symlink still matches
-    // (e.g. macOS /tmp → /private/tmp).
-    const scopeRoot = await realpath(root).catch(() => root);
-    const starts = bundled
-      ? (await readBundleIndex()).map(pack => join(scopeRoot, pack))
-      : [scopeRoot];
-    const walked = await Promise.all(starts.map(dir => walkForFixtures(scopeRoot, dir, 0)));
-    // `readdir` order differs between machines, and this order reaches the report a human
-    // reads. This sort alone defines it; nothing downstream reorders.
-    for (const fixture of walked.flat().sort((a, b) => (a.label < b.label ? -1 : 1))) {
-      // Keyed on the scope-relative label, not the absolute path: an absolute path is
-      // unique per scope by construction, so keying on it would never dedup anything and
-      // a project copy of a bundled workflow would run both fixtures. The label is what
-      // makes an override shadow the copy it overrides, matching how `workflow-discovery`
-      // resolves the same scope chain for the workflow files themselves.
-      if (seen.has(fixture.label)) continue;
-      seen.add(fixture.label);
-      found.push(fixture);
-    }
-  }
-  return found;
+/** The named target has no fixture to run. */
+export class NoFixturesError extends Error {
+  override readonly name = 'NoFixturesError';
 }
 
 export interface FixtureCheckResult {
@@ -342,12 +216,19 @@ export interface FixtureCheckResult {
   readonly unusedStubs: readonly string[];
   /** Each node's status, kept only on a failed fixture so passing output stays short. */
   readonly trace?: readonly DryRunTraceSummary[];
+  /**
+   * On a passing fixture, the loops that completed although their last `until_bash` check
+   * exited nonzero: nothing else in the report tells a broken check from an unmet one.
+   */
+  readonly unpassedChecks?: readonly DryRunTraceSummary[];
 }
 
 export interface FixtureReport {
   readonly results: readonly FixtureCheckResult[];
   readonly passed: number;
   readonly failed: number;
+  /** Labels of the entries beside the selected fixtures that no fixture name marks. */
+  readonly ignored: readonly string[];
 }
 
 export interface RunFixturesOptions {
@@ -422,9 +303,6 @@ async function withCapturedFixtureSource<T>(
     capture = await captureWorkflowSource({
       sourceRoot: cwd,
       captureRoot,
-      ...(sourceConfig.command_folder !== undefined
-        ? { commandFolder: sourceConfig.command_folder }
-        : {}),
       sourceConfig,
     });
   } catch (error) {
@@ -517,14 +395,14 @@ async function disposeExecWorkspace(cwd: string, workspace: string): Promise<voi
 }
 
 /**
- * Run every discovered fixture through `dryRunWorkflow` and judge each against its
+ * Run every discovered fixture through `simulateWorkflow` and judge each against its
  * declaration. A fixture passes iff the outcome matches, a declared failure fails on
- * exactly the declared node, every declared reached node completes or is stubbed, and
- * no reached node lacked a stub. Unused stubs are a warning, not a failure — stubs for
- * conditionally-skipped branches are legitimate.
+ * exactly the declared node, every declared reached node completes or is stubbed, every
+ * other declared expectation holds, and no reached node lacked a stub. Unused stubs are a
+ * warning, not a failure — stubs for conditionally-skipped branches are legitimate.
  */
 export async function runFixtures(options: RunFixturesOptions): Promise<FixtureReport> {
-  const roots = options.sourceRoots ?? liveSourceRoots(options.cwd);
+  const roots = options.sourceRoots ?? liveSourceRoots(options.cwd, options.sourceConfig);
   // Same scopes discovery reads; bundled only when enabled, or its fixtures fail unloaded.
   // A binary embeds its packs without fixtures, so it has no bundled folder to walk.
   const all = await discoverFixtures([
@@ -538,7 +416,7 @@ export async function runFixtures(options: RunFixturesOptions): Promise<FixtureR
   ]);
 
   const byName = new Map(options.workflows.map(ws => [ws.workflow.name, ws]));
-  const selected = await selectFixtures(all, byName, options);
+  const { selected, ignored } = await selectFixtures(all, byName, options);
 
   const results = await withCapturedFixtureSource(
     options.cwd,
@@ -556,6 +434,7 @@ export async function runFixtures(options: RunFixturesOptions): Promise<FixtureR
     results,
     passed: results.filter(r => r.pass).length,
     failed: results.filter(r => !r.pass).length,
+    ignored,
   });
 }
 
@@ -563,8 +442,8 @@ async function selectFixtures(
   all: DiscoveredFixture[],
   byName: ReadonlyMap<string, WorkflowWithSource>,
   options: RunFixturesOptions
-): Promise<DiscoveredFixture[]> {
-  let selected = all;
+): Promise<{ selected: DiscoveredFixture[]; ignored: string[] }> {
+  let matching = all;
   if (options.target !== undefined) {
     const targetName = options.target;
     // A target resolves when it names a discovered workflow, a directory above a
@@ -574,9 +453,10 @@ async function selectFixtures(
       isCallerRelativePathTarget(targetName) && (await exists(targetFromInvocation))
         ? targetFromInvocation
         : resolve(options.cwd, targetName);
-    // Discovery reports fixture paths as real paths, so canonicalize the target
-    // before the containment check; a nonexistent target can never contain a
-    // fixture, so keeping its resolved spelling there is safe.
+    // Canonicalize the target before the containment checks; a nonexistent target can
+    // never contain a fixture, so keeping its resolved spelling there is safe. A target
+    // that is a linked pack resolves to the link's destination, which holds only the real
+    // path; one above the link holds only the walked path.
     const targetReal = await realpath(targetDir).catch(() => targetDir);
     // Name matching is gated on catalog membership: a workflow file can sit on disk with
     // a `fixtures/` dir beside it and still never load. Without the gate its name would
@@ -584,17 +464,19 @@ async function selectFixtures(
     // "no discovered workflow matches" failure instead of the documented exit-1 error. The
     // suggestion list below applies the same gate.
     const targetIsLoadedWorkflow = byName.has(targetName);
-    selected = all.filter(
+    matching = all.filter(
       fixture =>
         (targetIsLoadedWorkflow && fixture.workflowNames.includes(targetName)) ||
         fixture.dirs.includes(targetName) ||
-        isPathInside(targetReal, fixture.path, { lexical: true })
+        isPathInside(targetReal, fixture.path, { lexical: true }) ||
+        isPathInside(targetReal, fixture.realPath, { lexical: true })
     );
-    if (selected.length === 0) {
+    if (matching.every(entry => entry.ignored)) {
+      const fixtures = all.filter(entry => !entry.ignored);
       // Suggest only workflows a discovered fixture actually targets AND that the catalog
       // loaded; the full catalog would point the user at workflows that cannot satisfy the
       // command, and a fixture beside an unloadable workflow would too.
-      const names = [...new Set(all.flatMap(f => f.workflowNames))]
+      const names = [...new Set(fixtures.flatMap(f => f.workflowNames))]
         .filter(name => byName.has(name))
         .sort()
         .join(', ');
@@ -602,14 +484,25 @@ async function selectFixtures(
         names.length > 0
           ? ` Name a workflow with fixtures (${names}), a workflow folder or pack name ` +
             'containing them, or a path to such a directory.'
-          : all.length === 0
+          : fixtures.length === 0
             ? ' No workflow in any discovery scope declares fixtures.'
             : ' Discovered fixtures target no workflow in the discovery catalog.';
-      throw new Error(`No fixtures found for '${targetName}'.${hint}`);
+      throw new NoFixturesError(
+        [
+          `No fixtures found for '${targetName}'.${hint}`,
+          ...ignoredFixtureLines(ignoredLabels(matching)),
+        ].join('\n')
+      );
     }
   }
-  return selected;
+  return {
+    selected: matching.filter(entry => !entry.ignored),
+    ignored: ignoredLabels(matching),
+  };
 }
+
+const ignoredLabels = (entries: readonly DiscoveredFixture[]): string[] =>
+  entries.filter(entry => entry.ignored).map(entry => entry.label);
 
 async function runOneFixture(
   fixture: DiscoveredFixture,
@@ -660,36 +553,6 @@ async function resolveFixtureConfig(
   return execCode && options.resolveExecConfig ? options.resolveExecConfig() : options.config;
 }
 
-function fixtureOutcomeFailure(
-  result: DryRunResult,
-  declaration: FixtureDeclaration
-): string | undefined {
-  // A deadline, a probe that cannot start or a missing verdict means the fixture never
-  // exercised what it declares, so no expectation, `failed` included, can match it.
-  const operational = firstOperationalFailure(result.trace);
-  if (operational !== undefined)
-    return `operational failure at ${operational.nodeId} cannot satisfy the fixture`;
-  if (result.outcome !== declaration.expect) {
-    return `expected ${declaration.expect}, dry-run reported ${result.outcome}`;
-  }
-  if (declaration.expect === 'failed') {
-    const failures = result.trace.filter(entry => entry.state === 'failed');
-    const declared = declaration['fail-node'];
-    const expected = (typeof declared === 'string' ? [declared] : [...(declared ?? [])]).sort();
-    const actual = failures.map(f => f.nodeId).sort();
-    if (expected.length !== actual.length || expected.some((id, i) => id !== actual[i])) {
-      return (
-        `expected exactly the failed trace entries [${expected.join(', ')}], got ` +
-        (actual.join(', ') || '(none)')
-      );
-    }
-  }
-  if (declaration.authored !== undefined && result.completedOutcome !== declaration.authored) {
-    return `expected authored outcome ${declaration.authored}, dry-run reported ${result.completedOutcome ?? (result.declaresOutcome ? 'none' : 'undeclared')}`;
-  }
-  return undefined;
-}
-
 async function checkFixture(
   workflowName: string,
   ws: WorkflowWithSource,
@@ -705,10 +568,10 @@ async function checkFixture(
   };
   try {
     const execCode = parsed.execCode;
-    const inputs = resolveTopLevelInputs(ws.workflow, parsed.declaration.inputs);
+    const inputs = resolveTopLevelInputs(ws.workflow, parsed.declaration.inputs, '');
     const config = await resolveFixtureConfig(options, execCode);
-    const run = (workspace: string): Promise<DryRunResult> =>
-      dryRunWorkflow({
+    const run = (workspace: string): Promise<DryRunSimulation> =>
+      simulateWorkflow({
         workflow: ws.workflow,
         userMessage: '',
         cwd: options.cwd,
@@ -716,19 +579,28 @@ async function checkFixture(
         iterationStubs: parsed.iterationStubs,
         ...(inputs ? { inputs } : {}),
         execCode,
+        ...(parsed.declaration.state ? { state: parsed.declaration.state } : {}),
         execWorkspace: workspace,
         sourceRoots: captured,
         ...(config ? { config } : {}),
         ...(options.aiProfile ? { aiProfile: options.aiProfile } : {}),
       });
-    const result = execCode ? await withExecWorkspace(options.cwd, run) : await run(options.cwd);
+    const { result, computed } = execCode
+      ? await withExecWorkspace(options.cwd, run)
+      : await run(options.cwd);
 
     let failureReason =
       fixtureOutcomeFailure(result, parsed.declaration) ??
       fixtureReachedFailure(result, parsed.declaration) ??
       fixtureResolvedTextFailure(result, parsed.declaration) ??
       fixtureWaitLabelsFailure(result, parsed.declaration) ??
-      fixtureSessionContinuesFailure(result, parsed.declaration);
+      fixtureSessionContinuesFailure(result, parsed.declaration) ??
+      fixtureOutputsFailure(
+        { result, computed },
+        parsed.declaration,
+        ws.workflow.returns,
+        configCredentialValues(config ?? {})
+      );
     const blockingMissingStubs = result.missingStubs.filter(
       nodeId => !result.toleratedMissingStubs.includes(nodeId)
     );
@@ -740,6 +612,9 @@ async function checkFixture(
       failureReason = `reached nodes without stubs: ${blockingMissingStubs.join(', ')}`;
     }
 
+    const unpassedChecks = result.trace
+      .filter(entry => entry.state !== 'failed' && entry.lastCheck !== undefined)
+      .map(summarizeTraceEntry);
     return {
       ...base,
       outcome: result.outcome,
@@ -753,6 +628,7 @@ async function checkFixture(
       toleratedMissingStubs: result.toleratedMissingStubs,
       unusedStubs: result.unusedStubs,
       ...(failureReason !== undefined ? { trace: result.trace.map(summarizeTraceEntry) } : {}),
+      ...(failureReason === undefined && unpassedChecks.length > 0 ? { unpassedChecks } : {}),
     };
   } catch (error) {
     return {
@@ -771,8 +647,18 @@ function traceLines(trace: readonly DryRunTraceSummary[] | undefined): string[] 
   return ['    trace:', ...trace.map(entry => `      ${formatDryRunTraceLine(entry)}`)];
 }
 
+/** The lines naming what `fixtures/` folders hold that no run reads; none when there is nothing. */
+export function ignoredFixtureLines(ignored: readonly string[]): string[] {
+  if (ignored.length === 0) return [];
+  return [
+    `Ignored, because a fixture's name ends in ${FIXTURE_SUFFIX}:`,
+    ...ignored.map(label => `  ${label}`),
+  ];
+}
+
 export function formatFixtureReport(report: FixtureReport): string {
-  if (report.results.length === 0) return 'No dry-run fixtures found.';
+  const ignored = ignoredFixtureLines(report.ignored);
+  if (report.results.length === 0) return ['No dry-run fixtures found.', ...ignored].join('\n');
   const lines: string[] = [];
   for (const r of report.results) {
     const mark = r.pass ? '✔' : '✘';
@@ -784,6 +670,9 @@ export function formatFixtureReport(report: FixtureReport): string {
     if (r.failureReason) lines.push(`    ${r.failureReason}`);
     lines.push(...(r.nodeFailures ?? []).map(({ nodeId, reason }) => `    ${nodeId}: ${reason}`));
     lines.push(...traceLines(r.trace));
+    lines.push(
+      ...(r.unpassedChecks ?? []).map(entry => `    note: ${formatDryRunTraceLine(entry)}`)
+    );
     if (r.unusedStubs.length > 0) {
       lines.push(`    warning: unused stubs — ${r.unusedStubs.join(', ')}`);
     }
@@ -795,6 +684,6 @@ export function formatFixtureReport(report: FixtureReport): string {
       );
     }
   }
-  lines.push('', `${String(report.passed)} passed, ${String(report.failed)} failed`);
+  lines.push(...ignored, '', `${String(report.passed)} passed, ${String(report.failed)} failed`);
   return lines.join('\n');
 }

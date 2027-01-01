@@ -19,6 +19,7 @@ import {
   type ForgeRequest,
   type ForgeResponse,
 } from '@archon/forge/operations';
+import { cliForgeResponseSchema, type CliForgeResponse } from '@archon/forge';
 
 /** What a dispatch of `request` returns when the plugin answered `response`. */
 function dispatched(
@@ -112,8 +113,8 @@ test("a body the forge stored differently is said on the envelope and in the run
   const observed: unknown[] = [];
   const ref = { repo: { host: 'forge.example', path: 'team/repo' }, number: 7 };
   const code = await forgeCommand(
-    'pr.edit-body',
-    { data: JSON.stringify({ ref, body: 'text  ' }) },
+    'pr.edit',
+    { data: JSON.stringify({ ref, headRevision: 'headsha', body: 'text  ' }) },
     {
       readConfig: async () => ({}),
       env: { WORKFLOW_ID: 'run-7' },
@@ -122,7 +123,7 @@ test("a body the forge stored differently is said on the envelope and in the run
           operationId: request.operationId,
           ok: true,
           result: {
-            op: 'pr.edit-body',
+            op: 'pr.edit',
             value: {
               target: ref,
               outcome: 'applied',
@@ -136,10 +137,11 @@ test("a body the forge stored differently is said on the envelope and in the run
                 is_draft: false,
                 state: 'open',
                 head_repo: ref.repo,
-                head_revision: null,
+                head_revision: 'headsha',
                 base_revision: null,
                 maintainer_can_modify: null,
               },
+              titleDigest: contentDigest('the stored title'),
               bodyDigest: contentDigest('the stored body'),
             },
           },
@@ -157,8 +159,62 @@ test("a body the forge stored differently is said on the envelope and in the run
   expect(code).toBe(0);
   expect(observed).toMatchObject([
     { bodyStored: 'differently' },
-    { ok: true, bodyStored: 'differently', result: { op: 'pr.edit-body' } },
+    { ok: true, bodyStored: 'differently', result: { op: 'pr.edit' } },
   ]);
+});
+
+test.each([
+  { answer: 'applied', ok: true },
+  { answer: 'failed', ok: false },
+])('a write whose text was masked says so on the $answer answer', async ({ ok }) => {
+  const output: unknown[] = [];
+  const ref = { repo: { host: 'forge.example', path: 'team/repo' }, number: 7 };
+  const comment = {
+    ref,
+    id: '1',
+    url: 'https://forge.example/c/1',
+    bodyDigest: contentDigest('x'),
+  };
+  await forgeCommand(
+    'pr.thread.reply',
+    { data: JSON.stringify({ ref, thread: 't', body: 'text' }) },
+    {
+      readConfig: async () => ({}),
+      env: {},
+      dispatch: async request => {
+        const { operationId } = request;
+        const target = ref;
+        const result = dispatched(
+          request,
+          ok
+            ? {
+                operationId,
+                ok,
+                result: {
+                  op: 'pr.thread.reply',
+                  value: { target, outcome: 'applied', changed: true, thread: 't', comment },
+                },
+              }
+            : {
+                operationId,
+                ok,
+                error: { kind: 'forge_error', message: 'read back differently' },
+                mutation: {
+                  op: 'pr.thread.reply',
+                  target,
+                  outcome: 'verification_failed',
+                  leaveBehind: 'a reply',
+                },
+              }
+        );
+        return { ...result, audit: { ...result.audit, textMasked: true } };
+      },
+      write: async value => {
+        output.push(value);
+      },
+    }
+  );
+  expect(output).toMatchObject([{ ok, textMasked: true }]);
 });
 
 test('audit failure retains the known result and returns a distinct nonzero exit', async () => {
@@ -247,12 +303,12 @@ test('reads an authored request from a file so no body reaches argv', async () =
   const path = join(directory, 'request.json');
   const body = 'A pull request body\nwith authored prose';
   const repo = { host: 'forge.example', path: 'a/b' };
-  writeFileSync(path, JSON.stringify({ ref: { repo, number: 4 }, body }));
+  writeFileSync(path, JSON.stringify({ ref: { repo, number: 4 }, headRevision: 'headsha', body }));
   let received: ForgeRequest | undefined;
   const output: unknown[] = [];
   const code = await forgeCommand(
-    'pr.edit-body',
-    { dataFile: path },
+    'pr.edit',
+    { dataFile: { path, cwd: directory } },
     {
       readConfig: async () => ({}),
       dispatch: async request => {
@@ -261,7 +317,7 @@ test('reads an authored request from a file so no body reaches argv', async () =
           operationId: request.operationId,
           ok: true,
           result: {
-            op: 'pr.edit-body',
+            op: 'pr.edit',
             value: {
               target: { repo, number: 4 },
               outcome: 'applied',
@@ -280,6 +336,7 @@ test('reads an authored request from a file so no body reaches argv', async () =
                 base_revision: 'basesha',
                 maintainer_can_modify: null,
               },
+              titleDigest: contentDigest('the stored title'),
               bodyDigest: contentDigest('the stored body'),
             },
           },
@@ -292,8 +349,8 @@ test('reads an authored request from a file so no body reaches argv', async () =
     }
   );
   expect(code).toBe(0);
-  expect(received).toMatchObject({ op: 'pr.edit-body', body });
-  expect(output[0]).toMatchObject({ ok: true, result: { op: 'pr.edit-body' } });
+  expect(received).toMatchObject({ op: 'pr.edit', body });
+  expect(output[0]).toMatchObject({ ok: true, result: { op: 'pr.edit' } });
 });
 
 /** A help template with only its target filled: every other value is a bare placeholder. */
@@ -315,7 +372,10 @@ test.each([
   [
     'two request sources',
     'pr.ready',
-    { data: '{"ref":{"repo":{"host":"a","path":"a/b"},"number":1}}', dataFile: '/nowhere.json' },
+    {
+      data: '{"ref":{"repo":{"host":"a","path":"a/b"},"number":1}}',
+      dataFile: { path: '/nowhere.json', cwd: '/' },
+    },
   ],
   [
     'an invalid mutation request',
@@ -443,7 +503,7 @@ test('new work-item mutations use file requests and record content-free verified
     const audits: unknown[] = [];
     const code = await forgeCommand(
       request.op,
-      { dataFile: path },
+      { dataFile: { path, cwd: directory } },
       {
         readConfig: async () => ({
           scanPath: false,
@@ -1100,25 +1160,42 @@ test.skipIf(process.platform === 'win32')(
   }
 );
 
-test('forge check carries the GitHub plugin remedy for a missing credential', async () => {
+test('forge check and a refused operation carry the same GitHub remedy for a missing credential', async () => {
   const home = homeWithUnusableInstalledGithubPlugin();
-  const output: unknown[] = [];
-  await forgeCommand(
-    'check',
-    { data: JSON.stringify({ remote: 'git@github.com:o/r.git', operations: ['pr.view'] }) },
-    {
-      env: { HOME: home, ARCHON_HOME: home, PATH: '', GH_TOKEN: '' },
-      readConfig: async () => ({ scanPath: false }),
-      write: async value => {
-        output.push(value);
-      },
-    }
-  );
-  expect(output[0]).toMatchObject({
-    ok: false,
-    error: { kind: 'no_credential' },
-    remedy: expect.stringContaining('archon auth github'),
-  });
+  const repo = { host: 'github.com', path: 'o/r' };
+  const output: CliForgeResponse[] = [];
+  const env = { HOME: home, ARCHON_HOME: home, PATH: '', GH_TOKEN: '' };
+  const call = (op: string, data: object, runEnv: NodeJS.ProcessEnv = env): Promise<number> =>
+    forgeCommand(
+      op,
+      { data: JSON.stringify(data) },
+      {
+        env: runEnv,
+        readConfig: async () => ({ scanPath: false }),
+        audit: async () => {
+          throw new Error('the run store refused the write');
+        },
+        write: async value => {
+          output.push(cliForgeResponseSchema.parse(value));
+        },
+      }
+    );
+  const view = { selector: { kind: 'number', ref: { repo, number: 7 } } };
+  expect(await call('check', { repo, operations: ['pr.view'] })).toBe(1);
+  expect(await call('pr.view', view)).toBe(1);
+  // An answer whose audit could not be stored is still the whole answer.
+  expect(await call('pr.view', view, { ...env, WORKFLOW_ID: 'run' })).toBe(2);
+  const [check] = output;
+  if (!check || check.ok) throw new Error('Expected a refusal');
+  expect(check.remedy).toContain('archon auth github');
+  expect(output).toHaveLength(3);
+  for (const response of output) {
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'no_credential' },
+      remedy: check.remedy,
+    });
+  }
 });
 
 /** `forge check` for an operation the GitHub plugin does not list, as one JSON response. */
@@ -1460,12 +1537,13 @@ async function runCreate(env: NodeJS.ProcessEnv, record?: 'throws', changed = tr
 test("a pull request a run opens or finds open is recorded as its item's change; outside a run it is not", async () => {
   const inRun = await runCreate({ WORKFLOW_ID: 'run-1' });
   expect(inRun.code).toBe(0);
-  expect(inRun.recorded).toEqual([{ runId: 'run-1', change: mergedPr.url }]);
+  const change = { url: mergedPr.url, number: mergedPr.number };
+  expect(inRun.recorded).toEqual([{ runId: 'run-1', change }]);
   expect(inRun.output).toEqual([expect.objectContaining({ ok: true })]);
   // A run that finds its pull request already open gets `changed: false`; it is the same change.
   const found = await runCreate({ WORKFLOW_ID: 'run-1' }, undefined, false);
   expect(found.code).toBe(0);
-  expect(found.recorded).toEqual([{ runId: 'run-1', change: mergedPr.url }]);
+  expect(found.recorded).toEqual([{ runId: 'run-1', change }]);
   const outside = await runCreate({});
   expect(outside.code).toBe(0);
   expect(outside.recorded).toEqual([]);

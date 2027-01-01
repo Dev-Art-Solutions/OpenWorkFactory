@@ -28,12 +28,15 @@ import {
   type CliForgeItemRecord,
   type CliForgeResponse,
 } from '@archon/forge';
-import { z } from '@hono/zod-openapi';
+import { z } from 'zod';
+import { OWN_DOCUMENT_SUBCOMMANDS } from '../accepted-flags';
+import { wordRefusal } from '../dispatch-guards';
 import { readCallingNode } from '../utils/calling-node';
-import { readDataFile } from '../utils/data-file';
+import { readDataFile, UsageError } from '../utils/data-file';
 import { writeJsonLine } from '../utils/stdout';
 import type { recordRunChange, recordRunMerge, RunMergeFacts } from './forge-merge-record';
 import type { CliCommandHost } from '../utils/command-host';
+import { COMMAND_EXITS, type CommandExit, type PlainExit } from '../utils/exit-codes';
 
 /** The operation's audit event on the run, through the store the install selects (database or `store: files`). */
 async function persistAudit(audit: ForgeOperationAudit, runId: string): Promise<void> {
@@ -171,7 +174,8 @@ function interruptibleLimitWait(
 
 interface ForgeCommandOptions {
   data?: string;
-  dataFile?: string;
+  /** `--data-file`, and the directory a relative path is read from. */
+  dataFile?: { path: string; cwd: string };
   configPath?: string;
   trustedEnv?: NodeJS.ProcessEnv;
 }
@@ -220,7 +224,7 @@ export async function forgeCommand(
   subcommand: string | undefined,
   options: ForgeCommandOptions,
   dependencies: ForgeCommandDependencies = {}
-): Promise<number> {
+): Promise<CommandExit<'forge'>> {
   const env = dependencies.env ?? process.env;
   const context: ForgeCommandContext = {
     operationId: randomUUID(),
@@ -237,9 +241,7 @@ export async function forgeCommand(
     if (input.op === 'metadata') return await answerMetadata(input, context);
     if (input.op === 'check') return await answerCheck(input, context);
     const result = await dispatchRequest(input, context);
-    response = result.response;
-    if (result.audit.bodyStored && response.ok)
-      response = { ...response, bodyStored: result.audit.bodyStored };
+    response = dispatchedResponse(result);
     const runId = env.WORKFLOW_ID;
     if (runId) {
       const recorded = await recordRunFacts(runId, result, context);
@@ -249,7 +251,7 @@ export async function forgeCommand(
         // Retain the actual operation outcome on stdout. A failure to record it is a
         // separate failure and never rewrites an observed result as a refusal.
         await writeResponse(response, context);
-        return 2;
+        return COMMAND_EXITS.forge.unrecorded.code;
       }
     }
   } catch (error) {
@@ -259,11 +261,16 @@ export async function forgeCommand(
   return response.ok ? 0 : 1;
 }
 
+/** A mistyped or missing word after `archon forge`; its message names the word. */
+class UnknownForgeSubcommandError extends Error {}
+
 async function readForgeInput(
   subcommand: string | undefined,
   options: ForgeCommandOptions,
   context: ForgeCommandContext
 ): Promise<ForgeInput> {
+  if (subcommand === undefined || !OWN_DOCUMENT_SUBCOMMANDS.forge.includes(subcommand))
+    throw new UnknownForgeSubcommandError(wordRefusal(['forge'], subcommand));
   const op = subcommand === 'checks' ? 'checks.state' : subcommand;
   if (options.data !== undefined && options.dataFile !== undefined) {
     throw new Error('Supply the request through --data or --data-file, not both');
@@ -271,7 +278,9 @@ async function readForgeInput(
   // Authored content — a pull-request body, a review comment — reaches the
   // operation through a file so it never appears in this process's argv.
   const source =
-    options.dataFile !== undefined ? await readDataFile(options.dataFile) : options.data;
+    options.dataFile !== undefined
+      ? await readDataFile(options.dataFile.path, options.dataFile.cwd)
+      : options.data;
   const supplied: unknown = source !== undefined ? JSON.parse(source) : {};
   if (typeof supplied !== 'object' || supplied === null || Array.isArray(supplied)) {
     throw new Error('--data must be a JSON object');
@@ -297,7 +306,7 @@ export async function discoverInstalledForgePlugins(
  * Host introspection reads the same trusted discovery metadata as dispatch;
  * it is not a plugin operation and never resolves a credential.
  */
-async function answerMetadata(input: ForgeInput, context: ForgeCommandContext): Promise<number> {
+async function answerMetadata(input: ForgeInput, context: ForgeCommandContext): Promise<PlainExit> {
   const { op, supplied } = input;
   const { operationId, write } = context;
   const { host } = cliForgeMetadataRequestSchema.parse({ ...supplied, op, operationId });
@@ -327,7 +336,7 @@ async function answerMetadata(input: ForgeInput, context: ForgeCommandContext): 
  * whose plugin advertises `pr.view` one read with that credential. The read is not audited: a check runs before the run it
  * guards exists.
  */
-async function answerCheck(input: ForgeInput, context: ForgeCommandContext): Promise<number> {
+async function answerCheck(input: ForgeInput, context: ForgeCommandContext): Promise<PlainExit> {
   const { op, supplied } = input;
   const { operationId, env, write } = context;
   const request = cliForgeCheckRequestSchema.parse({ ...supplied, op, operationId });
@@ -397,6 +406,20 @@ async function dispatchRequest(
   return result;
 }
 
+/**
+ * The response with what dispatch reports beside it: whether its text was masked, how a body
+ * was stored, or a next step.
+ */
+function dispatchedResponse({ response, audit, remedy }: ForgeDispatchResult): CliForgeResponse {
+  const masked = audit.textMasked ? { textMasked: audit.textMasked } : {};
+  if (!response.ok) return { ...response, ...masked, ...(remedy ? { remedy } : {}) };
+  return {
+    ...response,
+    ...masked,
+    ...(audit.bodyStored ? { bodyStored: audit.bodyStored } : {}),
+  };
+}
+
 /** What a run-owned operation left on the run, and what the caller is told about it. */
 interface RunRecord {
   /** One line per record that could not be written, or that the result could not supply. */
@@ -431,7 +454,7 @@ async function recordRunFacts(
   if (context.attempt.limitWaitInterrupted)
     await announceLimitWaitEnded(audit.operation, runId, context);
   if (response.ok && response.result.op === 'pr.create') {
-    await recordRunChangeFact(runId, response.result.value.pr.url, context, record);
+    await recordRunChangeFact(runId, response.result.value.pr, context, record);
     return record;
   }
   const merge = runMergeFacts(response);
@@ -466,19 +489,19 @@ async function recordRunFacts(
 /** The pull request a run's `pr.create` opened, recorded as its item's change. */
 async function recordRunChangeFact(
   runId: string,
-  url: string,
+  pr: Parameters<typeof recordRunChange>[1],
   context: ForgeCommandContext,
   record: RunRecord
 ): Promise<void> {
   try {
     const recordChange =
       context.dependencies.recordChange ?? (await import('./forge-merge-record')).recordRunChange;
-    await recordChange(runId, url, context.env);
+    await recordChange(runId, { url: pr.url, number: pr.number }, context.env);
   } catch (error) {
     record.failed = true;
     const reason = error instanceof Error ? error.message : String(error);
     record.stderr.push(
-      `Forge operation ${context.operationId} opened ${url} but it could not be recorded as the item's change: ${reason}`
+      `Forge operation ${context.operationId} opened ${pr.url} but it could not be recorded as the item's change: ${reason}`
     );
   }
 }
@@ -550,6 +573,8 @@ function failureResponse(
 
 function failureMessage(error: unknown, dispatched: boolean): string {
   if (dispatched) return 'Forge dispatch failed; reconcile the operation before retrying it';
+  if (error instanceof UnknownForgeSubcommandError || error instanceof UsageError)
+    return error.message;
   // Config refusals name the file and key path with what was expected, never the value.
   if (
     error instanceof ForgeConfigError ||

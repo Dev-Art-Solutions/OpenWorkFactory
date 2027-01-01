@@ -1,4 +1,4 @@
-import type { SETTING_SOURCES } from '@archon/paths/skills';
+import type { SettingSource } from '@archon/paths/skills';
 import type { ResolvedWorkflowPolicy } from './schemas/run-config';
 import type { RunCredentialSource } from './run-preflight';
 /**
@@ -114,19 +114,19 @@ export interface IWorkflowPlatform {
    */
   formatWorkflowCommand?(command: string): string;
   /**
-   * Optional: how an operator types the chat command `/workflow <command>` (`list`,
-   * `run <name>`) on this surface. Absent means `/workflow <command>`, the chat grammar
-   * the core command handler parses. Slack overrides it with its `/archon-workflow`.
+   * Optional: how an operator chooses the project, as whole sentences, on a surface where every
+   * message opens a new conversation, so neither a reply nor `/setproject` can choose it.
+   * Replies to any message and the assistant's prompt show it, so it cannot refer to "this" command.
+   * Absent means the conversation persists and both work.
    */
-  formatWorkflowChatCommand?(command: string): string;
+  readonly projectChoice?: string;
   sendStructuredEvent?(conversationId: string, event: PlatformStructuredEvent): Promise<void>;
-  emitRetract?(conversationId: string): Promise<void>;
 }
 
 /** The part of a surface that decides how an operator types a workflow command there. */
 export type WorkflowCommandSurface = Pick<
   IWorkflowPlatform,
-  'formatWorkflowCommand' | 'formatWorkflowChatCommand'
+  'formatWorkflowCommand' | 'projectChoice'
 >;
 
 /**
@@ -145,19 +145,17 @@ export function spellWorkflowCommand(surface: WorkflowCommandSurface, command: s
  */
 export function spellRunCommand(
   surface: WorkflowCommandSurface,
-  verb: 'cancel' | 'abandon' | 'resume' | 'restart' | 'end-turn' | 'release-container',
+  verb:
+    | 'cancel'
+    | 'abandon'
+    | 'resume'
+    | 'restart'
+    | 'end-turn'
+    | 'release-container'
+    | 'end-processes',
   runId: string
 ): string {
   return spellWorkflowCommand(surface, `${verb} --run ${runId}`);
-}
-
-/**
- * Spell the chat command `/workflow <command>` (`list`, `run <name>`) for the surface
- * rendering the message. Chat help, usage and hints about chat commands use this; a run
- * operation uses `spellWorkflowCommand`.
- */
-export function spellWorkflowChatCommand(surface: WorkflowCommandSurface, command: string): string {
-  return surface.formatWorkflowChatCommand?.(command) ?? `/workflow ${command}`;
 }
 
 /**
@@ -167,8 +165,11 @@ export function spellWorkflowChatCommand(surface: WorkflowCommandSurface, comman
  */
 export const CLI_WORKFLOW_SURFACE: Required<WorkflowCommandSurface> = {
   formatWorkflowCommand: command => `archon workflow ${command}`,
-  // `archon chat` takes chat commands in the chat grammar.
-  formatWorkflowChatCommand: command => `/workflow ${command}`,
+  projectChoice:
+    'Each `archon chat` call is a new conversation, so name the project on the call that needs it: ' +
+    '`archon chat --project <id|name|key> "<message>"`. ' +
+    '`archon project list` shows the registered projects, and ' +
+    '`archon project add --path <dir>` registers one.',
 };
 
 /**
@@ -235,7 +236,7 @@ export interface WorkflowConfig {
   assistants: ProviderDefaultsMap & {
     claude: {
       model?: string;
-      settingSources?: (typeof SETTING_SOURCES)[number][];
+      settingSources?: SettingSource[];
     };
     codex: {
       model?: string;
@@ -320,7 +321,7 @@ export interface RunFailedFacts {
  * starts the completing write resolves against the items linked to it. `unread` are the
  * trigger files that do not read and may have been bindings of this end: the completion
  * records them on the run's stop (`handOffIncomplete`), since a start may be missing, until a
- * retry (`archon trigger retry --ref`) hands the end on to them.
+ * retry (`archon trigger retry-hand-off --ref`) hands the end on to them.
  */
 export interface RunEndedStarts {
   receipts: readonly SourceReceiptAcceptance[];
@@ -350,8 +351,10 @@ export interface GitHubAppInstallations {
 
 export interface WorkflowDeps {
   /**
-   * Releases a terminal run's recorded verification images; retains live writers and returns
-   * non-fatal warnings. Container cleanup requires a supplied effect or a bound resource owner.
+   * What a host does once a run has ended, after its own process trees are stopped: looks for
+   * processes its agents left, then releases its recorded verification images. Retains live
+   * writers and returns non-fatal warnings. Container cleanup requires a supplied effect or a
+   * bound resource owner.
    */
   releaseRunResources?: (
     runId: string,

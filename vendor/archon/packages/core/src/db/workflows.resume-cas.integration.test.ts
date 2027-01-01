@@ -2,11 +2,10 @@
 /**
  * Integration test: resumeWorkflowRun against a REAL bun:sqlite database.
  *
- * The mock-based workflow-run-resume.test.ts asserts SQL substrings but cannot catch a
- * mis-bound parameter or the dialect-specific date arithmetic — which is exactly
- * how the CAS `$2`-unbound bug (PR #1830 review C1) slipped through. This runs
- * the actual function against a real SqliteAdapter so the orphan-recovery arm and
- * the `datetime('now','-N days')` comparison are executed end-to-end.
+ * A test on a fake query cannot catch a mis-bound parameter or the dialect-specific date
+ * arithmetic, which is exactly how the CAS `$2`-unbound bug (PR #1830 review C1) slipped
+ * through. This runs the actual function against a real SqliteAdapter so the orphan-recovery
+ * arm and the `datetime('now','-N days')` comparison are executed end-to-end.
  *
  * Runs in its own `bun test` invocation (declared by @archon-test-isolated) — it mock.module's
  * ./connection with a real adapter, conflicting with the fake in the mock-based workflow-run-*.test.ts suites.
@@ -656,9 +655,8 @@ describe('terminal workflow transitions — real SQLite', () => {
 
   test('a new failure replaces a prior stop reason instead of merging into it', async () => {
     // Merging a reason-only record into a signalled one would leave the old signal
-    // attached to the new reason, the #2673 defect. A row can reach 'running'
-    // again still carrying a stop reason: recoverCancelledFanOutRun puts a 'cancelled' run
-    // back without touching metadata, and cancelWorkflowRun accepts a 'failed' run.
+    // attached to the new reason, the #2673 defect. A 'running' row can still carry a stop
+    // reason: an older binary recovered a cancelled fan-out child without clearing it.
     await seed('terminal-restopped', 'running', "datetime('now')", {
       stop_reason: { reason: 'process_terminated', signal: 'SIGINT' },
     });

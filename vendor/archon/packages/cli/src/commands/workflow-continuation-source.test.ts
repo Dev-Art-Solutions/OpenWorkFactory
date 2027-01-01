@@ -19,12 +19,26 @@ mock.module('@archon/paths', () => ({
   createLogger: () => ({ warn, error: mock(() => undefined) }),
 }));
 const stdout = mock(async (_text: string) => undefined);
-mock.module('../utils/stdout', () => ({ writeStdout: stdout }));
+const realStdout = { ...(await import('../utils/stdout')) };
+mock.module('../utils/stdout', () => ({
+  ...realStdout,
+  writeStdout: stdout,
+  writeNdjsonLine: (value: unknown) => realStdout.writeNdjsonLine(value, stdout),
+}));
+// A wake pass also searches the machine's real process table, whose warnings are not this test's.
+const realLeftovers = { ...(await import('@archon/core/services/leftover-processes')) };
+mock.module('@archon/core/services/leftover-processes', () => ({
+  ...realLeftovers,
+  searchLeftoversIfDue: async () => undefined,
+}));
 const { workflowContinuationCommand } = await import('./workflow-continuations');
 const { workflowWakeScheduleConfig } = await import('./wake-schedule');
+const { recordLoadedPlugins } = await import('../utils/loaded-plugins');
 const trackTempRoot = trackTempRoots();
 
 async function wakeScheduled(host: WorkflowHost) {
+  // The CLI records its plugins as it registers them, before any command runs.
+  recordLoadedPlugins();
   const config = workflowWakeScheduleConfig();
   expect(config.programArguments).toContain('--watch');
   // A watch also runs the retention loop, which writes its own lines as fast as the
@@ -65,9 +79,7 @@ function expectUnavailableOutputs(source: string, runId: string) {
           reason: expect.stringContaining(
             source.endsWith('foreign-origin')
               ? 'CLI cannot deliver results'
-              : source.endsWith('missing-origin')
-                ? 'origin conversation no longer exists'
-                : 'recorded working path is unavailable:'
+              : 'origin conversation no longer exists'
           ),
         },
       ],
@@ -78,7 +90,6 @@ function expectUnavailableOutputs(source: string, runId: string) {
 for (const source of [
   'missing',
   'missing-unrecorded-path',
-  'valid',
   'scheduled',
   'missing-origin',
   'foreign-origin',
@@ -164,7 +175,12 @@ for (const source of [
         store: {
           getWorkflowRun: getRun,
           readCheckoutRefusal: async () => undefined,
-          listDueWorkflowContinuations: async () => [run],
+          canBeShared: () => false,
+          listDueWorkflowContinuations: async (
+            _now: Date,
+            _limit: number,
+            takes: (due: WorkflowRun) => Promise<boolean>
+          ) => ((await takes(run)) ? [run] : []),
           deferWorkflowContinuation: defer,
         },
       },

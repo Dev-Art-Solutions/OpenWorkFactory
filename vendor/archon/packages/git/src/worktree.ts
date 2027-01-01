@@ -15,12 +15,18 @@ import {
 import { canonicalPath } from '@archon/paths/canonical-path';
 import { isMissingPathError } from '@archon/paths/missing-path';
 import { shellWord } from '@archon/paths/shell-word';
+import { removeTree } from '@archon/paths/writable-tree';
 import { readIndexHiding, readRemovalWork, removalWorkReason } from './branch';
 import { execFileAsync } from './exec';
 import { GIT_TREE_TIMEOUT_MS } from './git-timeouts';
 import type { RepoPath, BranchName, WorktreePath, WorktreeInfo } from './types';
 import { toRepoPath, toBranchName, toWorktreePath } from './types';
-import { runWorktreeCommand } from './worktree-command';
+import {
+  nothingAt,
+  removalStoppedPartway,
+  runWorktreeCommand,
+  type WorktreeCommand,
+} from './worktree-command';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -310,7 +316,7 @@ export async function readWorktreeLock(worktreePath: WorktreePath): Promise<Work
 
 /** Why `removeWorktree` would refuse a checkout, as `worktreeRemovalBlocker` predicts it. */
 export type WorktreeRemovalBlocker = {
-  kind: 'absent_but_registered' | 'locked' | 'submodules' | 'uncommitted_changes';
+  kind: 'absent_but_registered' | 'unregistered' | 'locked' | 'submodules' | 'uncommitted_changes';
   message: string;
 };
 
@@ -320,7 +326,9 @@ export type WorktreeRemovalBlocker = {
  * worktree remove` (without `--force`, as `removeWorktree` runs it) when it is locked, holds
  * an initialized submodule, or holds uncommitted or untracked work. One that is gone while Git
  * still registers it may be on storage that is only unmounted, so it is refused rather than
- * pruned. Uncommitted work includes an edited file flagged skip-worktree or
+ * pruned. One on disk that Git does not list, such as the rest of a removal that stopped
+ * partway, is refused before anything is asked of it: Git cannot run inside it. Uncommitted
+ * work includes an edited file flagged skip-worktree or
  * assume-unchanged (`readRemovalWork`), which `removeWorktree` refuses. A caller that
  * removes several checkouts asks this of each before removing the first, so one refusal
  * removes none. The submodule rule is Git's own
@@ -336,10 +344,14 @@ export async function worktreeRemovalBlocker(
       ? {
           kind: 'absent_but_registered',
           message:
-            'it is missing from disk but Git still registers it; its storage may be unmounted',
+            'it is missing from disk but Git still registers it. If its disk is only unmounted, ' +
+            'mount it again. Only if the folder is gone for good, drop its registration: run ' +
+            `\`git -C ${shellWord(repoPath)} worktree remove ${shellWord(worktreePath)}\``,
         }
       : null;
   }
+  if (!(await isWorktreeRegistered(repoPath, worktreePath)))
+    return { kind: 'unregistered', message: 'Git does not list it as a worktree' };
   const lock = await readWorktreeLock(worktreePath);
   if (lock)
     return {
@@ -405,25 +417,62 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 /**
- * Remove a git worktree without force. Throws if it holds uncommitted changes: Git refuses
+ * What a removal Git did not refuse came to. `left`: Git no longer lists the worktree, but
+ * something is still at its path; `message` names the path and the cause.
+ */
+export type WorktreeRemoval = { kind: 'removed' } | { kind: 'left'; message: string };
+
+/**
+ * Remove a worktree whole. Without `force`, throws if it holds uncommitted changes: Git refuses
  * the ones its status sees, and this refuses a present file flagged skip-worktree or
  * assume-unchanged, whose edits Git's status and `worktree remove` both miss.
  * `worktreeRemovalBlocker` predicts the refusals it can.
+ *
+ * Git unregisters a worktree even when it cannot delete every file (a read-only directory
+ * does this), and no later call can prove what is left was the worktree. So a removal Git
+ * stopped partway is finished here. Its exit code shows that this command did the
+ * unregistering: after any other failure, or while Git still lists the worktree, this throws
+ * and deletes nothing.
  */
 export async function removeWorktree(
   repoPath: RepoPath,
-  worktreePath: WorktreePath
-): Promise<void> {
-  await runWorktreeCommand(repoPath, {
-    run: 'remove',
-    path: worktreePath,
-    force: async () => {
-      if ((await readIndexHiding(worktreePath)).flaggedFile) {
-        throw new Error(`Worktree ${worktreePath} ${removalWorkReason('flagged_file')}`);
+  worktreePath: WorktreePath,
+  force: Extract<WorktreeCommand, { run: 'remove' }>['force'] = async () => {
+    if ((await readIndexHiding(worktreePath)).flaggedFile) {
+      throw new Error(`Worktree ${worktreePath} ${removalWorkReason('flagged_file')}`);
+    }
+    return 'none';
+  }
+): Promise<WorktreeRemoval> {
+  try {
+    await runWorktreeCommand(repoPath, { run: 'remove', path: worktreePath, force });
+  } catch (error) {
+    if (!removalStoppedPartway(error)) throw error;
+    const registered = await isWorktreeRegistered(repoPath, worktreePath).catch(
+      (checkError: unknown) => {
+        throw new Error(
+          `Could not check whether Git still tracks ${worktreePath} after its removal failed: ${(checkError as Error).message}`,
+          { cause: error }
+        );
       }
-      return 'none';
-    },
-  });
+    );
+    if (registered) throw error;
+    try {
+      await removeTree(worktreePath);
+    } catch (deleteError) {
+      return {
+        kind: 'left',
+        message:
+          `Git unregistered the worktree at ${worktreePath} but stopped partway (${(error as Error).message.trim()}), ` +
+          `and Archon could not delete the rest (${(deleteError as Error).message})`,
+      };
+    }
+  }
+  if (await nothingAt(worktreePath)) return { kind: 'removed' };
+  return {
+    kind: 'left',
+    message: `Retained directory at ${worktreePath}: Git removal left a path on disk`,
+  };
 }
 
 /**
@@ -549,6 +598,19 @@ export async function getCanonicalRepoPath(path: string): Promise<RepoPath> {
 }
 
 /**
+ * Whether the Git directory a worktree's `.git` file names is gone, as after its repository
+ * moved. Git reports that with the same exit code as a repository it will not read.
+ */
+async function linkTargetMissing(worktreePath: string, gitContent: string): Promise<boolean> {
+  try {
+    await stat(resolve(worktreePath, gitContent.slice('gitdir:'.length).trim()));
+    return false;
+  } catch (error) {
+    return isMissingPathError(error);
+  }
+}
+
+/**
  * Verify that the worktree at the given path belongs to the expected repo.
  *
  * Throws if the worktree's parent repo doesn't match the request, or if
@@ -556,6 +618,12 @@ export async function getCanonicalRepoPath(path: string): Promise<RepoPath> {
  * contract: a successful return means the caller may safely adopt the
  * worktree. This is intentionally strict — a permissive fallback here
  * would re-introduce the cross-checkout bug this guard exists to prevent.
+ *
+ * The failure's kind says whether there was an answer. `ownership_unverified` means there was
+ * none: Git timed out, did not start or failed for a reason nobody classified, or the link could
+ * not be read, so asking again may work. Every other kind is the answer no: the link or a
+ * repository is not there (`not_repository`), the path is no linked worktree
+ * (`adoption_refused`), or it is another clone's (`different_clone`).
  *
  * Git's common-directory paths are normalized with `resolve()` before
  * comparison to handle trailing slashes and relative components.
@@ -584,7 +652,7 @@ export async function verifyWorktreeOwnership(
     // EACCES/EIO/etc.: cannot verify ownership — fail fast rather than
     // defaulting to permissive adoption.
     throw new GitFailure(
-      'ownership_unverified',
+      isMissingPathError(err) ? 'not_repository' : 'ownership_unverified',
       `Cannot verify worktree ownership at ${worktreePath}: ${err.message}`,
       err
     );
@@ -605,8 +673,11 @@ export async function verifyWorktreeOwnership(
       getGitCheckoutIdentity(expectedRepo),
     ]);
   } catch (error) {
+    const absent =
+      (error instanceof GitFailure && error.kind === 'not_repository') ||
+      (await linkTargetMissing(worktreePath, gitContent));
     throw new GitFailure(
-      'ownership_unverified',
+      absent ? 'not_repository' : 'ownership_unverified',
       `Cannot verify worktree ownership at ${worktreePath}: ${(error as Error).message}`,
       error
     );

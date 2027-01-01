@@ -283,7 +283,7 @@ describe('expandWorkflowIncludes — composed-node metadata survives nesting', (
     expect(errors).toEqual([]);
     const staticOwner = composedBoundaries(
       nodeById(workflows.get('top')!, 'batch__item-a__review__work')
-    )?.[0]?.boundary.includeId;
+    )?.at(-1)?.boundary.includeId;
     const owners = [staticOwner];
     for (const [id, identity] of [
       ['batch', 'item-a'],
@@ -308,7 +308,7 @@ describe('expandWorkflowIncludes — composed-node metadata survives nesting', (
         undefined
       );
       if ('error' in expanded) throw new Error(expanded.error);
-      owners.push(composedBoundaries(expanded.nodes[1])?.[0]?.boundary.includeId);
+      owners.push(composedBoundaries(expanded.nodes[1])?.at(-1)?.boundary.includeId);
     }
     expect(owners).toEqual([
       'batch%5F%5Fitem-a__review',
@@ -347,7 +347,10 @@ describe('expandWorkflowIncludes — composed-node metadata survives nesting', (
         composedBoundaries(
           expanded.nodes.find(n => n.id === `batch__${identity}__review__work`)
         )?.map(b => b.boundary)
-      ).toEqual([{ includeId: `${includeId}__review`, workflow: 'leaf' }]);
+      ).toEqual([
+        { includeId, workflow: 'middle' },
+        { includeId: `${includeId}__review`, workflow: 'leaf' },
+      ]);
     }
   });
 
@@ -515,5 +518,29 @@ describe('describeExecutionNode — an included node names where it was written'
       workflow: 'leaf',
       includes: ['outer', 'batch'],
     });
+  });
+
+  test('a composed fan-out item of a run already admitted expands a block refused since', () => {
+    const block = wf('block', [
+      { id: 'a', bash: 'echo a' },
+      { id: 'b', bash: 'echo $a.output' },
+    ]);
+    expect(expandWorkflowIncludes(mapOf(block)).errors).toHaveLength(1);
+    const { workflows } = expandWorkflowIncludes(mapOf(block), undefined, [], new Map(), true);
+    const instance = expandComposeInstance(
+      {
+        id: 'batch',
+        kind: 'compose_fan_out',
+        include: 'block',
+        fan_out: { items: '["x"]', as: 'item', join: 'all_success', max_parallel: 1 },
+      },
+      'item-a',
+      {},
+      workflows.get('block')!,
+      new Map(),
+      undefined
+    );
+    if ('error' in instance) throw new Error(instance.error);
+    expect(instance.nodes.map(node => node.id)).toEqual(['batch__item-a__a', 'batch__item-a__b']);
   });
 });

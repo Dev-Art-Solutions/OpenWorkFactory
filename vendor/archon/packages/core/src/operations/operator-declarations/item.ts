@@ -18,6 +18,7 @@ export const itemDeclarations = declareOperations({
     // The start runs as its binding's user, whoever orders, so only the operator or an admin may.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         url: {
@@ -79,6 +80,7 @@ export const itemDeclarations = declareOperations({
     // The config decides which providers and accounts the items' runs spend.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       takesAs: true,
       command: ['workflow', 'config'],
@@ -117,6 +119,7 @@ export const itemDeclarations = declareOperations({
     // are on.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       takesAs: true,
       input: {
@@ -144,6 +147,7 @@ export const itemDeclarations = declareOperations({
     // only what readers see.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         ...ITEM_TARGET,
@@ -168,6 +172,7 @@ export const itemDeclarations = declareOperations({
     // An item has no starter, and its priority reorders every user's queued starts.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: { input: ITEM_TARGET, noProjectScope: ITEM_SCOPE },
     http: {
       method: 'post',
@@ -181,6 +186,7 @@ export const itemDeclarations = declareOperations({
     action: 'priorityWithdraw',
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: { input: ITEM_TARGET, noProjectScope: ITEM_SCOPE },
     http: {
       method: 'post',
@@ -195,8 +201,18 @@ export const itemDeclarations = declareOperations({
     // No starter owns an item, so only the operator or an admin records its forge facts.
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
-      input: { ...ITEM_TARGET, change: CHANGE },
+      input: {
+        ...ITEM_TARGET,
+        change: CHANGE,
+        number: {
+          kind: 'integer',
+          value: '<n>',
+          description:
+            "The forge's number for the change, shown with it by the reads of runs and items; without it they show none",
+        },
+      },
       noProjectScope: ITEM_SCOPE,
     },
     http: {
@@ -211,6 +227,7 @@ export const itemDeclarations = declareOperations({
     action: 'mergeRecord',
     permission: 'admin',
     readOnly: false,
+    deletes: null,
     cli: {
       input: {
         ...ITEM_TARGET,
@@ -238,7 +255,7 @@ export const itemDeclarations = declareOperations({
     http: {
       method: 'post',
       summary:
-        "Record that an item's change merged, as the forge reported it; recorded once, a second report keeps the first",
+        "Record that an item's change merged, as the forge reported it; recorded once, a second report keeps the first, and the item's pull request reads as merged when the report names it",
       failure: "Failed to record the item's merge",
     },
   },

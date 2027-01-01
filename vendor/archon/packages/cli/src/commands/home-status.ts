@@ -16,6 +16,7 @@ import { getArchonConfigPath } from '@archon/paths/archon-paths';
 import { projectLabel } from '@archon/workflows/schemas/registered-project';
 import { writeJsonLine } from '../utils/stdout';
 import { KEPT_REASONS, UNLOCATED_REASONS, formatBytes } from './run-cleanup-operation-text';
+import type { PlainExit } from '../utils/exit-codes';
 
 const STORE_NAMES: Record<HomeReport['store']['kind'], string> = {
   files: 'file store',
@@ -113,14 +114,14 @@ function render(report: HomeReport): void {
 export async function homeStatusCommand(
   inspection: StoreInspection,
   options: { json: boolean }
-): Promise<number> {
+): Promise<PlainExit> {
   const report = await readHomeReport(inspection);
   if (options.json) await writeJsonLine(report);
   else {
     render(report);
     if (report.failed.length > 0) {
       console.error(
-        `Could not read, check or remove ${String(report.failed.length)} path(s); what the next pass frees does not count them:`
+        `Could not read, check or remove ${String(report.failed.length)} path(s); the figures above may leave them out:`
       );
       for (const { path, error } of report.failed) console.error(`  ${path}: ${error}`);
     }

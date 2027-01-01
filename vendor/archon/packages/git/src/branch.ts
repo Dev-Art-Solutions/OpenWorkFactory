@@ -1,12 +1,13 @@
 import { lstat } from 'fs/promises';
 import { join } from 'path';
 import { isMissingPathError } from '@archon/paths/missing-path';
-import { GitFailure } from './errors';
+import { commitOf, isAncestor } from './commits';
+import { exitedUnclassified, GitFailure, RemoteUnreadableError } from './errors';
 import { inspectRemoteDefaultBranch } from './remote-branches';
 import { createLogger } from '@archon/paths';
 import { execFileAsync } from './exec';
 import { fetchWithRetry } from './fetch';
-import { GIT_TREE_TIMEOUT_MS } from './git-timeouts';
+import { GIT_TIMEOUT_MS, GIT_TREE_TIMEOUT_MS } from './git-timeouts';
 import type { RepoPath, BranchName, WorktreePath } from './types';
 import { toBranchName } from './types';
 import { runWorktreeCommand } from './worktree-command';
@@ -27,20 +28,29 @@ export function landingBranchRef(remote: string | null, branch: string): string 
   return remote === null ? `refs/heads/${branch}` : `refs/remotes/${remote}/${branch}`;
 }
 
-/** Resolve the advertised remote default; never guess or use a stale cached HEAD. */
+/**
+ * Resolve the advertised remote default; never guess or use a stale cached HEAD. Naming a base
+ * branch helps only when the remote was read and advertises none: a remote that could not be
+ * read (`RemoteUnreadableError`) fails the fetch of a named base too.
+ */
 export async function getDefaultBranch(
   repoPath: RepoPath,
   remote = 'origin',
   env?: NodeJS.ProcessEnv
 ): Promise<BranchName> {
   const result = await inspectRemoteDefaultBranch({ kind: 'local', repoPath, remote, env });
-  if (result.status === 'available' && result.defaultBranch) return result.defaultBranch;
-  const reason = result.status === 'unavailable' ? result.evidence : `${remote}/HEAD is not known`;
+  const problem = `Cannot detect default branch for ${repoPath}`;
+  if (result.status === 'unavailable')
+    throw new RemoteUnreadableError(
+      'unclassified',
+      `${problem}: ${result.evidence}`,
+      result.failure
+    );
+  if (result.defaultBranch) return result.defaultBranch;
   throw new GitFailure(
-    result.status === 'unavailable' ? 'unclassified' : 'default_branch_missing',
-    `Cannot detect default branch for ${repoPath}: ${reason}. ` +
-      'Pass --base, set worktree.baseBranch in .archon/config.yaml, or set the codebase default_branch field.',
-    result.status === 'unavailable' ? result.failure : undefined
+    'default_branch_missing',
+    `${problem}: ${remote}/HEAD is not known. ` +
+      'Pass --base, set worktree.baseBranch in .archon/config.yaml, or set the codebase default_branch field.'
   );
 }
 
@@ -327,50 +337,15 @@ export async function isPatchEquivalent(
 }
 
 /**
- * Check if a ref is an ancestor of HEAD in the given working directory.
- *
- * Returns true if ancestorRef is an ancestor of HEAD (worktree is based on that branch).
- * Returns false if it is not (base branch mismatch detected).
- * A confirmed non-repository returns false; missing refs and other failures
- * propagate so callers can distinguish a mismatch from an unverifiable check.
- */
-export async function isAncestorOf(
-  workingPath: RepoPath | WorktreePath,
-  ancestorRef: string
-): Promise<boolean> {
-  try {
-    await execFileAsync('git', [
-      '-C',
-      workingPath,
-      'merge-base',
-      '--is-ancestor',
-      ancestorRef,
-      'HEAD',
-    ]);
-    return true;
-  } catch (error) {
-    const err = error as Error & { code?: number | string; stderr?: string };
-    // exit code 1 = not an ancestor — expected case
-    if (error instanceof GitFailure && error.code === 1) return false;
-    if (error instanceof GitFailure && error.kind === 'not_repository') return false;
-
-    getLog().error({ err: error, workingPath, ancestorRef }, 'branch.ancestor_check_failed');
-    throw new Error(
-      `Failed to check if ${ancestorRef} is ancestor of HEAD at ${workingPath}: ${(err as Error).message}`,
-      { cause: error }
-    );
-  }
-}
-
-/**
  * Whether `rev` (a branch ref, or a worktree's `HEAD`) is `headSha` or an ancestor
  * of it, i.e. whether a PR whose head is `headSha` carried every commit on `rev`.
  * `workingPath` is the checkout the revision is read in.
  *
  * The head commit may have been pushed from elsewhere (a bot fix, a maintainer
  * push) and never fetched here, so when the object is missing it is fetched by
- * SHA from `remote` first. A failed fetch or an unanswerable ancestry check
- * throws: the caller cannot tell "no" from "unknown" and must not guess.
+ * SHA from `remote` first. An unreadable repository, a failed fetch or an
+ * unanswerable ancestry check throws: the caller cannot tell "no" from "unknown"
+ * and must not guess.
  */
 export async function isRevCoveredBy(
   workingPath: RepoPath | WorktreePath,
@@ -378,7 +353,7 @@ export async function isRevCoveredBy(
   headSha: string,
   remote: string
 ): Promise<boolean> {
-  if (!(await hasCommitObject(workingPath, headSha))) {
+  if ((await commitOf(workingPath, headSha)) === undefined) {
     try {
       await fetchWithRetry(workingPath, ['--no-tags', remote, headSha], { timeout: 60000 });
     } catch (error) {
@@ -389,49 +364,12 @@ export async function isRevCoveredBy(
       );
     }
   }
-  return isCommitAncestor(workingPath, rev, headSha);
-}
-
-/** Exit status of `git cat-file -e <sha>^{commit}`: 0 means the commit is here. */
-async function hasCommitObject(repoPath: RepoPath | WorktreePath, sha: string): Promise<boolean> {
   try {
-    await execFileAsync('git', ['-C', repoPath, 'cat-file', '-e', `${sha}^{commit}`], {
-      timeout: 10000,
-    });
-    return true;
-  } catch {
-    // Any non-zero exit sends us to the fetch, which fails loudly if the
-    // repository itself is the problem.
-    return false;
-  }
-}
-
-/**
- * Whether `ancestor` is reachable from `descendant` (a commit counts as its own
- * ancestor). Read from `git merge-base --is-ancestor`'s exit status: 0 yes, 1 no.
- * Anything else throws. Kept apart from `isAncestorOf`, which maps a missing ref to
- * false: here false means "unmerged work", and cleanup must not reach it by guessing.
- */
-async function isCommitAncestor(
-  repoPath: RepoPath | WorktreePath,
-  ancestor: string,
-  descendant: string
-): Promise<boolean> {
-  try {
-    await execFileAsync(
-      'git',
-      ['-C', repoPath, 'merge-base', '--is-ancestor', ancestor, descendant],
-      {
-        timeout: 10000,
-      }
-    );
-    return true;
+    return await isAncestor(workingPath, rev, headSha);
   } catch (error) {
-    const err = error as Error & { code?: number | string };
-    if (err.code === 1 || err.code === '1') return false;
     throw new GitFailure(
       'coverage_ancestry',
-      `Failed to check whether ${ancestor} is an ancestor of ${descendant} at ${repoPath}: ${err.message}`,
+      `Failed to check whether ${rev} is an ancestor of ${headSha} at ${workingPath}: ${(error as Error).message}`,
       error
     );
   }
@@ -511,58 +449,23 @@ export async function getCurrentBranchStrict(
 /** Verify an exact local branch ref without treating Git failures as absence. */
 export async function localBranchExists(
   repoPath: RepoPath,
-  branchName: BranchName
+  branchName: BranchName,
+  timeout: number = GIT_TIMEOUT_MS
 ): Promise<boolean> {
   try {
-    return await refExists(repoPath, `refs/heads/${branchName}`);
+    await execFileAsync(
+      'git',
+      ['-C', repoPath, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`],
+      { timeout }
+    );
+    return true;
   } catch (error) {
+    if (exitedUnclassified(error, [1])) return false;
     const err = error as Error;
     throw new Error(
       `Failed to verify local branch '${branchName}' at ${repoPath}: ${err.message}`,
       { cause: error }
     );
-  }
-}
-
-async function refExists(repoPath: RepoPath, ref: string): Promise<boolean> {
-  try {
-    await execFileAsync('git', ['-C', repoPath, 'show-ref', '--verify', '--quiet', ref], {
-      timeout: 10000,
-    });
-    return true;
-  } catch (error) {
-    const err = error as Error & { code?: number | string };
-    if (err.code === 1 || err.code === '1') return false;
-    throw error;
-  }
-}
-
-/**
- * Count how many local commits on the current branch are ahead of `origin/<branch>`.
- *
- * Returns 0 if origin/<branch> doesn't exist, on detached HEAD, or any error.
- * Used by the post-message reminder to report unpushed work in `source/` —
- * "I don't know" is reported as zero so the reminder stays silent rather than
- * spuriously warning.
- */
-export async function countCommitsAhead(
-  workingPath: RepoPath | WorktreePath,
-  branch: BranchName
-): Promise<number> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', workingPath, 'rev-list', '--count', `origin/${branch}..HEAD`],
-      { timeout: 10000 }
-    );
-    const n = parseInt(stdout.trim(), 10);
-    return Number.isFinite(n) ? n : 0;
-  } catch (error) {
-    // Expected: origin/<branch> missing, detached HEAD, not a git repo.
-    // Unexpected (permission denied, timeout, git corruption): same safe default
-    // (0 keeps the reminder silent), but log so it's visible during triage.
-    getLog().debug({ workingPath, branch, err: error as Error }, 'count_commits_ahead_failed');
-    return 0;
   }
 }
 
@@ -591,7 +494,12 @@ export async function countCommitsNotReachedBy(
     const { stdout } = await execFileAsync(
       'git',
       ['-C', workingPath, 'rev-list', '--count', '--ignore-missing', '--stdin'],
-      { timeout: 10000, input: [...revs, '--not', ...tips].join('\n') }
+      // Git before 2.42 rejects `--not` over `--stdin` (`options not supported in --stdin mode`);
+      // `^<tip>` exclusion syntax works across all supported Git versions with `--ignore-missing`.
+      {
+        timeout: 10000,
+        input: [...revs, ...tips.map(tip => `^${tip}`)].join('\n'),
+      }
     );
     return parseInt(stdout.trim(), 10);
   } catch (error) {
@@ -600,6 +508,21 @@ export async function countCommitsNotReachedBy(
       { cause: error }
     );
   }
+}
+
+/**
+ * Count the commits on HEAD that are on no remote branch, as last fetched. Throws when git
+ * cannot answer. Git before 2.42 refuses `--remotes` over stdin, so it is an argument here.
+ */
+export async function countCommitsOnNoRemoteBranch(
+  workingPath: RepoPath | WorktreePath
+): Promise<number> {
+  const { stdout } = await execFileAsync(
+    'git',
+    ['-C', workingPath, 'rev-list', '--count', 'HEAD', '--not', '--remotes'],
+    { timeout: 10000 }
+  );
+  return parseInt(stdout.trim(), 10);
 }
 
 /**

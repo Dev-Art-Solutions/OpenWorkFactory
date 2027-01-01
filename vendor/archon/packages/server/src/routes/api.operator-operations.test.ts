@@ -8,10 +8,14 @@ import { echoOperations } from '@archon/core/operations/operation.test-fixture';
 import { operatorOperations, type OperatorDeps } from '@archon/core/operations/operator-operations';
 import type { RunStarted } from '@archon/core/operations/run-start-operation';
 import { OpenAPIHono } from '@hono/zod-openapi';
+import { attentionInstall } from '../test-support/attention-install';
 import { httpSurface, operationApp } from '../test-support/operation-surface';
 import { operatorRoutes } from '../services/operator-routes';
 import { registerApiRoutes } from './api';
 import { validationErrorHook } from './openapi-defaults';
+
+/** Registering `/mcp` asks the attention store for its signal; every `run` here is stubbed. */
+const registrationDeps = () => ({ queue: attentionInstall().queue }) as OperatorDeps;
 
 describe('an operation the server has no code for', () => {
   test('answers its result, its typed refusal and its input refusal', async () => {
@@ -57,12 +61,28 @@ describe('an operation the server has no code for', () => {
     expect(route?.summary).toBe('Echo a value');
     expect(Object.keys(route?.responses ?? {}).sort()).toEqual(['200', '400', '409', '415', '500']);
     expect(route?.responses['409']).toEqual({
-      description: 'The echo refused this value',
+      description: '- `echo_refused`: The echo refuses this value.',
       content: {
         'application/json': { schema: { $ref: '#/components/schemas/TestRefusalError' } },
       },
     });
+    expect(route?.responses['400']).toMatchObject({
+      description: expect.stringMatching(/^- `input_invalid`: /),
+    });
     expect(document.components?.schemas).toHaveProperty('TestRefusal');
+  });
+
+  test('documents a failed refusal beside the server error it shares 500 with', () => {
+    const document = operationApp(operatorOperations, {} as OperatorDeps).getOpenAPIDocument({
+      openapi: '3.0.0',
+      info: { title: 'Operations', version: '1' },
+    });
+    const { path } = operatorOperations.isolationComplete.http;
+    expect(document.paths?.[path]?.post?.responses['500']).toMatchObject({
+      description: expect.stringMatching(
+        /^- `removal_incomplete`: .+\n\nWithout a refusal: a server error\.$/
+      ),
+    });
   });
 });
 
@@ -88,8 +108,7 @@ test('the API serves the operations over the deps the server gives it', async ()
     refusal,
   }));
   try {
-    // `run` is stubbed, so nothing reads them; registration reads nothing either.
-    const operatorDeps = {} as OperatorDeps;
+    const operatorDeps = registrationDeps();
     const app = new OpenAPIHono({ defaultHook: validationErrorHook });
     registerApiRoutes(app, {} as never, {} as never, undefined, undefined, {}, undefined, {
       operator: operatorRoutes(operatorDeps),
@@ -109,6 +128,7 @@ test('the API serves the operations over the deps the server gives it', async ()
 
 test('a run starts through runStart at /api/run/start; the old run route is gone', async () => {
   const started: RunStarted = {
+    startId: null,
     receiptId: 'r1',
     workflowName: 'build',
     status: 'admitted',
@@ -122,7 +142,7 @@ test('a run starts through runStart at /api/run/start; the old run route is gone
   try {
     const app = new OpenAPIHono({ defaultHook: validationErrorHook });
     registerApiRoutes(app, {} as never, {} as never, undefined, undefined, {}, undefined, {
-      operator: operatorRoutes({} as OperatorDeps),
+      operator: operatorRoutes(registrationDeps()),
     });
     const post = (path: string, body: object) =>
       app.request(path, {

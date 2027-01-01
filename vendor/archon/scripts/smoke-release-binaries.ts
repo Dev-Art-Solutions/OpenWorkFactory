@@ -7,6 +7,7 @@
  *
  *   version            `archon version` reports a binary build of <version>
  *   bundled defaults   `archon workflow list` lists the embedded bundled workflows
+ *   docs               `archon docs` writes the embedded pages to the home and prints one of them
  *   missing provider   a run on a CLI with no provider fails before any worktree and names
  *                      `archon provider add`, on a fresh install and on one with a default set
  *   server refusal     the server refuses a mismatched CLI version and a direct launch
@@ -18,12 +19,20 @@
  *                      alias and a package.json imports entry
  *   provider plugins   each mode of packages/core/src/test/provider-plugin-smoke.ts: initialize,
  *                      Claude Code missing and installed (not on Windows), Pi Bedrock, Pi
- *                      OAuth, Pi OAuth doctor, Pi image
+ *                      OAuth, Pi OAuth doctor, Pi extension, Pi image
  *
  * CI only: the last smoke deletes photon's wasm from node_modules, so a local checkout would
  * need `bun install` again afterwards.
  */
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { removeTempTree } from '@archon/paths/test-utils';
@@ -103,7 +112,7 @@ function childEnv(
 function capture(
   command: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {}
-): { exitCode: number; output: string } {
+): { exitCode: number | null; output: string } {
   const result = Bun.spawnSync(command, {
     cwd: options.cwd,
     env: options.env ?? childEnv(),
@@ -178,8 +187,26 @@ const smokes: { name: string; run: () => void | Promise<void> }[] = [
       if (exitCode !== 0) throw new Error('workflow list failed to execute');
       expectText(
         output,
-        'archon-deliver',
+        'sdlc-build',
         'Bundled workflows did not load; the embedded JSON may be missing from the binary'
+      );
+    },
+  },
+  {
+    name: 'docs',
+    run() {
+      const env = childEnv();
+      const index = capture([cli, 'docs'], { env });
+      if (index.exitCode !== 0) throw new Error('docs failed to execute');
+      const folder = /^Files: (.*)$/m.exec(index.output)?.[1]?.trim();
+      const page = /^ {2}([^\s:]+): /m.exec(index.output)?.[1];
+      if (!folder || !page) throw new Error('docs names no folder or no page');
+      const printed = capture([cli, 'docs', page], { env });
+      if (printed.exitCode !== 0) throw new Error(`docs ${page} failed`);
+      expectText(
+        printed.output,
+        readFileSync(join(folder, `${page}.md`), 'utf8'),
+        'The printed page differs from its file'
       );
     },
   },
@@ -196,6 +223,10 @@ const smokes: { name: string; run: () => void | Promise<void> }[] = [
       ] as const) {
         const repo = gitRepo();
         const home = freshHome();
+        await Bun.write(
+          join(repo, '.archon/workflows/hello.yaml'),
+          'name: hello\ndescription: Say hello.\nnodes:\n  - id: hello\n    prompt: Say hello.\n'
+        );
         if (config) await Bun.write(join(home, 'config.yaml'), `${config}\n`);
         const env = childEnv({ ARCHON_HOME: home }, ['DEFAULT_AI_ASSISTANT']);
         const added = capture([cli, 'project', 'add', '--path', repo, '--name', 'smoke'], {
@@ -209,7 +240,7 @@ const smokes: { name: string; run: () => void | Promise<void> }[] = [
             'workflow',
             'run',
             '--workflow',
-            'archon-investigate',
+            'hello',
             '--project',
             'smoke',
             '--message',
@@ -342,6 +373,10 @@ const smokes: { name: string; run: () => void | Promise<void> }[] = [
   {
     name: 'Pi OAuth doctor',
     run: () => smokeCli([providerSmoke, 'pi-oauth-doctor', cli, pi]),
+  },
+  {
+    name: 'Pi extension',
+    run: () => smokeCli([providerSmoke, 'pi-extension', pi]),
   },
   {
     // The compiled plugin also finds photon's wasm at the node_modules path baked in at build

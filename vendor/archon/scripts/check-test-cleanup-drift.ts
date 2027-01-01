@@ -293,9 +293,7 @@ function isInCleanup(node: ts.Node, bindings: CleanupBindings): boolean {
 }
 
 /**
- * How `trackTempRoots` is bound from a temp-tree helper module, by name or through a namespace.
- * The engine's helper is `@archon/paths/test-utils`; the pack owns its own copy in a module
- * named `temp-roots`, because pack code may not import the engine.
+ * How `trackTempRoots` is bound from `@archon/paths/test-utils`, by name or through a namespace.
  */
 interface TrackerBindings {
   functions: Set<string>;
@@ -303,11 +301,7 @@ interface TrackerBindings {
 }
 
 function isTrackerModule(specifier: string): boolean {
-  return (
-    specifier === '@archon/paths/test-utils' ||
-    specifier.endsWith('/temp-roots') ||
-    specifier.endsWith('/temp-roots.ts')
-  );
+  return specifier === '@archon/paths/test-utils';
 }
 
 function trackerBindings(sourceFile: ts.SourceFile): TrackerBindings {
@@ -434,7 +428,6 @@ export const LEGACY_RECURSIVE_CLEANUP: ReadonlyMap<string, number> = buildLedger
   ['packages/paths/src/env-integration.test.ts', 2],
   ['packages/paths/src/env-loader.test.ts', 1],
   ['packages/paths/src/strip-cwd-env.test.ts', 3],
-  ['packages/paths/src/tier-notice.test.ts', 1],
   ['packages/providers/src/community/pi/model-store.integration.test.ts', 1],
   ['packages/providers/src/community/pi/options-translator.test.ts', 1],
   ['packages/providers/src/community/pi/resource-loader.test.ts', 1],

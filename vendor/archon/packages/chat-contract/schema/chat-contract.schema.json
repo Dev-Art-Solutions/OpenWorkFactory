@@ -227,18 +227,6 @@
             }
           }
         },
-        "workflowCommand": {
-          "type": "object",
-          "properties": {
-            "prefix": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "prefix"
-          ]
-        },
         "policy": {
           "type": "object",
           "properties": {
@@ -715,6 +703,13 @@
                       "command"
                     ]
                   }
+                },
+                "artifacts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
                 }
               },
               "required": [
@@ -755,6 +750,24 @@
                   "id"
                 ]
               }
+            },
+            "other": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "label": {
+                  "type": "string"
+                },
+                "does": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ]
             },
             "recommendation": {
               "type": "object",

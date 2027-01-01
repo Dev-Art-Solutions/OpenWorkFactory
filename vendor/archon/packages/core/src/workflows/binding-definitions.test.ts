@@ -15,7 +15,8 @@ import { disposeWorkflowSource } from '@archon/workflows/run-source';
 import type { ResourceStartBindingIntent } from '@archon/workflows/schemas/resource-start';
 import type { Codebase } from '../schemas/codebase';
 import { captureBindingDefinitions } from './binding-definitions';
-import { DefinitionSourceError } from './definition-source';
+import { discoverBindingWorkflows } from './checked-binding-workflows';
+import { DefinitionSourceError, withOneDefinitionsRead } from './definition-source';
 import type { WorkflowHost } from './host-store';
 
 const track = trackTempRoots();
@@ -66,6 +67,7 @@ describe('a binding start fired from a scrubbed node', () => {
     GH_TOKEN: process.env.GH_TOKEN,
     GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
     ARCHON_GIT_CREDENTIAL_PORT: process.env.ARCHON_GIT_CREDENTIAL_PORT,
+    ARCHON_ALLOW_ORG_GITHUB_TOKEN_FALLBACK: process.env.ARCHON_ALLOW_ORG_GITHUB_TOKEN_FALLBACK,
   };
   afterEach(() => {
     for (const [key, value] of Object.entries(saved)) {
@@ -97,7 +99,8 @@ describe('a binding start fired from a scrubbed node', () => {
     checkout: string,
     runAsUserId: string,
     onItem: typeof item | null = null,
-    deps: Partial<WorkflowHost['deps']> = {}
+    deps: Partial<WorkflowHost['deps']> = {},
+    defaultBranch: string | null = null
   ) =>
     captureBindingDefinitions(
       { ...host, deps: { ...host.deps, ...deps } },
@@ -110,10 +113,11 @@ describe('a binding start fired from a scrubbed node', () => {
         kind: 'repo',
         name: 'project',
         default_cwd: checkout,
-        default_branch: null,
+        default_branch: defaultBranch,
         repository_url: 'https://github.com/acme/project',
       } as Codebase,
-      onItem
+      onItem,
+      null
     ).then(captured => captured.source);
 
   const scrubCaller = (): void => {
@@ -187,6 +191,171 @@ describe('a binding start fired from a scrubbed node', () => {
     expect(reads()).toEqual(['token=']);
   }, 30_000);
 
+  /** The refusal of a start that cannot read its remote, with git's own reason in it once. */
+  const refusal = async (...start: Parameters<typeof capture>): Promise<string> => {
+    const error = await capture(...start).catch((caught: unknown) => caught);
+    if (!(error instanceof DefinitionSourceError)) throw error;
+    expect(error.message.split('repository not found')).toHaveLength(2);
+    // The base branch is not the problem, so naming one is never the advice.
+    expect(error.message).not.toContain('--base');
+    expect(error.message).not.toContain('worktree.baseBranch');
+    return error.message;
+  };
+
+  test('tells an unconnected run-as user to connect GitHub, whatever names the base', async () => {
+    const { checkout } = privateProject();
+    scrubCaller();
+
+    for (const message of [
+      await refusal(checkout, 'unconnected'),
+      await refusal(checkout, 'unconnected', null, {}, 'dev'),
+      await refusal(checkout, 'unconnected', item, {}, 'dev'),
+    ]) {
+      expect(message).toContain('`archon auth github`');
+      expect(message).toContain('Web UI Settings page');
+      // The advice survives where a refusal is cut from its end.
+      expect(message.split('\n')[0]).toContain('`archon auth github`');
+    }
+  }, 30_000);
+
+  test('does not tell a user to connect when the remote was not read with the scrub', async () => {
+    // A token no identity here has, so every read fails.
+    const { checkout } = privateProject('ghu_other');
+    scrubCaller();
+
+    const connected = await refusal(checkout, 'connected');
+    expect(connected).not.toContain('auth github');
+    expect(connected).not.toContain('ghu_runas');
+    const off = { isPerUserGitHubEnabled: () => false };
+    expect(await refusal(checkout, 'unconnected', null, off)).not.toContain('auth github');
+    process.env.ARCHON_ALLOW_ORG_GITHUB_TOKEN_FALLBACK = 'true';
+    expect(await refusal(checkout, 'unconnected')).not.toContain('auth github');
+  }, 30_000);
+
+  test('does not tell an unconnected user to connect when the remote was read', async () => {
+    // Serves a read with no token, as a public repository does.
+    const { checkout } = privateProject('""');
+    scrubCaller();
+
+    const error = await capture(checkout, 'unconnected', null, {}, 'missing').catch(
+      (caught: unknown) => caught
+    );
+
+    expect((error as Error).message).toContain("Base branch 'missing' not found on remote");
+    expect((error as Error).message).not.toContain('auth github');
+  }, 30_000);
+
+  /** The check of one binding per run-as user on `checkout`, read as one operation. */
+  const check = async (
+    checkout: string,
+    users: readonly string[],
+    deps: Partial<WorkflowHost['deps']> = {},
+    registered = true
+  ) => {
+    const operation = withOneDefinitionsRead({
+      loadConfig: host.deps.loadConfig,
+      githubDeps: () => ({ ...host.deps, ...deps }),
+      isKnownUser: async () => true,
+      projectOf: async () =>
+        registered
+          ? {
+              id: 'cb-1',
+              kind: 'repo' as const,
+              name: 'project',
+              default_cwd: checkout,
+              // As in `capture`: detecting it is a read of its own, before the fetch.
+              default_branch: null,
+              repository_url: 'https://github.com/acme/project',
+              storage_key: null,
+            }
+          : null,
+    });
+    const verdicts = [];
+    for (const runAsUserId of users)
+      verdicts.push(
+        await discoverBindingWorkflows(
+          {
+            file: 'stage.json',
+            binding: {
+              runAsUserId,
+              launch: { cwd: checkout, workflowName: 'stage', isolation: { kind: 'default' } },
+            },
+          },
+          operation
+        )
+      );
+    return verdicts.map(read => ('refused' in read ? read.refused : null));
+  };
+
+  test("a binding's check reads the remote as its run-as user, as its start does", async () => {
+    // The host's login works; the run-as user is not connected.
+    const hostOnly = privateProject('ghu_host');
+    process.env.GH_TOKEN = 'ghu_host';
+    const [refused] = await check(hostOnly.checkout, ['unconnected']);
+    const problem = refused?.problem ?? '';
+    // The same failure; only the check knows its binding, so its fix names the run-as user.
+    const [failure = ''] = (await refusal(hostOnly.checkout, 'unconnected')).split('. Fix: ');
+    expect(problem).toStartWith(failure);
+    expect(problem).toContain('`archon auth github`');
+    expect(problem).toContain('Web UI Settings page');
+    expect(refused?.fix).toContain('`archon auth github`');
+    expect(refused?.fix).toContain("'unconnected'");
+    expect(new Set(hostOnly.reads())).toEqual(new Set(['token=']));
+
+    // The host's login has no access; the run-as user is connected.
+    const userOnly = privateProject();
+    expect(await check(userOnly.checkout, ['connected'])).toEqual([null]);
+    const source = await capture(userOnly.checkout, 'connected');
+    await disposeWorkflowSource({ captureRoot: source.anchor.root });
+    expect(userOnly.reads()).toEqual(Array(4).fill('token=ghu_runas'));
+  }, 30_000);
+
+  test('bindings checked together are each judged as their own user, sharing only reads of one identity', async () => {
+    for (const users of [
+      ['connected', 'unconnected', 'connected'],
+      ['unconnected', 'connected', 'connected'],
+    ]) {
+      const { checkout, reads } = privateProject();
+      const verdicts = await check(checkout, users);
+      expect(verdicts.map(verdict => verdict === null)).toEqual(
+        users.map(user => user === 'connected')
+      );
+      expect(reads().filter(read => read === 'token=ghu_runas')).toHaveLength(2);
+    }
+
+    // With per-user GitHub off every user reads as the install, so they share one fetch.
+    const { checkout, reads } = privateProject('ghu_host');
+    process.env.GH_TOKEN = 'ghu_host';
+    const off = { isPerUserGitHubEnabled: () => false };
+    expect(await check(checkout, ['connected', 'unconnected'], off)).toEqual([null, null]);
+    expect(reads()).toEqual(['token=ghu_host', 'token=ghu_host']);
+  }, 30_000);
+
+  test('a check reads a checkout no project is registered at with the scrub too', async () => {
+    const { checkout, reads } = privateProject('ghu_host');
+    process.env.GH_TOKEN = 'ghu_host';
+
+    const [refused] = await check(checkout, ['unconnected'], {}, false);
+
+    expect(refused?.fix).toContain('`archon auth github`');
+    expect(new Set(reads())).toEqual(new Set(['token=']));
+  }, 30_000);
+
+  test("a GitHub identity that cannot be resolved is that binding's problem, not a failed check", async () => {
+    const { checkout, reads } = privateProject('""');
+    const failing = {
+      ...app(async () => {
+        throw new Error('the App is not installed on acme/project');
+      }),
+      isPerUserGitHubEnabled: () => false,
+    };
+
+    const [refused] = await check(checkout, ['connected'], failing);
+
+    expect(refused?.problem).toContain('the App is not installed on acme/project');
+    expect(reads()).toEqual([]);
+  }, 30_000);
+
   test("a project's missing default branch names the command that changes it", async () => {
     const { checkout } = privateProject();
     scrubCaller();
@@ -206,6 +375,7 @@ describe('a binding start fired from a scrubbed node', () => {
         default_branch: 'missing',
         repository_url: null,
       } as Codebase,
+      null,
       null
     ).catch((caught: unknown) => caught);
 
@@ -267,6 +437,7 @@ describe('a binding start whose workflow pins itself in place on the base', () =
         default_branch: 'dev',
         repository_url: null,
       } as Codebase,
+      null,
       null
     );
 
@@ -344,7 +515,7 @@ describe("a remote read as the run-as user in a process serving the engine's cre
       'credential.https://github.com.helper',
       credentialHelperCommand(archonCredentialHelperPath(), 'fall-through')
     );
-    const { remoteReadEnv } = await import('./launch-base');
+    const { remoteReadIdentity } = await import('./remote-read');
     const deps = {
       isPerUserGitHubEnabled: () => true,
       getUserGithubToken: async (userId: string) =>
@@ -361,7 +532,7 @@ describe("a remote read as the run-as user in a process serving the engine's cre
     const fill = async (userId: string): Promise<string> =>
       await execFileAsync('git', ['credential', 'fill'], {
         cwd: checkout,
-        env: await remoteReadEnv(deps, codebase, userId),
+        env: (await remoteReadIdentity(deps, codebase, userId)).env,
         input: 'protocol=https\nhost=github.com\npath=acme/project.git\n\n',
       }).then(
         ({ stdout }) => stdout,

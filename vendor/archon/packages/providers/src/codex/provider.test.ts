@@ -56,7 +56,6 @@ import {
 } from '../test/codex-app-server-fake';
 import { CodexProvider } from './provider';
 import { steered } from './turn-messages';
-import * as pluginProcess from '@archon/paths/plugin-process';
 import { TOOL_FREE_THREAD_CONFIG } from './turn-params';
 import type { CodexErrorInfo } from './protocol/v2/CodexErrorInfo';
 import type { ServerNotification } from './protocol/ServerNotification';
@@ -194,35 +193,6 @@ afterAll(() => {
 });
 
 describe('CodexProvider', () => {
-  test.each([false, true])(
-    'a post-result cleanup failure throws without settling (remote=%s)',
-    async remote => {
-      const originalPlatform = process.platform;
-      const stop = spyOn(pluginProcess, 'terminateTree').mockRejectedValue(
-        new Error('cleanup refused')
-      );
-      try {
-        const server = createFakeAppServer();
-        const provider = new CodexProvider((command, args, options) => {
-          Object.defineProperty(process, 'platform', { value: 'linux' });
-          const child = server(command, args, options);
-          Object.defineProperty(child, 'pid', { value: 2_147_483_647 });
-          return child;
-        });
-        const client = remote ? overStreams(() => provider, descriptor) : provider;
-        const chunks: MessageChunk[] = [];
-        const collect = async (): Promise<void> => {
-          for await (const chunk of client.sendQuery('test', '/workspace')) chunks.push(chunk);
-        };
-        await expect(collect()).rejects.toThrow('cleanup refused');
-        expect(chunks.map(chunk => chunk.type)).toEqual(['session', 'result']);
-      } finally {
-        Object.defineProperty(process, 'platform', { value: originalPlatform });
-        stop.mockRestore();
-      }
-    }
-  );
-
   test('a tool received after cancellation must not begin a new side effect', async () => {
     const controller = new AbortController();
     const handler = mock(async () => 'registered');
@@ -269,11 +239,11 @@ describe('CodexProvider', () => {
       turnId: TURN_ID,
       callId: 'call-1',
       namespace: null,
-      tool: 'invoke_workflow',
+      tool: 'runStart',
       arguments: input,
     };
     const tool = (handler: NativeTool['handler']): NativeTool => ({
-      name: 'invoke_workflow',
+      name: 'runStart',
       description: 'Launch a workflow',
       inputSchema: { properties: { prompt: { kind: 'string' } }, required: ['prompt'] },
       handler,
@@ -308,7 +278,7 @@ describe('CodexProvider', () => {
         dynamicTools: [
           {
             type: 'function',
-            name: 'invoke_workflow',
+            name: 'runStart',
             inputSchema: { type: 'object', required: ['prompt'] },
           },
         ],
@@ -385,7 +355,7 @@ describe('CodexProvider', () => {
 
     // A fixed identifier, so a session saved by an older binary still resumes.
     const savedId =
-      'thread-1:archon-codex-tools:52e650d28c71262d384b8b25df7f242c4b99389e782c24f6db7711a2d4375b77';
+      'thread-1:archon-codex-tools:c9b36eead1a5594d852af753365bd5861798c6c0e36fad3079b4e9c9700c1937';
 
     test('a process exit still reports the resumable tool session', async () => {
       const failed = resultOf(
@@ -460,7 +430,7 @@ describe('CodexProvider', () => {
             itemCompleted({
               type: 'dynamicToolCall',
               id: 'failed-call',
-              tool: 'invoke_workflow',
+              tool: 'runStart',
               namespace: null,
               arguments: input,
               ...failure,
@@ -500,7 +470,7 @@ describe('CodexProvider', () => {
       });
       expect(server.processes[0].toolResponses[0].result).toMatchObject({
         success: false,
-        contentItems: [{ text: 'invoke_workflow failed: dispatch unavailable' }],
+        contentItems: [{ text: 'runStart failed: dispatch unavailable' }],
       });
     });
 
@@ -681,22 +651,7 @@ describe('CodexProvider', () => {
         const process = server.processes[0];
         if (chunk.type === 'result') {
           process.send(itemStarted(bg, 'child-thread', 'child-turn'));
-          process.send(
-            itemCompleted(
-              {
-                type: 'agentMessage',
-                moderation: null,
-                id: 'child-reply',
-                text: 'child answer',
-                phase: null,
-                memoryCitation: null,
-                delivery: null,
-                questions: null,
-              },
-              'child-thread',
-              'child-turn'
-            )
-          );
+          process.send(agentMessage('child answer', 'child-reply', 'child-thread', 'child-turn'));
           process.send(turnCompleted('completed', null, TURN_ID, 'child-thread'));
           process.send(itemStarted(subAgentActivity('completed')));
         } else if (
@@ -1434,21 +1389,55 @@ describe('CodexProvider', () => {
       expect(new Set(['existing-thread', ...ids]).size).toBe(3);
     });
 
-    test.each(['thread/fork', 'thread/resume'] as const)(
-      'a thread that %s refuses fails the turn with Codex’s words, without trying another way',
-      async method => {
+    describe.each(['thread/fork', 'thread/resume'] as const)('when Codex refuses %s', method => {
+      const refusal = { code: -32600, message: 'no rollout found for thread id x' };
+      const refused = async (script: FakeTurnScript) => {
         const { provider, server } = providerWith({
-          errors: { [method]: { code: -32600, message: 'no rollout found for thread id x' } },
+          ...script,
+          errors: { [method]: refusal, ...script.errors },
         });
         const result = resultOf(
           await run(provider, { forkSession: method === 'thread/fork' }, 'x')
         );
+        return { result, requests: server.processes[0].requests };
+      };
+
+      test('a thread in no list is reported gone, with Codex’s refusal as the failure', async () => {
+        const { result, requests } = await refused({});
+        expect(result.sessionNotFound).toBe(true);
         expect(result.failure?.class).toBe('unknown');
-        expect(result.failure?.evidence).toContain('no rollout found for thread id x');
+        expect(result.failure?.evidence).toContain(refusal.message);
         expect(result.resumed).toBeUndefined();
-        expect(server.processes[0].methods).toEqual(['initialize', method]);
-      }
-    );
+        expect(requests.map(r => r.method)).toEqual([
+          'initialize',
+          method,
+          'thread/list',
+          'thread/list',
+        ]);
+        // Codex's default filters leave out other sources, model providers and archived threads.
+        const lists = requests.slice(2).map(r => r.params);
+        expect(lists.map(params => params.archived)).toEqual([false, true]);
+        for (const params of lists) {
+          expect(params).toMatchObject({ includedThreadIds: ['x'], modelProviders: [] });
+          expect(params.sourceKinds).toContain('exec');
+        }
+      });
+
+      test.each<[string, FakeTurnScript]>([
+        ['is listed', { listedThreads: ['x'] }],
+        ['is archived', { archivedThreads: ['x'] }],
+        ['cannot be looked up', { errors: { 'thread/list': { code: -32602, message: 'no' } } }],
+        // Codex's store was unreadable, so its empty lists say nothing.
+        [
+          'was refused as an internal error',
+          { errors: { [method]: { ...refusal, code: -32603 } } },
+        ],
+      ])('a thread that %s is not reported gone', async (_label, script) => {
+        const { result } = await refused(script);
+        expect(result.failure?.evidence).toContain(refusal.message);
+        expect(result).not.toHaveProperty('sessionNotFound');
+      });
+    });
 
     test('the request env is laid over the process env, and CODEX_HOME is left as the user set it', async () => {
       const { provider, server } = providerWith();
@@ -2067,6 +2056,17 @@ describe('CodexProvider', () => {
         expect(result.tokens).toMatchObject({ input: 100, output: 10 });
       });
 
+      // The engine would answer `sessionNotFound` by running the finished tool work again.
+      test('a final turn whose thread is gone does not report the session gone', async () => {
+        const { provider, server } = providerWith(
+          scripted(toolTurn, { errors: { 'thread/resume': { code: -32600, message: 'gone' } } })
+        );
+        const result = resultOf(await run(provider, options('glm-5.3')));
+        expect(server.processes[1].methods).toContain('thread/list');
+        expect(result.failure).toBeDefined();
+        expect(result).not.toHaveProperty('sessionNotFound');
+      });
+
       test('a tool turn process that exited abnormally never settles, even when the final turn then fails', async () => {
         const server = createFakeAppServer(
           scripted(
@@ -2137,7 +2137,7 @@ describe('CodexProvider', () => {
   });
 
   describe('MCP config', () => {
-    test('passes the node’s MCP file as mcp_servers, expanding env from the process and the request', async () => {
+    test('passes the node’s MCP file as mcp_servers', async () => {
       const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-provider-mcp-')));
       await writeFile(
         join(dir, 'mcp.json'),
@@ -2145,50 +2145,28 @@ describe('CodexProvider', () => {
           figma: {
             type: 'http',
             url: 'http://127.0.0.1:3845/mcp',
-            headers: { Authorization: 'Bearer $ARCHON_CODEX_MCP_TOKEN' },
+            headers: { Authorization: 'Bearer token' },
             startup_timeout_sec: 20,
           },
-          local: { command: 'npx', args: ['-y', 'figma-mcp'], env: { TOKEN: '$FIGMA_TOKEN' } },
+          local: { command: 'npx', args: ['-y', 'figma-mcp'], env: { TOKEN: 'token' } },
         })
       );
-      process.env.ARCHON_CODEX_MCP_TOKEN = 'token-from-process';
-      try {
-        const { provider, server } = providerWith();
-        for await (const _ of provider.sendQuery('p', dir, undefined, {
-          env: { FIGMA_TOKEN: 'from-request' },
-          nodeConfig: { nodeId: 'notify', mcp: 'mcp.json' },
-        })) {
-          // consume
-        }
-        expect(
-          (paramsOf(server, 'thread/start')?.config as Record<string, unknown>).mcp_servers
-        ).toEqual({
-          figma: {
-            url: 'http://127.0.0.1:3845/mcp',
-            startup_timeout_sec: 20,
-            http_headers: { Authorization: 'Bearer token-from-process' },
-          },
-          local: { command: 'npx', args: ['-y', 'figma-mcp'], env: { TOKEN: 'from-request' } },
-        });
-      } finally {
-        delete process.env.ARCHON_CODEX_MCP_TOKEN;
-      }
-    });
-
-    test('warns when the MCP config references undefined env vars', async () => {
-      const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-provider-mcp-warning-')));
-      await writeFile(
-        join(dir, 'mcp.json'),
-        JSON.stringify({ figma: { command: 'figma-mcp', env: { TOKEN: '$ARCHON_CODEX_MISSING' } } })
-      );
-      const { provider } = providerWith();
-      const chunks: MessageChunk[] = [];
-      for await (const chunk of provider.sendQuery('p', dir, undefined, {
-        nodeConfig: { mcp: 'mcp.json' },
+      const { provider, server } = providerWith();
+      for await (const _ of provider.sendQuery('p', dir, undefined, {
+        nodeConfig: { nodeId: 'notify', mcp: 'mcp.json' },
       })) {
-        chunks.push(chunk);
+        // consume
       }
-      expect(chunks[0]).toMatchObject({ type: 'warning', code: 'codex.mcp_env_vars_missing' });
+      expect(
+        (paramsOf(server, 'thread/start')?.config as Record<string, unknown>).mcp_servers
+      ).toEqual({
+        figma: {
+          url: 'http://127.0.0.1:3845/mcp',
+          startup_timeout_sec: 20,
+          http_headers: { Authorization: 'Bearer token' },
+        },
+        local: { command: 'npx', args: ['-y', 'figma-mcp'], env: { TOKEN: 'token' } },
+      });
     });
 
     test('reports this thread’s MCP server startup as mcp_server_status', async () => {

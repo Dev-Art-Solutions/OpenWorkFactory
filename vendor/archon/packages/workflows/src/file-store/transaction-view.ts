@@ -3,6 +3,8 @@ import {
   initialRunMetadata,
   mutableRunMetadata,
 } from '../schemas/run-metadata';
+import { CONTINUATION_REFUSED_METADATA_KEY } from '../schemas/continuation-refusal';
+import { CONTINUATION_RETRY_METADATA_KEY } from '../schemas/continuation-retry';
 import { failureEventData, prepareWorkflowRunFailure } from '../workflow-run-failure';
 import { isAutomaticClaim, liveUnknownOutcomes } from '../unknown-outcome';
 import { FileStoreUnsupportedError } from './errors';
@@ -11,6 +13,7 @@ import { resumeRun } from './run-resume';
 import { createLogger } from '@archon/paths';
 import {
   createTransactionReads,
+  endedAt,
   isConversationResetTarget,
   listRunEvents,
   newestFirst,
@@ -30,6 +33,7 @@ import {
   WorkflowNotResumableError,
   ResumeOutcomeUnknownError,
   WorkflowRunPauseConflictError,
+  WorkflowRunStateError,
   type IWorkflowStore,
   type WorkflowEventInput,
   type ResumeClaimCursor,
@@ -38,33 +42,35 @@ import {
   type RunFilesRetention,
   waitCompletionEvents,
   FAN_OUT_CANCEL_REASONS,
+  isRecoverableFanOutCancel,
   requireOwnerlessLease,
   resumeCursorMatches,
+  signaledEventWait,
+  sitsAtConsumableWait,
+  waitSignaledEvent,
   waitAnsweredEvent,
   labeledAttentionWait,
   answeredAttentionWait,
+  expiredAttentionWait,
   attentionLabeledEvent,
   waitContinuedEvent,
   waitStartedEvent,
   sourceReleaseMetadata,
   cancellationMetadata,
+  runEndUsageWrite,
   executionClaim,
-  EXECUTION_CLAIM_METADATA_KEY,
   currentExecutionOwner,
   sourceReleasedEvent,
   operatorPauseRequestWrite,
   operatorPauseWrite,
+  cancellationApplies,
   runStopRequestWrite,
 } from '../store';
 import { EXECUTION_OWNER_METADATA_KEY } from '../schemas/run-metadata';
-import { STOP_REQUEST_METADATA_KEY } from '../schemas/run-stop-request';
 import { START_WAIT_METADATA_KEY } from '../schemas/start-wait';
 import {
   isResumableRunStatus,
   isTerminalRunStatus,
-  isWorkflowWaitContext,
-  readWorkflowWaitContext,
-  workflowWaitStepName,
   workflowWaitContextSchema,
   validateWorkflowWaitMetadata,
   type WorkflowRun,
@@ -82,6 +88,7 @@ export type TransactionView = Omit<
   | keyof import('../store').IWorkflowEventFeed
   | keyof import('../resource-start-store').IResourceStartStore
   | keyof import('../state-document-store').IStateDocumentStore
+  | keyof import('../run-list').IRunListStore
   | 'listWorkflowNodeSessions'
   | 'listWorkflowRunNodeSessions'
   | 'upsertWorkflowRunNodeSession'
@@ -89,6 +96,7 @@ export type TransactionView = Omit<
   | 'deleteWorkflowNodeSessions'
   | 'releasePausedRunSlot'
   | 'readCheckoutRefusal'
+  | 'canBeShared'
   | 'listCheckoutPaths'
   | 'getItemRuns'
   | 'getProjectByKey'
@@ -108,6 +116,7 @@ export type TransactionView = Omit<
   | 'recordItemRunConfigs'
   | 'listProjectItems'
   | 'getItemChange'
+  | 'listItemPullRequests'
   | 'recordItemChange'
   | 'recordItemTitle'
   | 'getItemPriority'
@@ -126,6 +135,8 @@ export type TransactionView = Omit<
   | 'releaseAttentionClaim'
   | 'listOpenItemWaits'
   | 'listRunFailures'
+  | 'readRunRepair'
+  | 'readFailureCarrier'
   | 'withdrawItemWaits'
   | 'countRunEventsPastRetention'
   | 'deleteRunEventsPastRetention'
@@ -160,21 +171,6 @@ function ancestorsOfLiveRuns(runs: ReadonlyMap<string, WorkflowRun>): Set<string
   }
   return ancestors;
 }
-
-/** A run's latest start: when it began or was last resumed. */
-const lastStart = (run: WorkflowRun): number =>
-  Math.max(run.started_at.getTime(), run.active_phase_started_at?.getTime() ?? -Infinity);
-
-/**
- * How old a run is, for the old-run sweep (`runDeleteOld`) and run-file retention alike: when
- * it ended, however long ago it started. Every terminal write records `completed_at` and a
- * resume clears it, so an ended run's `completed_at` is never before its latest start; a run
- * with none (one that has not ended, or an older writer's) is measured from its latest start.
- * The database store states the same rule in SQL (`RUN_ENDED_AT` in `@archon/core`); the store
- * conformance case 'cleanup ages %s runs by when they ended, and older writers by their latest
- * start' holds the two together.
- */
-const endedAt = (run: WorkflowRun): number => run.completed_at?.getTime() ?? lastStart(run);
 
 /**
  * What keeps a run from an old-run sweep (`deleteOldWorkflowRuns` and run-file retention),
@@ -236,7 +232,7 @@ export function createTransactionView(
     newestFirst([...runs.values()].filter(run => isConversationResetTarget(run, conversationId)));
   const row = (id: string): WorkflowRun => {
     const run = runs.get(id);
-    if (!run) throw new Error(`Run missing: ${id}`);
+    if (!run) throw new WorkflowRunStateError(id, `Run missing: ${id}`);
     return run;
   };
   let eventOrder = events.reduce((max, event) => Math.max(max, event.event_order ?? 0), 0);
@@ -348,6 +344,7 @@ export function createTransactionView(
       output_root: null,
       checkout_baseline: null,
       files_retired_at: null,
+      owner_seen_at: null,
       parent_run_id: input.parent_run_id ?? null,
       adopted_from_run_id: input.adopted_from_run_id ?? null,
       item_id: null,
@@ -358,9 +355,12 @@ export function createTransactionView(
   };
   const store: TransactionView = {
     ...createTransactionReads(runs, events, getCodebase),
-    deferWorkflowContinuation: async (id, retryAt, cursor) => {
+    deferWorkflowContinuation: async (id, retryAt, cursor, refused) => {
       const run = runs.get(id);
-      if (run && resumeCursorMatches(run, cursor)) run.metadata.continuation_retry_at = retryAt;
+      if (!run || !resumeCursorMatches(run, cursor)) return;
+      run.metadata[CONTINUATION_RETRY_METADATA_KEY] = retryAt;
+      if (refused === undefined) delete run.metadata[CONTINUATION_REFUSED_METADATA_KEY];
+      else run.metadata[CONTINUATION_REFUSED_METADATA_KEY] = refused;
     },
     answerAttentionWait: async (id, write) => {
       const run = runs.get(id);
@@ -370,6 +370,14 @@ export function createTransactionView(
       run.metadata.wait = stored;
       record(waitAnsweredEvent(id, answered, write.fromRun));
       return { answered: true };
+    },
+    expireAttentionWait: async (id, pauseId, now) => {
+      const run = runs.get(id);
+      const expired = run && expiredAttentionWait(run, pauseId, now);
+      if (!run || !expired) return { expired: false };
+      run.metadata.wait = workflowWaitContextSchema.parse(expired);
+      record(waitAnsweredEvent(id, expired, undefined));
+      return { expired: true };
     },
     labelAttentionWait: async (id, write) => {
       const run = runs.get(id);
@@ -381,31 +389,10 @@ export function createTransactionView(
     },
     signalWorkflowWait: async (id, expected, payload) => {
       const run = runs.get(id);
-      if (!run) return { signaled: false };
-      const wait = readWorkflowWaitContext(run.metadata.wait);
-      if (
-        run.status !== 'paused' ||
-        !wait ||
-        wait.kind !== 'event' ||
-        wait.signaledAt ||
-        wait.event !== expected.event ||
-        wait.nodeId !== expected.nodeId ||
-        wait.resumeAt !== expected.resumeAt ||
-        wait.pauseId !== expected.pauseId ||
-        Date.parse(wait.resumeAt) <= Date.now()
-      )
-        return { signaled: false };
-      run.metadata.wait = workflowWaitContextSchema.parse({
-        ...wait,
-        signaledAt: new Date().toISOString(),
-        ...(payload === undefined ? {} : { payload: structuredClone(payload) }),
-      });
-      record({
-        workflow_run_id: id,
-        event_type: 'wait_signaled',
-        step_name: workflowWaitStepName(wait),
-        data: { event: wait.event, payload },
-      });
+      const signaled = run && signaledEventWait(run, { wait: expected, payload, now: new Date() });
+      if (!run || !signaled) return { signaled: false };
+      run.metadata.wait = workflowWaitContextSchema.parse(structuredClone(signaled));
+      record(waitSignaledEvent(id, signaled));
       return { signaled: true };
     },
     createWorkflowRun: createRun,
@@ -452,6 +439,10 @@ export function createTransactionView(
       const run = runs.get(id);
       if (run) run.last_activity_at = new Date();
     },
+    recordOwnerSeen: async (id): ReturnType<IWorkflowStore['recordOwnerSeen']> => {
+      const run = runs.get(id);
+      if (run) run.owner_seen_at = new Date();
+    },
     recordWorkflowRunCheckoutBaseline: async (
       id,
       baseline
@@ -478,7 +469,7 @@ export function createTransactionView(
       )
         throw new FileStoreUnsupportedError('items');
       const run = structuredClone(row(id));
-      if (run.status !== 'running') throw new Error('Run not in running state');
+      if (run.status !== 'running') throw new WorkflowRunStateError(id, 'Run not in running state');
       run.status = 'completed';
       const outcome = result?.outcome;
       run.outcome = outcome?.kind === 'boolean' ? outcome.value : null;
@@ -494,13 +485,20 @@ export function createTransactionView(
     failWorkflowRun: async (id, error, options): ReturnType<IWorkflowStore['failWorkflowRun']> => {
       // A start receipt names an item, and items are refused before a run starts.
       if ((options?.startReceipts?.length ?? 0) > 0) throw new FileStoreUnsupportedError('items');
-      const run = prepareWorkflowRunFailure(id, runs.get(id), error, options);
-      if (!run) return { failed: false };
-      terminal(run, {
-        workflow_run_id: id,
-        event_type: TERMINAL_RUN_EVENT_TYPE.failed,
-        data: failureEventData(error, options),
-      });
+      const current = runs.get(id);
+      const run = prepareWorkflowRunFailure(id, current, error, options);
+      if (!current || !run) return { failed: false };
+      const spent = runEndUsageWrite(current, options?.usage, 'failed');
+      run.metadata = mergeRunMetadata(run.metadata, spent?.metadata);
+      terminal(
+        run,
+        {
+          workflow_run_id: id,
+          event_type: TERMINAL_RUN_EVENT_TYPE.failed,
+          data: failureEventData(error, options),
+        },
+        [...(spent?.rows ?? [])]
+      );
       return { failed: true };
     },
     resumableRun: (id, cursor) => structuredClone(resumableRun(id, cursor)),
@@ -592,32 +590,36 @@ export function createTransactionView(
       return { runIds };
     },
     listResumableRunsForConversation: async id => structuredClone(resetTargets(id)),
-    cancelResumableRunsForConversation: async (id, assertMayCancel) => {
+    cancelResumableRunsForConversation: async (id, assertMayCancel, usage) => {
       const targets = resetTargets(id);
       const prior = structuredClone(targets);
       assertMayCancel?.(structuredClone(prior));
       terminalBatch(
-        targets.map(target => ({
-          run: { ...structuredClone(target), status: 'cancelled' },
-          event: {
-            workflow_run_id: target.id,
-            event_type: TERMINAL_RUN_EVENT_TYPE.cancelled,
-            data: { cancel_reason: 'conversation_reset' },
-          },
-        }))
+        targets.map(target => {
+          const spent = runEndUsageWrite(target, usage?.get(target.id));
+          return {
+            run: {
+              ...structuredClone(target),
+              status: 'cancelled',
+              metadata: mergeRunMetadata(target.metadata, spent?.metadata),
+            },
+            event: {
+              workflow_run_id: target.id,
+              event_type: TERMINAL_RUN_EVENT_TYPE.cancelled,
+              data: { cancel_reason: 'conversation_reset' },
+            },
+            precedingEvents: [...(spent?.rows ?? [])],
+          };
+        })
       );
       return prior;
     },
     cancelWorkflowRun: async (id, details, options) => {
       const run = structuredClone(runs.get(id));
-      if (
-        !run ||
-        CANCELLATION_NOOP_WORKFLOW_STATUSES.includes(run.status) ||
-        (options?.pendingOnly && run.status !== 'pending')
-      )
-        return { cancelled: false };
+      if (!run || !cancellationApplies(run, options)) return { cancelled: false };
       const recorded = run.status !== 'failed' ? cancellationMetadata(details) : undefined;
-      run.metadata = mergeRunMetadata(run.metadata, recorded);
+      const spent = runEndUsageWrite(run, options?.usage);
+      run.metadata = mergeRunMetadata(run.metadata, { ...spent?.metadata, ...recorded });
       run.status = 'cancelled';
       const nodeEvent = recorded ? options?.nodeEvent : undefined;
       const { step_name, ...data } = details ?? {};
@@ -629,42 +631,36 @@ export function createTransactionView(
           step_name,
           data,
         },
-        nodeEvent ? [nodeEvent] : []
+        [...(spent?.rows ?? []), ...(nodeEvent ? [nodeEvent] : [])]
       );
       return { cancelled: true, ...(nodeEvent ? { nodeEvent } : {}) };
     },
-    cancelFanOutRun: async (id, reason) => {
+    cancelFanOutRun: async (id, reason, options) => {
       const run = structuredClone(runs.get(id));
       if (!run || CANCELLATION_NOOP_WORKFLOW_STATUSES.includes(run.status))
         return { cancelled: false };
+      const spent = runEndUsageWrite(run, options?.usage);
       run.status = 'cancelled';
-      run.metadata[CANCELLED_REASON_METADATA_KEY] = reason;
-      terminal(run, {
-        workflow_run_id: id,
-        event_type: TERMINAL_RUN_EVENT_TYPE.cancelled,
-        data: { reason, cancel_reason: 'fan_out' },
+      run.metadata = mergeRunMetadata(run.metadata, {
+        ...spent?.metadata,
+        [CANCELLED_REASON_METADATA_KEY]: reason,
       });
+      terminal(
+        run,
+        {
+          workflow_run_id: id,
+          event_type: TERMINAL_RUN_EVENT_TYPE.cancelled,
+          data: { reason, cancel_reason: 'fan_out' },
+        },
+        [...(spent?.rows ?? [])]
+      );
       return { cancelled: true };
     },
     recoverCancelledFanOutRun: async id => {
       const run = row(id);
-      if (
-        run.status !== 'cancelled' ||
-        !FAN_OUT_CANCEL_REASONS.some(
-          reason => reason === run.metadata[CANCELLED_REASON_METADATA_KEY]
-        )
-      )
-        throw new Error('Not an engine-cancelled fan-out child');
+      if (!isRecoverableFanOutCancel(run))
+        throw new WorkflowRunStateError(id, 'Not an engine-cancelled fan-out child');
       assertRunFilesNotRetired(run);
-      run.status = 'running';
-      run.completed_at = null;
-      run.active_phase_started_at = new Date();
-      run.metadata[EXECUTION_CLAIM_METADATA_KEY] = crypto.randomUUID();
-      run.metadata[EXECUTION_OWNER_METADATA_KEY] = currentExecutionOwner();
-      run.last_activity_at = run.active_phase_started_at;
-      delete run.metadata[CANCELLED_REASON_METADATA_KEY];
-      Reflect.deleteProperty(run.metadata, STOP_REQUEST_METADATA_KEY);
-      Reflect.deleteProperty(run.metadata, TOOL_CALL_ATTENTION_METADATA_KEY);
       for (let index = events.length - 1; index >= 0; index--) {
         const event = events[index];
         if (
@@ -674,8 +670,7 @@ export function createTransactionView(
         )
           events.splice(index, 1);
       }
-      record({ workflow_run_id: id, event_type: 'workflow_resumed' });
-      return structuredClone(run);
+      return resumeRun(run, record);
     },
     releaseRunForUnreadableSource: async (id, release, beforePublish) => {
       const run = row(id);
@@ -728,18 +723,7 @@ export function createTransactionView(
     },
     clearWorkflowWaitContext: async (id, wait, completion) => {
       const run = runs.get(id);
-      if (!run) return { cleared: false };
-      const current = run.metadata.wait;
-      if (
-        run.status !== 'running' ||
-        !isWorkflowWaitContext(current) ||
-        current.kind === 'children' ||
-        current.nodeId !== wait.nodeId ||
-        current.pauseId !== wait.pauseId ||
-        (current.kind === 'attention' ? current.waitingSince : current.resumeAt) !==
-          (wait.kind === 'attention' ? wait.waitingSince : wait.resumeAt)
-      )
-        return { cleared: false };
+      if (!run || !sitsAtConsumableWait(run, wait)) return { cleared: false };
       delete run.metadata.wait;
       const rows = waitCompletionEvents(id, completion);
       record(rows.outcome);

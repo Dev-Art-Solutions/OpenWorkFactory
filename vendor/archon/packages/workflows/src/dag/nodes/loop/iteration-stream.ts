@@ -5,10 +5,12 @@ import { STEP_IDLE_TIMEOUT_MS } from '../../../utils/idle-timeout';
 import { substituteWorkflowVariables } from '../../../workflow-variables';
 import { writeInvocationListings, type InvocationListings } from '../../../invocation-listings';
 import { getWorkflowEventEmitter } from '../../../event-emitter';
+import { maskFailureText } from '../../../failure-text';
 import { safeSendMessage } from '../../../platform-messages';
 import { sumTokenUsage } from '../../usage';
-import { resolveRunInputs, nodeTemplateReferences } from '../../references';
-import { runAttemptsWithRetry, type RetriedAttempts } from '../../retry';
+import { nodeTemplateReferences } from '../../references';
+import { AttemptCheckout, withNotice } from '../../attempt-checkout';
+import { runAttemptsWithRetry, runRetryBoundary, type RetriedAttempts } from '../../retry';
 import {
   createAttemptState,
   type AgentAttemptState,
@@ -54,7 +56,7 @@ function failed(result: NodeExecutionResult): IterationFailed {
  * reask loop and schema gate, and the cancelled, unsettled and empty checks, and
  * `runAttemptsWithRetry` retries a failed attempt under the node's `retry:` policy. So a loop
  * iteration and an agent node send the same correction prompt and notices and make the same
- * number of attempts for the same stream. Each attempt is a fresh turn: a transient retry
+ * number of attempts for the same stream. Each attempt is a fresh turn: a retry
  * starts from the task, never inside an earlier attempt's correction thread.
  *
  * What is the loop's own: session threading across iterations (every attempt resumes the
@@ -71,29 +73,37 @@ export async function runIterationAttempts(
   const { ctx, node } = run;
   const needsFreshSession = node.loop.fresh_context || i === 1;
   const resumeSessionId = needsFreshSession ? undefined : state.sessionId;
+  const checkout = await AttemptCheckout.note(ctx, `${run.stepName}-iteration-${String(i)}`);
   let retried: RetriedAttempts<IterationAttempt>;
   try {
     retried = await runAttemptsWithRetry(
+      run.retryConfig,
       {
+        run: () =>
+          runIterationAttempt(run, state, { i, iterationStart, resumeSessionId, checkout }),
+        failure: ({ verdict, turn }) =>
+          verdict.kind === 'accepted'
+            ? undefined
+            : { ...verdict.failure, stopReason: turn.stopReason },
+      },
+      runRetryBoundary({
         node,
         platform: ctx.platform,
         conversationId: ctx.conversationId,
         workflowRun: ctx.workflowRun,
         store: ctx.deps.store,
         stepName: run.stepName,
-      },
-      run.retryConfig,
-      {
-        run: () => runIterationAttempt(run, state, { i, iterationStart, resumeSessionId }),
-        failure: ({ verdict }) => (verdict.kind === 'accepted' ? undefined : verdict.failure),
-      },
-      i
+        iteration: i,
+        checkout,
+      })
     );
   } catch (error) {
     // A retry schedule that could not be written ends the node without a terminal row. The
     // loop's spend so far lives only in its state, so keep it before the error leaves.
     if (error instanceof NodeEventWriteError) await preserveInterruptedLoopUsage(run, state);
     throw error;
+  } finally {
+    checkout.release();
   }
   if (retried.kind === 'stopped') {
     // A stop during the retry backoff leaves the loop between attempts, as an agent node's
@@ -166,17 +176,23 @@ async function runIterationAttempt(
     i,
     iterationStart,
     resumeSessionId,
-  }: { i: number; iterationStart: number; resumeSessionId: string | undefined }
+    checkout,
+  }: {
+    i: number;
+    iterationStart: number;
+    resumeSessionId: string | undefined;
+    checkout: AttemptCheckout;
+  }
 ): Promise<IterationAttempt> {
   const turn = createAttemptState();
-  const listings = await writeInvocationListings(run.ctx);
+  const listings = await writeInvocationListings(run.ctx, run.node);
   let verdict: TurnVerdict;
   try {
     // Substitution throws on a referenced but empty variable such as $BASE_BRANCH; that
     // fails the iteration like any other attempt failure, before a provider is called.
-    const prompt = attemptPrompt(run, state, listings);
+    const prompt = withNotice(attemptPrompt(run, state, listings), checkout.notice());
     state.providerCalled = true;
-    const pc = iterationTurn(run, i, iterationStart, resumeSessionId);
+    const pc = iterationTurn(run, i, iterationStart, resumeSessionId, checkout);
     verdict = await runAgentTurn(pc, turn, prompt, {
       resumeSessionId,
       forksNamedSource: false,
@@ -223,8 +239,10 @@ function foldAttempt(run: LoopRun, state: LoopState, turn: AgentAttemptState): v
   for (const id of turn.backgroundTasksIncomplete) state.backgroundTasksIncomplete.add(id);
 }
 
-function recordIterationFailed(run: LoopRun, i: number, error: string, duration: number): void {
+function recordIterationFailed(run: LoopRun, i: number, reason: string, duration: number): void {
   const { ctx, node } = run;
+  // An iteration has no node record of its own to mask it.
+  const error = maskFailureText(reason);
   getWorkflowEventEmitter().emit({
     type: 'loop_iteration_failed',
     runId: ctx.workflowRun.id,
@@ -278,7 +296,8 @@ function iterationTurn(
   run: LoopRun,
   i: number,
   iterationStart: number,
-  resumeSessionId: string | undefined
+  resumeSessionId: string | undefined,
+  checkout: AttemptCheckout
 ): AgentPassContext {
   const { ctx, node } = run;
   const abortController = new AbortController();
@@ -295,6 +314,7 @@ function iterationTurn(
       ...run.resolvedOptions,
       env: run.iterationEnv,
       abortSignal: abortController.signal,
+      onProcesses: checkout.onProcesses,
       ...attemptSessionRequest(resumeSessionId, 'ordinary'),
     },
     attemptEvents: run.attemptEvents,
@@ -305,6 +325,7 @@ function iterationTurn(
     statusCheckAt: 0,
     activity: run.activity,
     nodeStartTime: iterationStart,
+    earlierMiss: checkout.missedFormat,
     staleResumeRetry: true,
     onStaleResume: async () => {
       await safeSendMessage(
@@ -340,21 +361,19 @@ function attemptPrompt(run: LoopRun, state: LoopState, listings: InvocationListi
   // Build prompt — substituteWorkflowVariables throws if $BASE_BRANCH referenced but empty
   // $LOOP_PREV_OUTPUT carries the previous iteration's output and is empty on
   // the first iteration (no prior output exists).
-  const { prompt } = substituteWorkflowVariables(
+  return substituteWorkflowVariables(
     run.promptTemplate,
     ctx.workflowRun.id,
     ctx.workflowRun.user_message,
     ctx.artifactsDir,
     ctx.baseBranch,
     ctx.docsDir,
-    ctx.issueContext,
     state.lastOutput,
     {
       stateDir: ctx.stateDir,
-      inputs: resolveRunInputs(ctx.workflowRun),
+      inputs: ctx.inputs,
       ...listings,
       references: nodeTemplateReferences(run.promptTemplate, ctx),
     }
   );
-  return prompt;
 }

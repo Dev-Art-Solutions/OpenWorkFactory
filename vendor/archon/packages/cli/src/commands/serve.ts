@@ -20,9 +20,11 @@ import {
   serverLaunchArgv,
   serverReleaseAsset,
 } from '@archon/paths/server-launch';
-import { checksumFor } from '../utils/github-release';
+import { downloadReleaseFile } from '@archon/core/plugins/github-release';
+import { checksumFor } from '@archon/plugin-manifest/release';
 
 import { extractWebArchive } from './serve-web-archive';
+import { childExit, type CliExit } from '../utils/exit-codes';
 
 const log = createLogger('cli.serve');
 
@@ -58,7 +60,7 @@ type SpawnServer = (
 export async function serveCommand(
   opts: ServeOptions,
   spawn: SpawnServer = (argv, options) => Bun.spawn(argv, { ...options, windowsHide: true })
-): Promise<number> {
+): Promise<CliExit> {
   if (
     opts.port !== undefined &&
     (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535)
@@ -120,12 +122,12 @@ async function launchServer(
   command: string[],
   launch: Omit<ServerLaunchOptions, 'cliVersion'>,
   spawn: SpawnServer
-): Promise<number> {
+): Promise<CliExit> {
   const ignoreInterrupt = (): void => undefined;
   let forwardTerminate: (() => void) | undefined;
   try {
-    // Ctrl+C reaches the foreground process group. Forwarding it would interrupt
-    // the server twice and cut its graceful shutdown short.
+    // Ctrl+C reaches the foreground process group, so the server gets it without us.
+    // Ignore it here so the CLI stays until the server has shut down.
     process.on('SIGINT', ignoreInterrupt);
     const child = spawn(
       [...command, ...serverLaunchArgv({ cliVersion: BUNDLED_VERSION, ...launch })],
@@ -141,7 +143,7 @@ async function launchServer(
     };
     process.once('SIGTERM', forwardTerminate);
     log.info({ serverPid: child.pid }, 'server.spawned');
-    return await child.exited;
+    return childExit(await child.exited);
   } catch (err) {
     log.error(
       { err: toError(err), webDistDir: launch.webDistPath, port: launch.port },
@@ -164,7 +166,7 @@ export async function downloadServer(
   log.info({ version, serverPath, asset }, 'server_dist.download_started');
   const bytes = await fetchVerifiedAsset(version, asset, embeddedChecksum, 'server_dist');
   mkdirSync(dirname(serverPath), { recursive: true });
-  await replaceFileAsync(serverPath, new Uint8Array(bytes), { permissions: 'executable' });
+  await replaceFileAsync(serverPath, bytes, { permissions: 'executable' });
   log.info({ serverPath, bytes: bytes.byteLength }, 'server_dist.installed');
 }
 
@@ -173,38 +175,35 @@ async function fetchVerifiedAsset(
   asset: string,
   embeddedChecksum: string,
   phase: 'web_dist' | 'server_dist'
-): Promise<ArrayBuffer> {
-  const url = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${asset}`;
-  try {
-    let expectedHash: string;
-    if (embeddedChecksum) expectedHash = parseEmbeddedChecksum(embeddedChecksum);
-    else if (phase === 'web_dist') {
-      // Development binary builds without a packaged web artifact retain the remote-checksum fallback.
-      const checksumsUrl = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/checksums.txt`;
-      const checksums = await fetch(checksumsUrl);
-      if (!checksums.ok)
-        throw new Error(`Failed to download checksums from ${checksumsUrl}: ${checksums.status}`);
-      expectedHash = checksumFor(await checksums.text(), asset);
-    } else {
-      throw new Error('Missing embedded server checksum');
-    }
-    log.info({ source: embeddedChecksum ? 'embedded' : 'remote' }, `${phase}.checksum_resolved`);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-    const size = response.headers.get('content-length');
-    console.log(
-      `Downloading ${asset} for Archon v${version} (${size ? `${size} bytes` : 'size unavailable'}) from ${url}...`
-    );
-    const bytes = await response.arrayBuffer();
-    const actualHash = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
-    if (actualHash !== expectedHash)
-      throw new Error(`Checksum mismatch: expected ${expectedHash}, got ${actualHash}`);
-    console.log('Checksum verified.');
-    log.info({ bytes: bytes.byteLength }, `${phase}.verified`);
-    return bytes;
-  } catch (error) {
-    throw new Error(`${toError(error).message} (${url})`, { cause: error });
+): Promise<Uint8Array<ArrayBuffer>> {
+  const release = `https://github.com/${GITHUB_REPO}/releases/download/v${version}`;
+  const url = `${release}/${asset}`;
+  let expectedHash: string;
+  if (embeddedChecksum) expectedHash = parseEmbeddedChecksum(embeddedChecksum);
+  else if (phase === 'web_dist') {
+    // Development binary builds without a packaged web artifact retain the remote-checksum fallback.
+    const checksumsUrl = `${release}/checksums.txt`;
+    const checksums = await downloadReleaseFile(checksumsUrl);
+    if (!checksums) throw new Error(`There is no ${checksumsUrl}`);
+    expectedHash = checksumFor(new TextDecoder().decode(checksums), asset);
+  } else {
+    throw new Error('Missing embedded server checksum');
   }
+  log.info({ source: embeddedChecksum ? 'embedded' : 'remote' }, `${phase}.checksum_resolved`);
+  const bytes = await downloadReleaseFile(url, {
+    started: size => {
+      console.log(
+        `Downloading ${asset} for Archon v${version} (${size ? `${size} bytes` : 'size unavailable'}) from ${url}...`
+      );
+    },
+  });
+  if (!bytes) throw new Error(`There is no ${url}`);
+  const actualHash = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+  if (actualHash !== expectedHash)
+    throw new Error(`Checksum mismatch: expected ${expectedHash}, got ${actualHash} (${url})`);
+  console.log('Checksum verified.');
+  log.info({ bytes: bytes.byteLength }, `${phase}.verified`);
+  return bytes;
 }
 
 // Exported for tests; `embeddedChecksum` defaults to the build-time constant so
@@ -234,7 +233,7 @@ export async function downloadWebDist(
 
   let files: number;
   try {
-    files = extractWebArchive(new Uint8Array(tarballBuffer), tmpDir);
+    files = extractWebArchive(tarballBuffer, tmpDir);
   } catch (err) {
     cleanupAndThrow(tmpDir, toError(err).message);
   }
@@ -271,7 +270,7 @@ function cleanupAndThrow(tmpDir: string, message: string): never {
   throw new Error(message);
 }
 
-function serveSourceCheckout(opts: ServeOptions, spawn: SpawnServer): Promise<number> | number {
+function serveSourceCheckout(opts: ServeOptions, spawn: SpawnServer): Promise<CliExit> | CliExit {
   const webDistDir = getSourceWebDistDir();
 
   if (opts.downloadOnly) {

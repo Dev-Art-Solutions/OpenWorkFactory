@@ -18,7 +18,7 @@ import {
 import { migrateColumns } from './sqlite-migrations';
 import { prepareAll, prepareGet } from './sqlite-statements';
 import { isSqliteBusy, retryWhileBusy, retryWhileBusySync } from './sqlite-busy';
-import { configureConnection } from './sqlite-connection';
+import { openForWriting } from './sqlite-connection';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -104,8 +104,7 @@ export class SqliteAdapter implements IDatabase {
       mkdirSync(dir, { recursive: true });
     }
 
-    this.db = new Database(dbPath);
-    configureConnection(this.db);
+    this.db = openForWriting(dbPath);
 
     // Initialize schema if needed
     try {
@@ -622,7 +621,10 @@ export class SqliteAdapter implements IDatabase {
         checkout_baseline TEXT,
         item_id TEXT REFERENCES remote_agent_items(id),
         completed_outcome TEXT,
-        files_retired_at TEXT
+        files_retired_at TEXT,
+        owner_seen_at TEXT,
+        tracker_settled_end TEXT,
+        push_settled_end TEXT
       );
 
       -- The durable thing runs are about; see migrations/000_combined.sql.
@@ -705,7 +707,10 @@ export class SqliteAdapter implements IDatabase {
         change TEXT NOT NULL,
         from_run_id TEXT,
         from_node_path TEXT,
-        recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+        recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
+        number INTEGER,
+        number_of TEXT,
+        merged_change TEXT
       );
       -- An item's own priority; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_item_priorities (
@@ -772,10 +777,10 @@ export class SqliteAdapter implements IDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_item_asks_open ON remote_agent_item_asks(item_id, workflow_name) WHERE closed_as IS NULL;
       CREATE INDEX IF NOT EXISTS idx_item_asks_run_id ON remote_agent_item_asks(run_id);
-      -- Claims on attention items; lease_ends_at is an ISO string. See migrations/000_combined.sql.
+      -- Claims on attention items, each host's attention observer lease and what each attention rule remembers; their times are ISO strings. See migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_attention_claims (ref TEXT PRIMARY KEY, by_declared TEXT, by_user_id TEXT, by_proof TEXT, lease_ends_at TEXT NOT NULL);
-      -- Each host's attention observer lease; lease_ends_at is an ISO string. See migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_attention_observers (host_id TEXT PRIMARY KEY, holder TEXT NOT NULL, lease_ends_at TEXT NOT NULL, observed TEXT);
+      CREATE TABLE IF NOT EXISTS remote_agent_attention_rules (source_instance_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, since TEXT NOT NULL, entries TEXT NOT NULL, last_receipt_id TEXT, last_started_at TEXT);
       -- Start-limit resets; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_start_limit_resets (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -804,10 +809,12 @@ export class SqliteAdapter implements IDatabase {
         replaced_by_run_id TEXT,
         subject_kind TEXT,
         subject_number INTEGER,
-        about_kind TEXT NOT NULL DEFAULT 'commit'
+        about_kind TEXT NOT NULL DEFAULT 'commit',
+        since_commit TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_item_waits_open ON remote_agent_item_waits(workflow_name, event, about) WHERE closed_as IS NULL;
       CREATE INDEX IF NOT EXISTS idx_item_waits_run_id ON remote_agent_item_waits(run_id);
+      CREATE INDEX IF NOT EXISTS idx_item_waits_open_item ON remote_agent_item_waits(item_id) WHERE closed_as IS NULL;
       -- What a delivery says to read now; see migrations/000_combined.sql.
       CREATE TABLE IF NOT EXISTS remote_agent_source_bells (
         source_instance_id TEXT NOT NULL,
@@ -852,6 +859,7 @@ export class SqliteAdapter implements IDatabase {
         item_key TEXT,
         retries_receipt_id TEXT,
         fired_source TEXT,
+        answer_owed INTEGER,
         UNIQUE(source_instance_id, delivery_id)
       );
 
@@ -909,6 +917,14 @@ export class SqliteAdapter implements IDatabase {
           REFERENCES remote_agent_start_receipt_bindings(receipt_id, binding_id) ON DELETE CASCADE
       );
 
+      -- The content of a refused message; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_kept_messages (
+        receipt_id TEXT PRIMARY KEY REFERENCES remote_agent_start_receipts(id) ON DELETE CASCADE,
+        body TEXT NOT NULL,
+        headers TEXT NOT NULL,
+        kept_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
       CREATE TABLE IF NOT EXISTS remote_agent_resource_slots (
         resource_key TEXT PRIMARY KEY,
         capacity INTEGER NOT NULL DEFAULT 1 CHECK (capacity >= 1),
@@ -938,6 +954,32 @@ export class SqliteAdapter implements IDatabase {
         ON remote_agent_holds(project_key) WHERE scope = 'project';
       CREATE UNIQUE INDEX IF NOT EXISTS idx_holds_item
         ON remote_agent_holds(item_id) WHERE scope = 'item';
+      -- A condition on an item; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_until_holds (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES remote_agent_items(id),
+        kind TEXT NOT NULL,
+        awaited_item_id TEXT REFERENCES remote_agent_items(id),
+        set_by TEXT NOT NULL,
+        set_at TEXT NOT NULL DEFAULT (datetime('now')),
+        reason TEXT,
+        pull_request TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_until_holds_awaited
+        ON remote_agent_until_holds(item_id, awaited_item_id) WHERE awaited_item_id IS NOT NULL;
+      -- What the forge last said of an awaited pull request; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_pull_request_reads (
+        pull_request TEXT PRIMARY KEY,
+        url TEXT,
+        state TEXT,
+        failure_kind TEXT,
+        failure TEXT,
+        failures INTEGER NOT NULL DEFAULT 0,
+        asks_since TEXT,
+        read_at TEXT,
+        next_read_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_changes_change ON remote_agent_item_changes(change);
       CREATE TABLE IF NOT EXISTS remote_agent_hold_allows (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL CHECK (scope IN ('project', 'item')),
@@ -1011,6 +1053,22 @@ export class SqliteAdapter implements IDatabase {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      -- MCP clients' webhook subscriptions to events; see migrations/000_combined.sql.
+      CREATE TABLE IF NOT EXISTS remote_agent_mcp_event_subscriptions (
+        id TEXT PRIMARY KEY NOT NULL,
+        principal TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        arguments TEXT NOT NULL,
+        callback_url TEXT NOT NULL,
+        secret_encrypted TEXT NOT NULL,
+        previous_secret_encrypted TEXT,
+        previous_secret_expires_at TEXT,
+        token_kind TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       -- Workflow events table
       CREATE TABLE IF NOT EXISTS remote_agent_workflow_events (
         id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
@@ -1072,7 +1130,6 @@ export class SqliteAdapter implements IDatabase {
       CREATE INDEX IF NOT EXISTS idx_isolation_codebase ON remote_agent_isolation_environments(codebase_id);
       CREATE INDEX IF NOT EXISTS idx_isolation_workflow ON remote_agent_isolation_environments(workflow_type, workflow_id);
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_conversation ON remote_agent_workflow_runs(conversation_id);
-      CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON remote_agent_workflow_runs(status);
       CREATE INDEX IF NOT EXISTS idx_workflow_events_run_id ON remote_agent_workflow_events(workflow_run_id);
       CREATE INDEX IF NOT EXISTS idx_workflow_events_type ON remote_agent_workflow_events(event_type);
       CREATE INDEX IF NOT EXISTS idx_workflow_events_run_type ON remote_agent_workflow_events(workflow_run_id, event_type);
@@ -1139,6 +1196,10 @@ export const sqliteDialect: SqlDialect = {
     return at.toISOString().replace('T', ' ').replace('Z', '');
   },
 
+  instant(expr: string): string {
+    return `julianday(${expr})`;
+  },
+
   jsonMerge(column: string, paramIndex: number): string {
     // Top-level, as Postgres `||` (#5939); non-object values merge as {}.
     const base = `CASE WHEN (CASE WHEN json_valid(${column}) THEN json_type(${column}) END) = 'object' THEN ${column} ELSE '{}' END`;
@@ -1159,6 +1220,13 @@ export const sqliteDialect: SqlDialect = {
 
   jsonText(column: string, path: string): string {
     return `json_extract(${column}, '$.${path}')`;
+  },
+
+  // The CASE keeps json_extract off a bare string entry, which it refuses as malformed JSON.
+  jsonArrayHasName(column: string, path: string, paramIndex: number): string {
+    return `(json_type(${column}, '$.${path}') = 'array' AND EXISTS (
+      SELECT 1 FROM json_each(${column}, '$.${path}') entry
+       WHERE CASE WHEN entry.type = 'object' THEN json_extract(entry.value, '$.name') END = $${String(paramIndex)}))`;
   },
 
   jsonRemove(column: string, ...keys: string[]): string {

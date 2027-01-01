@@ -1,49 +1,50 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { packDirOrThrow, type PackDirScope } from './pack-dir';
-import { createLogger } from '@archon/paths';
 import {
   USER_CONTROLLED_VARIABLES,
   type UserControlledVariableContext,
 } from './user-controlled-variables';
 import {
   inputRefToken,
+  OUTPUT_REF_SOURCE,
   substituteTemplate,
   templateToken,
-  type JsonValue,
+  type InputScope,
   type TemplateToken,
 } from './output-ref';
 
-/** Lazy-initialized logger, under the executor-shared name these events have always carried. */
-let cachedLog: ReturnType<typeof createLogger> | undefined;
-function getLog(): ReturnType<typeof createLogger> {
-  if (!cachedLog) cachedLog = createLogger('workflow.executor-shared');
-  return cachedLog;
+/**
+ * The run-level values nodes receive while the run's DAG executes. Scoped rather than
+ * passed down, because they are consumed at every substitution site and exec environment
+ * several layers below the executor.
+ */
+export interface RunScope {
+  /** The adopted run's artifact directory (#2747); undefined when this run adopted none. */
+  adoptedRunDir: string | undefined;
+  /** `ARCHON_RUN_REPOSITORY`: a `RunRepositorySource` as JSON, or `''` in a container. */
+  repository: string;
+  /** The commit of the run's `checkout_baseline`; null when it recorded none. */
+  startCommit: string | null;
 }
+
+const runScopeContext = new AsyncLocalStorage<RunScope>();
 
 /**
- * Scope holding the current run's adopted artifact directory (#2747), entered by
- * the executor around DAG execution. A scoped context rather than another
- * positional parameter because the value is RUN-level (like `artifactsDir`) but
- * is consumed at every substitution site several layers down; a child sub-run's
- * `executeWorkflow` re-enters with its own (absent) scope, correctly shadowing
- * the parent's adoption.
+ * Entered around DAG execution. A child sub-run's `executeWorkflow` enters its own, which
+ * shadows every value of the parent's.
  */
-const adoptedRunDirContext = new AsyncLocalStorage<string | undefined>();
-
-export function runWithAdoptedRunDir<T>(
-  adoptedRunDir: string | undefined,
-  fn: () => Promise<T>
-): Promise<T> {
-  return adoptedRunDirContext.run(adoptedRunDir, fn);
+export function runWithRunScope<T>(scope: RunScope, fn: () => Promise<T>): Promise<T> {
+  return runScopeContext.run(scope, fn);
 }
 
-export function currentAdoptedRunDir(): string | undefined {
-  return adoptedRunDirContext.getStore();
+/** The executing run's values; undefined outside a run. */
+export function currentRunScope(): RunScope | undefined {
+  return runScopeContext.getStore();
 }
 
 /**
  * Scope holding `$PACK_DIR`: the directory, inside the run's source roots, of the pack
- * whose workflow file authored the executing node. Scoped like the adopted run dir, for
+ * whose workflow file authored the executing node. Scoped like the run's values, for
  * the same reason, but entered per node at dispatch (`nodePackDir`), so an included
  * block reads its own pack, never its includer's. `undefined` is a node outside any pack.
  */
@@ -74,32 +75,105 @@ export function currentNodeScratchDir(): string | undefined {
   return nodeScratchContext.getStore();
 }
 
-/**
- * Scope holding the run's `ARCHON_RUN_REPOSITORY` value (a `RunRepositorySource` as JSON, or
- * `''` in a container), entered by the executor around DAG execution like the adopted run
- * dir: it is run-level and read where an exec node's environment is built, and a child
- * sub-run re-enters with its own.
- */
-const runRepositoryContext = new AsyncLocalStorage<string>();
-
-export function runWithRunRepository<T>(value: string, fn: () => Promise<T>): Promise<T> {
-  return runRepositoryContext.run(value, fn);
-}
-
-/** The run's `ARCHON_RUN_REPOSITORY`; undefined outside a run the executor entered. */
-export function currentRunRepository(): string | undefined {
-  return runRepositoryContext.getStore();
-}
-
 /** Matches what the substitution below replaces as `$PACK_DIR`. */
 export const PACK_DIR_REFERENCE = /\$PACK_DIR/;
 
-const contextVariables = USER_CONTROLLED_VARIABLES.filter(group => group.kind === 'context').map(
-  group => ({ ...group, pattern: `\\$(?:${group.names.join('|')})(?![A-Za-z0-9_])` })
-);
+/**
+ * The variables the engine alone sets, in the order a template tries them. User and model
+ * text is `USER_CONTROLLED_VARIABLES`. `substituteWorkflowVariables` documents each.
+ */
+export const ENGINE_CONTROLLED_VARIABLES = [
+  'WORKFLOW_ID',
+  'ARTIFACTS_DIR',
+  'STATE_DIR',
+  'ADOPTED_RUN_DIR',
+  'PACK_DIR',
+  'NODE_SCRATCH_DIR',
+  'TYPED_ARTIFACTS_FILE',
+  'NODE_OUTCOMES_FILE',
+  'BASE_BRANCH',
+  'RUN_START_COMMIT',
+  'DOCS_DIR',
+] as const;
+type EngineControlledVariable = (typeof ENGINE_CONTROLLED_VARIABLES)[number];
 
-/** Pattern string for context variables - used to create fresh regex instances */
-export const CONTEXT_VAR_PATTERN_STR = contextVariables.map(group => group.pattern).join('|');
+/**
+ * The variables a wait's question fills: every run has them, and a resume keeps them, so
+ * filling one can neither fail a run nor change the question while it waits for its answer.
+ */
+export const WAIT_QUESTION_VARIABLES = [
+  'WORKFLOW_ID',
+  'ARTIFACTS_DIR',
+  'STATE_DIR',
+] as const satisfies readonly EngineControlledVariable[];
+
+/** A run's values for `WAIT_QUESTION_VARIABLES`. */
+export interface WaitQuestionValues {
+  workflowId: string;
+  artifactsDir: string;
+  stateDir: string | undefined;
+}
+
+const variableToken = (name: string, value: () => string): TemplateToken =>
+  templateToken(`\\$${name}`, value);
+
+function waitQuestionResolvers({
+  workflowId,
+  artifactsDir,
+  stateDir,
+}: WaitQuestionValues): Record<(typeof WAIT_QUESTION_VARIABLES)[number], () => string> {
+  return {
+    WORKFLOW_ID: () => workflowId,
+    ARTIFACTS_DIR: () => artifactsDir,
+    // Engine-controlled like $ARTIFACTS_DIR — substituted even under shellSafe,
+    // or `bash:`/`script:` bodies would never see it. The state directory is threaded
+    // from the executor to every substitution site; a site that forgot to pass it would
+    // otherwise leave the variable literal (AI nodes) or empty (shell nodes), silently
+    // writing state to the wrong place. Loud beats silent.
+    STATE_DIR: () => {
+      if (!stateDir) {
+        throw new Error(
+          '$STATE_DIR is referenced but no state directory was resolved for this run. ' +
+            '$STATE_DIR is only available inside a workflow run; if you are seeing this from a workflow node, ' +
+            'please report it as a bug.'
+        );
+      }
+      return stateDir;
+    },
+  };
+}
+
+/** The tokens a wait's question fills its run's variables with. */
+export function waitQuestionTokens(values: WaitQuestionValues): TemplateToken[] {
+  const resolvers = waitQuestionResolvers(values);
+  return WAIT_QUESTION_VARIABLES.map(name => variableToken(name, resolvers[name]));
+}
+
+/**
+ * Variables Archon no longer fills. The loader refuses a workflow that names one. A run
+ * admitted before that rule still resumes, and gets empty text there, as it did before.
+ */
+const RETIRED_VARIABLES = ['CONTEXT', 'EXTERNAL_CONTEXT', 'ISSUE_CONTEXT'] as const;
+
+const retiredVariableToken = (resolve: TemplateToken['resolve']): TemplateToken =>
+  templateToken(`\\$(?:${RETIRED_VARIABLES.join('|')})(?![A-Za-z0-9_])`, resolve);
+
+/**
+ * Which retired variables a text Archon fills names, and what to use instead; undefined when
+ * it names none. A node may have such a name, so its output reference is not one.
+ */
+export function retiredVariableProblem(text: string): string | undefined {
+  const names = new Set<string>();
+  substituteTemplate(text, [
+    templateToken(OUTPUT_REF_SOURCE, match => match[0]),
+    retiredVariableToken(match => {
+      names.add(`'${match[0]}'`);
+      return match[0];
+    }),
+  ]);
+  if (names.size === 0) return undefined;
+  return `names ${[...names].join(', ')}, which Archon no longer fills; declare a workflow input and use '$INPUTS.<name>' instead`;
+}
 
 /**
  * Reference grammars resolved in the same pass as the workflow variables, so nothing a
@@ -135,20 +209,18 @@ export interface TemplateReferences {
  * - $NODE_OUTCOMES_FILE - The consumer's node-outcome observation (JSON), delivered with
  *   the typed-artifact listing and throwing under the same rule.
  * - $BASE_BRANCH - The base branch (from config or auto-detected)
- * - $CONTEXT, $EXTERNAL_CONTEXT, $ISSUE_CONTEXT - GitHub issue/PR context (if available)
+ * - $RUN_START_COMMIT - The commit of the run's `checkout_baseline` (see {@link RunScope}).
+ *   Throws when the run recorded none.
  * - $DOCS_DIR - Documentation directory path (configured or default 'docs/')
  * - $LOOP_PREV_OUTPUT - Output of the previous loop iteration. Empty string on the
  *   first iteration (no prior output exists). Useful for fresh_context loops that need
  *   to reference what the previous pass produced or why it failed.
  * - $INPUTS.<name> - Named sub-run inputs (#2470), supplied by a caller's `with:` on a
- *   `workflow:` node. Resolved from `options.inputs` in the non-shell branch only; an
- *   unknown name THROWS. Shell (bash/script) nodes read `INPUTS_<UPPER_SNAKE>` env vars.
+ *   `workflow:` node. Resolved from `options.inputs` in the non-shell branch only; a
+ *   name without a value THROWS. In a shell or script body, exec-input-references.ts owns it.
  *
  * Every variable and every `options.references` grammar resolves in one scan of the
  * template: a substituted value is inserted verbatim and never read as template syntax.
- *
- * When issueContext is undefined, context variables are replaced with empty string
- * to avoid sending literal "$CONTEXT" to the AI.
  */
 export function substituteWorkflowVariables(
   prompt: string,
@@ -157,14 +229,11 @@ export function substituteWorkflowVariables(
   artifactsDir: string,
   baseBranch: string,
   docsDir: string,
-  issueContext?: string,
   loopPrevOutput?: string,
   options?: {
     shellSafe?: boolean;
     stateDir?: string;
-    inputs?: Record<string, JsonValue>;
-    /** Adopted run's artifact directory (#2747). Undefined = no adoption active. */
-    adoptedRunDir?: string;
+    inputs?: InputScope;
     /**
      * The consumer's typed-artifact observation path. Undefined means the caller never
      * supplied one (a coordination node, or a wiring bug) and a prompt that references
@@ -176,49 +245,31 @@ export function substituteWorkflowVariables(
     nodeOutcomesFile?: string;
     references?: TemplateReferences;
   }
-): { prompt: string; contextSubstituted: boolean } {
-  const variable = (name: string, value: () => string): TemplateToken =>
-    templateToken(`\\$${name}`, value);
-
-  const tokens: TemplateToken[] = [
-    variable('WORKFLOW_ID', () => workflowId),
-    variable('ARTIFACTS_DIR', () => artifactsDir),
-    // Engine-controlled like $ARTIFACTS_DIR — substituted even under shellSafe,
-    // or `bash:`/`script:` bodies would never see it. The state directory is threaded
-    // from the executor to every substitution site; a site that forgot to pass it would
-    // otherwise leave the variable literal (AI nodes) or empty (shell nodes), silently
-    // writing state to the wrong place. Loud beats silent.
-    variable('STATE_DIR', () => {
-      if (!options?.stateDir) {
-        throw new Error(
-          '$STATE_DIR is referenced but no state directory was resolved for this run. ' +
-            '$STATE_DIR is only available inside a workflow run; if you are seeing this from a workflow node, ' +
-            'please report it as a bug.'
-        );
-      }
-      return options.stateDir;
-    }),
+): string {
+  const engine: Record<EngineControlledVariable, () => string> = {
+    ...waitQuestionResolvers({ workflowId, artifactsDir, stateDir: options?.stateDir }),
     // $ADOPTED_RUN_DIR (#2747) resolves only under an explicit adoption. A run
     // that references it without one throws — mirroring $BASE_BRANCH/$STATE_DIR —
     // because a literal or empty substitution would silently point work at
     // nothing instead of telling the author the run was never started with --adopt.
-    variable('ADOPTED_RUN_DIR', () => {
-      if (!options?.adoptedRunDir && !currentAdoptedRunDir()) {
+    ADOPTED_RUN_DIR: () => {
+      const dir = currentRunScope()?.adoptedRunDir;
+      if (!dir) {
         throw new Error(
           '$ADOPTED_RUN_DIR is referenced but this run did not adopt a prior run. ' +
             'Start it with `workflow run --workflow <name> --project <project> --adopt <run-id>` (adopt on runStart) ' +
             "to read an earlier run's artifacts by reference."
         );
       }
-      return options?.adoptedRunDir ?? currentAdoptedRunDir() ?? '';
-    }),
+      return dir;
+    },
     // Engine-controlled like $ARTIFACTS_DIR, so substituted under shellSafe too. A node
     // with no pack directory fails: an empty path would point a read at the checkout.
-    variable('PACK_DIR', () => packDirOrThrow(currentPackDir())),
+    PACK_DIR: () => packDirOrThrow(currentPackDir()),
     // Engine-controlled, so substituted under shellSafe too. Outside node dispatch there
     // is no invocation to own the directory, and an empty path would point writes at the
     // checkout.
-    variable('NODE_SCRATCH_DIR', () => {
+    NODE_SCRATCH_DIR: () => {
       const dir = currentNodeScratchDir();
       if (dir === undefined) {
         throw new Error(
@@ -228,14 +279,14 @@ export function substituteWorkflowVariables(
         );
       }
       return dir;
-    }),
+    },
     // $TYPED_ARTIFACTS_FILE is delivered by every executable invocation context (bash,
     // script, agent prompt, loop attempt), and to exec subprocesses as TYPED_ARTIFACTS_FILE.
     // A context that never supplied one must fail loudly: substituting '' would read as
     // "no typed artifacts", which is the exact silent-empty lookup this contract exists to
     // remove. An explicit empty string is different — a caller that knows it has no
     // listing (the dry-run preview) says so.
-    variable('TYPED_ARTIFACTS_FILE', () => {
+    TYPED_ARTIFACTS_FILE: () => {
       if (options?.typedArtifactsFile === undefined) {
         throw new Error(
           '$TYPED_ARTIFACTS_FILE is referenced but this invocation has no typed-artifact listing. ' +
@@ -244,10 +295,10 @@ export function substituteWorkflowVariables(
         );
       }
       return options.typedArtifactsFile;
-    }),
+    },
     // Delivered beside $TYPED_ARTIFACTS_FILE by the same invocation contexts, and absent
     // from the same ones, so it fails loudly for the same reason.
-    variable('NODE_OUTCOMES_FILE', () => {
+    NODE_OUTCOMES_FILE: () => {
       if (options?.nodeOutcomesFile === undefined) {
         throw new Error(
           '$NODE_OUTCOMES_FILE is referenced but this invocation has no node-outcome listing. ' +
@@ -256,8 +307,8 @@ export function substituteWorkflowVariables(
         );
       }
       return options.nodeOutcomesFile;
-    }),
-    variable('BASE_BRANCH', () => {
+    },
+    BASE_BRANCH: () => {
       if (!baseBranch) {
         throw new Error(
           'No base branch could be resolved for this run, but $BASE_BRANCH is referenced. ' +
@@ -267,10 +318,24 @@ export function substituteWorkflowVariables(
         );
       }
       return baseBranch;
-    }),
+    },
+    // An empty lower bound makes `git diff $RUN_START_COMMIT..HEAD` compare HEAD with itself
+    // and report no changes, so a run without the commit fails the node instead.
+    RUN_START_COMMIT: () => {
+      const commit = currentRunScope()?.startCommit;
+      if (!commit) {
+        throw new Error(
+          '$RUN_START_COMMIT is referenced but no starting commit was recorded for this run. ' +
+            'Its checkout is not a Git repository, has no commit yet, or could not be read by Archon, as in a container. ' +
+            'See https://archon.diy/reference/variables/#run_start_commit'
+        );
+      }
+      return commit;
+    },
     // Defensive: ensure docsDir always has a value (callers should resolve, but guard here)
-    variable('DOCS_DIR', () => docsDir || 'docs/'),
-  ];
+    DOCS_DIR: () => docsDir || 'docs/',
+  };
+  const tokens = ENGINE_CONTROLLED_VARIABLES.map(name => variableToken(name, engine[name]));
 
   // When shellSafe is true, user-controlled variables stay literal — they are passed via
   // subprocess environment variables instead to prevent shell injection (#2115).
@@ -278,102 +343,30 @@ export function substituteWorkflowVariables(
     const values: UserControlledVariableContext = {
       userMessage,
       loopPrevOutput,
-      issueContext,
     };
     tokens.push(
-      ...USER_CONTROLLED_VARIABLES.filter(group => group.kind === 'text').flatMap(group =>
-        group.names.map(name => variable(name, () => values[group.source] ?? ''))
+      ...USER_CONTROLLED_VARIABLES.flatMap(group =>
+        group.names.map(name => variableToken(name, () => values[group.source] ?? ''))
       )
     );
     tokens.push(
       // $INPUTS.<name> — named sub-run inputs (#2470). Non-shell branch ONLY: a sub-run's
       // input value can derive from AI output (e.g. `with: {plan: $plan.output}`), the
-      // exact user-controlled class shellSafe keeps out of shell source (#2115). An
-      // unknown name THROWS (mirrors $node.output.field strictness) rather than
-      // substituting '' — a typo'd input silently emptying is worse than a load-visible error.
+      // exact user-controlled class shellSafe keeps out of shell source (#2115): a bash
+      // body's reference is rendered as an environment read by `references.before`. A
+      // name without a value THROWS (mirrors $node.output.field strictness) rather than
+      // substituting ''.
       inputRefToken(options?.inputs)
-    );
-    for (const group of contextVariables) {
-      tokens.push(templateToken(group.pattern, () => values[group.source] ?? ''));
-    }
-  }
-
-  const hasContextVariables = new RegExp(CONTEXT_VAR_PATTERN_STR).test(prompt);
-  if (!options?.shellSafe && !issueContext && hasContextVariables) {
-    getLog().debug(
-      {
-        action: 'clearing variables',
-        variables: contextVariables.flatMap(group => group.names.map(name => `$${name}`)),
-      },
-      'context_variables_cleared'
     );
   }
 
   const references = options?.references;
-  return {
-    prompt: substituteTemplate(prompt, [
-      ...(references?.before ?? []),
-      ...tokens,
-      ...(references?.after ?? []),
-    ]),
-    contextSubstituted: hasContextVariables && !!issueContext,
-  };
-}
-
-/**
- * Apply variable substitution and optionally append issue context.
- * Appends context only if it wasn't already substituted via $CONTEXT variables.
- * This prevents duplicate context being sent to the AI.
- *
- * @param template - The command prompt template with variable placeholders
- * @param workflowId - The workflow run ID for variable substitution
- * @param userMessage - The user's trigger message for variable substitution
- * @param artifactsDir - The external artifacts directory for $ARTIFACTS_DIR substitution
- * @param baseBranch - The resolved base branch for $BASE_BRANCH substitution
- * @param docsDir - The resolved docs directory for $DOCS_DIR substitution
- * @param issueContext - Optional GitHub issue/PR context to substitute or append
- * @param logLabel - Human-readable label for logging (e.g., 'workflow step prompt')
- * @param options - Forwarded to {@link substituteWorkflowVariables}; carries `stateDir`
- *   for `$STATE_DIR`, `typedArtifactsFile` for `$TYPED_ARTIFACTS_FILE` and
- *   `nodeOutcomesFile` for `$NODE_OUTCOMES_FILE`, each of
- *   which throws when referenced without one, and the `references` resolved in the same
- *   pass.
- * @returns The final prompt with variables substituted and context optionally appended
- */
-export function buildPromptWithContext(
-  template: string,
-  workflowId: string,
-  userMessage: string,
-  artifactsDir: string,
-  baseBranch: string,
-  docsDir: string,
-  issueContext: string | undefined,
-  logLabel: string,
-  options?: {
-    shellSafe?: boolean;
-    stateDir?: string;
-    inputs?: Record<string, JsonValue>;
-    typedArtifactsFile?: string;
-    nodeOutcomesFile?: string;
-    references?: TemplateReferences;
-  }
-): string {
-  const { prompt, contextSubstituted } = substituteWorkflowVariables(
-    template,
-    workflowId,
-    userMessage,
-    artifactsDir,
-    baseBranch,
-    docsDir,
-    issueContext,
-    undefined,
-    options
-  );
-
-  if (issueContext && !contextSubstituted) {
-    getLog().debug({ logLabel }, 'issue_context_appended');
-    return prompt + '\n\n---\n\n' + issueContext;
-  }
-
-  return prompt;
+  return substituteTemplate(prompt, [
+    ...(references?.before ?? []),
+    ...tokens,
+    ...(references?.after ?? []),
+    // After the node references, so `$CONTEXT.output` reads a node of that name. Shell and
+    // script text keeps the name: there it can only be the author's own variable.
+    ...(options?.shellSafe ? [] : [retiredVariableToken(() => '')]),
+  ]);
 }

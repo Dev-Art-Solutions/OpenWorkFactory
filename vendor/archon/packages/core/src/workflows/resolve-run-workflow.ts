@@ -4,7 +4,11 @@ import {
 } from '@archon/workflows/run-source';
 import { RunFilesRetiredError } from '@archon/workflows/workflow-source';
 import { resolveWorkflowName, suggestWorkflowNames } from '@archon/workflows/router';
-import { findWorkflowLoadError, type ResolvedWorkflow } from '@archon/workflows/schemas/workflow';
+import {
+  findWorkflowLoadError,
+  type ResolvedWorkflow,
+  type WorkflowSource,
+} from '@archon/workflows/schemas/workflow';
 import {
   spellWorkflowCommand,
   type WorkflowDeps,
@@ -14,12 +18,13 @@ import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
 
 export async function resolveRunWorkflow(
-  deps: WorkflowDeps,
+  deps: Pick<WorkflowDeps, 'loadConfig' | 'providers'>,
   run: WorkflowRun,
   workflowCwd: string,
   surface: WorkflowCommandSurface
 ): Promise<
-  | { ok: true; workflow: ResolvedWorkflow }
+  /** `source` is where discovery found the workflow. */
+  | { ok: true; workflow: ResolvedWorkflow; source: WorkflowSource | undefined }
   | {
       ok: false;
       message: string;
@@ -29,7 +34,8 @@ export async function resolveRunWorkflow(
 > {
   try {
     const continuation = await resolveContinuationWorkflow(deps, run, workflowCwd);
-    if (continuation) return { ok: true, workflow: continuation.workflow };
+    if (continuation)
+      return { ok: true, workflow: continuation.workflow, source: continuation.source };
   } catch (error) {
     // Only a source that is positively gone or unverifiable is a refusal; any other failure
     // is a fault the caller reports as one.
@@ -54,7 +60,10 @@ export async function resolveRunWorkflow(
     run.workflow_name,
     discovery.workflows.map(entry => entry.workflow)
   );
-  if (workflow) return { ok: true, workflow };
+  if (workflow) {
+    const source = discovery.workflows.find(entry => entry.workflow === workflow)?.source;
+    return { ok: true, workflow, source };
+  }
 
   // Discovery reports a filesystem fault as a load error, not a rejection. While any file or
   // directory could not be read, it cannot show the workflow is missing: that is a fault too.

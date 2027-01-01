@@ -322,13 +322,13 @@ describe('expandWorkflowIncludes — with input mapping', () => {
     const expanded = workflows.get('parent')!;
     const loop = nodeById(expanded, 'review__loop');
     const group = nodeById(expanded, 'review__group');
-    // Shell slots read the value from the env the executor delivers, never as source.
+    // Shell slots keep the reference, which the executor renders as an env read.
     expect(nodeById(expanded, 'review__shell')).toMatchObject({
-      script: 'echo "${INPUTS_VALUE}"',
+      script: 'echo $INPUTS.value',
       runtime: 'sh',
     });
     expect(loop).toMatchObject({
-      loop: { prompt: 'Do done', until_bash: 'test "${INPUTS_VALUE}" = done' },
+      loop: { prompt: 'Do done', until_bash: 'test $INPUTS.value = done' },
     });
     expect(nodeById(expanded, 'review__cancel')).toMatchObject({ reason: 'Stop: done' });
     expect(nodeById(expanded, 'review__subrun')).toMatchObject({
@@ -340,41 +340,10 @@ describe('expandWorkflowIncludes — with input mapping', () => {
     });
     expect(group).toMatchObject({
       loop_group: {
-        until_bash: 'test "${INPUTS_VALUE}" = done',
-        nodes: [{ id: 'body', script: 'echo "${INPUTS_VALUE}"', runtime: 'sh' }],
+        until_bash: 'test $INPUTS.value = done',
+        nodes: [{ id: 'body', script: 'echo $INPUTS.value', runtime: 'sh' }],
       },
     });
-  });
-
-  test('a shell macro the author already quoted is not unquoted', () => {
-    // The expansion carries its own quotes and the expander does not parse shell, so
-    // `"$INPUTS.value"` leaves the reference unquoted between two empty strings. The
-    // guide tells authors to write the macro bare.
-    const block = wf('quoted', [{ id: 'shell', bash: 'echo "$INPUTS.value"' }]);
-    const parent = wf('parent', [{ id: 'inc', include: 'quoted', with: { value: 'a b' } }]);
-
-    const { workflows, errors } = expandWorkflowIncludes(mapOf(block, parent));
-    expect(errors).toHaveLength(0);
-    expect(nodeById(workflows.get('parent')!, 'inc__shell')).toMatchObject({
-      script: 'echo ""${INPUTS_VALUE}""',
-    });
-  });
-
-  test('rejects the input macro in an inline script body and names the env var', () => {
-    const block = wf('parameterized', [
-      { id: 'script', runtime: 'bun', script: 'console.log("$INPUTS.base-branch")' },
-    ]);
-    const parent = wf('parent', [
-      { id: 'review', include: 'parameterized', with: { 'base-branch': 'main' } },
-    ]);
-
-    const { workflows, errors } = expandWorkflowIncludes(mapOf(block, parent));
-
-    expect(workflows.has('parent')).toBe(false);
-    const error = errors.find(candidate => candidate.filename === 'parent')?.error;
-    expect(error).toContain("included node 'script'");
-    expect(error).toContain('$INPUTS.base-branch');
-    expect(error).toContain('INPUTS_BASE_BRANCH');
   });
 });
 
@@ -398,6 +367,34 @@ describe('expandWorkflowIncludes — with vs declared inputs (#2470)', () => {
     const { workflows, errors } = expandWorkflowIncludes(mapOf(block, parent));
     expect(workflows.has('parent')).toBe(false);
     expect(errors.find(e => e.filename === 'parent')?.error).toContain("requires input 'diff'");
+  });
+
+  // An include has no message of its own: its caller fills the input through `with:`.
+  test.each([
+    { with: undefined, text: undefined },
+    { with: { task: '  ' }, text: undefined },
+    { with: { task: 'the bug' }, text: 'fix: the bug' },
+  ])('an included workflow that needs a message, given with: %p', ({ with: args, text }) => {
+    const block = wf('blk', [{ id: 'work', prompt: 'fix: $INPUTS.task' }], {
+      inputs: { task: { required: true, from: 'message' } },
+    });
+    const middle = wf('middle', [{ id: 'in', include: 'blk', ...(args ? { with: args } : {}) }]);
+    const outer = wf('outer', [{ id: 'mid', include: 'middle' }]);
+    const { workflows, errors } = expandWorkflowIncludes(mapOf(block, middle, outer));
+    for (const [name, id] of [
+      ['middle', 'in__work'],
+      ['outer', 'mid__in__work'],
+    ] as const) {
+      const workflow = workflows.get(name);
+      if (text !== undefined) {
+        expect(inlinePrompt(nodeById(workflow!, id)!)).toBe(text);
+        continue;
+      }
+      expect(workflow).toBeUndefined();
+      expect(errors.find(e => e.filename === name)?.error).toContain(
+        "requires input 'task'. Pass it through 'with:'."
+      );
+    }
   });
 
   test('errors on a caller with: key the block does not declare', () => {
@@ -752,7 +749,7 @@ describe('expandWorkflowIncludes — a block included from its own pack reads it
     const host = result.workflows.get('host')!;
     expect(inlinePrompt(nodeById(host, 'blk__speak'))).toBe('tone is $INPUTS.tone');
     const shell = nodeById(host, 'blk__shell');
-    expect(shell).toMatchObject({ script: 'echo "${INPUTS_TONE}" "$INPUTS_TONE"' });
+    expect(shell).toMatchObject({ script: 'echo $INPUTS.tone "$INPUTS_TONE"' });
     expect(composedInputs(shell)).toEqual({ tone: '$INPUTS.tone' });
   });
 
@@ -839,15 +836,17 @@ describe('expandWorkflowIncludes — a block included from its own pack reads it
       mapOf(
         reader('block', 'p'),
         wf('middle', [fanOut], { pack: packOf('p') }),
+        wf('same', [{ id: 'mid', include: 'middle' }], { pack: packOf('p') }),
         wf('silent', [{ id: 'mid', include: 'middle' }], { pack: packOf('q') }),
         wf('explicit', [{ id: 'mid', include: 'middle', with: { tone: '$INPUTS.tone' } }], {
           pack: packOf('q'),
         })
       )
     );
-    expect(
-      readForwardedFanOutWith(nodeById(result.workflows.get('explicit')!, 'mid__fan')!)
-    ).toEqual([]);
+    const forwardedIn = (name: string) =>
+      readForwardedFanOutWith(nodeById(result.workflows.get(name)!, 'mid__fan')!);
+    expect(forwardedIn('same')).toEqual(['tone']);
+    expect(forwardedIn('explicit')).toEqual([]);
     const fan = nodeById(result.workflows.get('middle')!, 'fan') as { with?: unknown };
     expect(fan.with).toEqual({ tone: '$INPUTS.tone' });
     expect(readForwardedFanOutWith(fan)).toEqual(['tone']);
@@ -919,7 +918,7 @@ describe('expandWorkflowIncludes — a binding directive in with: (#5760)', () =
     const { workflows, errors } = expandWorkflowIncludes(mapOf(block, parent));
     expect(workflows.has('parent')).toBe(false);
     expect(errors.find(e => e.filename === 'parent')?.error).toContain(
-      "binding 'with.x' references '$a.output', which is not an upstream dependency"
+      "Node 'n' inside included workflow 'blk' field 'inputs.x.from' references '$a.output', which is not an upstream dependency — add 'a' to 'use'.depends_on"
     );
   });
 });
@@ -1049,7 +1048,10 @@ describe('expandWorkflowIncludes — the file settings a workflow reads', () => 
     expect(host?.pack?.fileSettingReads).toEqual(expected);
     // The start refuses the missing pack default only when the run would read it.
     const cwd = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-fan-out-reads-')));
-    const start = host === undefined ? undefined : resolveRunStartInputs(cwd, host, undefined);
+    const start =
+      host === undefined
+        ? undefined
+        : resolveRunStartInputs({ root: cwd }, { root: cwd }, host, undefined);
     if (expected.length === 0) await expect(start).resolves.toBeDefined();
     else await expect(start).rejects.toBeInstanceOf(FileSettingError);
   });

@@ -67,12 +67,26 @@ export function readCheckoutHandoff(run: {
   return parsed.data;
 }
 
+/**
+ * The hand-off a run was started on, or undefined when absent or unreadable. Use on read-only
+ * paths such as attention where an invalid record must not fail the whole read.
+ */
+export function tryReadCheckoutHandoff(run: {
+  metadata: Readonly<Record<string, unknown>> | null | undefined;
+}): CheckoutHandoffRunMetadata | undefined {
+  const value = run.metadata?.[CHECKOUT_HANDOFF_METADATA_KEY];
+  if (value === undefined) return undefined;
+  const parsed = checkoutHandoffRunMetadataSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /** The pull request a `checkout: pr-head` binding starts on; see the intent's `checkoutPr`. */
 export const checkoutPrSchema = prRefSchema;
 
 /**
- * Run metadata key of a run started on a pull request's head by a `checkout: pr-head`
- * binding: the pull request, the head commit the forge reported when the start was
+ * Run metadata key of a run started on a pull request's head, by a `checkout: pr-head`
+ * binding or by `runStart` with `pullRequest`, as a comment on a pull request starts one: the
+ * pull request, the head commit the forge reported when the start was
  * prepared, and the ref the run's checkout fetched it through. The run works in a checkout
  * of its own with a detached HEAD at `commit`: no branch of the checkout tracks the
  * contributor's, so an ordinary `git push` has nothing to send there. The record is never rewritten: a head that moves later leaves it
@@ -99,18 +113,6 @@ export function readPrHead(run: {
   const parsed = prHeadRunMetadataSchema.safeParse(value);
   if (!parsed.success) throw new Error(`Run '${run.id}' has an invalid ${PR_HEAD_METADATA_KEY}`);
   return parsed.data;
-}
-
-/**
- * Where a top-level run is started again: from its record (`workflow restart`), or,
- * for a run started on a pull request's head, from its binding, which reads the head again. A
- * restart from the record has no lane that fetches a head, so it would run on the base branch;
- * the restart route refuses it, an unreadable head record included.
- */
-export function restartFrom(run: {
-  metadata: Readonly<Record<string, unknown>> | null | undefined;
-}): 'record' | 'binding' {
-  return run.metadata?.[PR_HEAD_METADATA_KEY] === undefined ? 'record' : 'binding';
 }
 
 /**

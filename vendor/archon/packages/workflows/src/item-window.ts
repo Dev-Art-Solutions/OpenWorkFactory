@@ -1,9 +1,9 @@
 /**
  * The read of a project's items over a window (`workflow items`, `GET /api/items/window`,
  * `items()` in `archon:script`): the items with one of their own runs started in the
- * window, each read as `readItem` reads it but for usage coverage. Paged by item id under an opaque cursor
- * that pins the window, so following it returns each remaining item once; or, with `all`,
- * every item of the window in one answer.
+ * window, each read as `readItem` reads it but for usage: a run's `spend` is its stored total.
+ * Paged by item id under an opaque cursor that pins the window, so following it returns each
+ * remaining item once; or, with `all`, every item of the window in one answer.
  */
 import { z } from 'zod';
 import {
@@ -11,6 +11,7 @@ import {
   placeItem,
   readInstallFacts,
   type ItemReadSource,
+  type ItemRecord,
   type WindowItem,
 } from './item-read';
 import { MetricsQueryError, resolveMetricsWindow } from './metrics';
@@ -266,4 +267,19 @@ export async function readItemWindow(
     items.push(await (await placed(source, item, install)).read());
   const last = limit !== null && listed.length > limit ? listed[limit - 1] : undefined;
   return { window, items, next: last === undefined ? null : cursor(last.id), totals: null };
+}
+
+/** The record of every item of the window (`ItemRecord`), for a figure over all of them. */
+export async function readWindowRecords(
+  source: ItemWindowSource,
+  projectKey: string,
+  range: Pick<ItemWindowQuery, 'since' | 'until'>,
+  now: Date = new Date()
+): Promise<{ window: ItemWindow['window']; items: ItemRecord[] }> {
+  const { since, until } = resolveQuery({ ...range, all: true }, projectKey, now);
+  const install = await readInstallFacts(source);
+  const items: ItemRecord[] = [];
+  for (const item of await listWindow(source, { projectKey, since, until }))
+    items.push(await (await placed(source, item, install)).record());
+  return { window: { since: since.toISOString(), until: until.toISOString() }, items };
 }

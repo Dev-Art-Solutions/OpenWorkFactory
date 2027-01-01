@@ -4,8 +4,14 @@ import { loadConfig, type CloneOptions, type ConversationLockManager } from '@ar
 import { webPushPayloadSchema } from '@archon/core/schemas/web-push';
 import { assertAbsoluteDefaultCwd } from '@archon/core/db/codebase-path';
 import * as codebaseDb from '@archon/core/db/codebases';
+import { knownUserIn } from '@archon/core/workflows/binding-acceptance';
 import { changeMergeState, viewWorkItem } from '@archon/adapters/forge-host';
-import { getArchonHome } from '@archon/paths/archon-paths';
+import { getPluginsPath } from '@archon/paths';
+import { getArchonConfigPath, getArchonHome } from '@archon/paths/archon-paths';
+import { marketplacePlugins } from '@archon/core/plugins/catalog';
+import { changePlugin } from '@archon/core/plugins/change';
+import { installedPlugins } from '@archon/core/plugins/installed';
+import { appVersion } from '../app-version';
 import {
   registeredProjectForPath,
   registeredProjectKeyForPath,
@@ -15,7 +21,11 @@ import { readPackGraph } from '@archon/core/workflows/pack-graph';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
 import { getTriggersPath, launchProjectKey } from '@archon/core/workflows/run-ended';
 import type { WebAdapter } from '../adapters/web';
-import { dagNodeSseEventSchema } from '../adapters/web/workflow-event.schemas';
+import { messagesStoredSseEventSchema } from '../adapters/web/conversation-event.schemas';
+import {
+  dagNodeSseEventSchema,
+  workflowStepSseEventSchema,
+} from '../adapters/web/workflow-event.schemas';
 import { isApiGateEnabled } from '../auth';
 import type { AttentionRouter } from '../services/attention-router';
 import { createProjectForgeReader } from '../services/project-forge';
@@ -42,14 +52,17 @@ import { registerMessageRoutes } from './api.messages';
 import { registerObservingRoute } from './api.observing';
 import { registerMetricViewsRoute, registerMetricsRoute } from './api.metrics';
 import { registerPackGraphRoute } from './api.packs';
+import { keptMarketplace, registerPluginRoutes } from './api.plugins';
 import { registerProjectForgeRoute } from './api.project-forge';
 import { registerProviderKeyRoutes } from './api.provider-keys';
 import { registerProviderRoutes } from './api.providers';
 import { registerAttentionStreamRoute, registerRunAttentionRoutes } from './api.run-attention';
+import { registerRunGraphRoute } from './api.run-graph';
 import { registerUserAiPrefsRoutes } from './api.user-ai-prefs';
 import { registerWebPushRoutes } from './api.web-push';
 import { registerDashboardRunsRoute, registerWorkflowRunReadRoutes } from './api.workflow-runs';
 import { registerWorkflowListRoute } from './api.workflows';
+import { messageAttachmentsSchema } from './schemas/conversation.schemas';
 import type { AppCommit } from './schemas/system.schemas';
 import { readWakeLastPass } from '@archon/core/workflows/wake-last-pass';
 import {
@@ -102,6 +115,9 @@ export function registerApiRoutes(
   const dispatchToOrchestrator = operator.dispatch(webAdapter, lockManager);
 
   app.openAPIRegistry.register('DagNodeSseEvent', dagNodeSseEventSchema);
+  app.openAPIRegistry.register('WorkflowStepSseEvent', workflowStepSseEventSchema);
+  app.openAPIRegistry.register('MessagesStoredSseEvent', messagesStoredSseEventSchema);
+  app.openAPIRegistry.register('MessageAttachments', messageAttachmentsSchema);
   app.openAPIRegistry.register('WorkflowEventType', workflowEventTypeSchema);
   app.openAPIRegistry.register('WebPushPayload', webPushPayloadSchema);
   app.openAPIRegistry.register(RUN_ATTENTION_SCHEMA_NAME, runAttentionSchema);
@@ -129,6 +145,10 @@ export function registerApiRoutes(
   registerDashboardRunsRoute(app, stores);
   registerConversationProcessingRoute(app, { lockManager });
   registerWorkflowRunReadRoutes(app, stores);
+  registerRunGraphRoute(app, {
+    getRun: id => stores.store.getWorkflowRun(id),
+    workflowOfRun: stores.workflowOfRun,
+  });
   registerMetricsRoute(app, stores.store);
   registerMetricViewsRoute(app, {
     codebaseCwd: async id => (await codebaseDb.getCodebase(id))?.default_cwd ?? null,
@@ -155,6 +175,8 @@ export function registerApiRoutes(
     triggersDirectory: getTriggersPath,
     projectKeyOf: launchProjectKey(path => registeredProjectKeyForPath(path, codebaseDb)),
     projectOf: (path: string) => registeredProjectForPath(path, codebaseDb),
+    isKnownUser: knownUserIn(stores.records.users),
+    githubDeps: stores.githubDeps,
     // Discovery is kept while the files it reads are unchanged (discovery-cache.ts).
     discover: packDiscovery,
   };
@@ -167,6 +189,16 @@ export function registerApiRoutes(
         packGraphDeps,
         workflowSource === undefined ? {} : { workflowSource }
       ),
+  });
+  const pluginEnvironment = () => ({
+    pluginsDir: getPluginsPath(),
+    configPath: getArchonConfigPath(),
+    archonVersion: appVersion,
+  });
+  registerPluginRoutes(app, {
+    installed: options => installedPlugins(pluginEnvironment(), options),
+    change: (change, plugin) => changePlugin(change, plugin, pluginEnvironment()),
+    marketplace: keptMarketplace(() => marketplacePlugins(pluginEnvironment())),
   });
   registerArtifactRoutes(app);
   registerConfigRoutes(app);

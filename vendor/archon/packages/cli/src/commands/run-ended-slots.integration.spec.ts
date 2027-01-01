@@ -1,6 +1,7 @@
 // @archon-test-isolated
 /**
- * A run's end admits the work its slot held back, a start limit ends a loop of run-ended
+ * A run's end admits the work its slot held back, a wake pass admits a start an earlier one
+ * left on an event binding's host and names what the runs it resumed started, a start limit ends a loop of run-ended
  * starts, and `trigger check` reports the bindings that cannot work: real SQLite, every
  * command and every start it hands off run in this process.
  */
@@ -8,7 +9,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
-import { unreadableStartRef } from '@archon/workflows/attention-item-refs';
+import { undrainedStartRef, unreadableStartRef } from '@archon/workflows/attention-item-refs';
 import { itemReadSchema } from '@archon/workflows/item-read';
 import { route } from '../test-support/cli-route';
 import { queuedStarts } from '../test-support/in-process-executor';
@@ -22,6 +23,10 @@ import {
   runOf,
 } from '../test-support/run-ended-fixture';
 import { writeArchonDb } from '../test-support/archon-db';
+import { acceptance } from '../test-support/trigger-store-fixture';
+import { writeEventFiles } from '@archon/core/workflows/event-files.test-fixture';
+import { createSqlWorkflowHost } from '@archon/core/workflows/sql-host';
+import type { ResourceStartBindingIntent } from '@archon/workflows/schemas/resource-start';
 
 const track = trackTempRoots();
 
@@ -147,7 +152,7 @@ describe('a run end on a trigger host', () => {
     // The failed drain marks nothing: the start waits, queued, for the next drain.
     expect(requests()).toEqual([expect.objectContaining({ id: queued.id, status: 'queued' })]);
     const drainWith = `archon trigger drain --host ${HOST}`;
-    const withdraw = `withdraw it: archon trigger withdraw --request ${queued.id}`;
+    const withdraw = `withdraw it: archon start withdraw --start ${queued.id}`;
     // One fault, one item: the unreadable start carries its host's failed drain, so the host
     // lists no drain_failed of its own.
     expect(await listed(fixture, 'drain_failed')).toEqual([]);
@@ -239,12 +244,48 @@ describe('a run end on a trigger host', () => {
     const text = await fixture.cli(route.attention, ['workflow', 'attention', '--all']);
     expect(text).toContain('archon trigger drain --host other-host');
 
+    const undrainedRef = undrainedStartRef(request?.id ?? '');
+    const openByRef = await fixture.attempt(route.attention, [
+      'workflow',
+      'attention',
+      '--ref',
+      undrainedRef,
+      '--json',
+    ]);
+    expect(openByRef.exitCode, openByRef.stderr).toBe(0);
+    expect(JSON.parse(openByRef.stdout)).toMatchObject({
+      ok: true,
+      item: { ref: undrainedRef, kind: 'undrained_start' },
+    });
+
     // ARCHON_TRIGGER_HOST makes other-host this install's own, so a wake pass drains it.
     const pinned = { ARCHON_TRIGGER_HOST: 'other-host' };
     await fixture.cli(route.wake, ['workflow', 'wake'], pinned);
     expect(queued()).toEqual([{ status: 'admitted' }]);
     await fixture.settle(pinned);
     expect(readFileSync(join(fixture.projectRoot, 'quick-ran'), 'utf8')).toBe('ran\nran\n');
+
+    // Once admitted, the same ref says the item is closed rather than unknown.
+    const closedByRef = await fixture.attempt(route.attention, [
+      'workflow',
+      'attention',
+      '--ref',
+      undrainedRef,
+    ]);
+    expect(closedByRef.exitCode).not.toBe(0);
+    expect(closedByRef.stderr).toContain(`Item '${undrainedRef}' is no longer open.`);
+    const closedJson = await fixture.attempt(route.attention, [
+      'workflow',
+      'attention',
+      '--ref',
+      undrainedRef,
+      '--json',
+    ]);
+    expect(closedJson.exitCode).not.toBe(0);
+    expect(JSON.parse(closedJson.stdout)).toMatchObject({
+      ok: false,
+      refusal: { code: 'item_closed' },
+    });
   });
 });
 
@@ -264,6 +305,128 @@ nodes:
       required: [outcome]
 `;
 
+test('a wake admits a start left pending on a host only an observing event binding names', async () => {
+  const fixture = await makeFixture(track, 'binding-host');
+  const module = join(fixture.root, 'plugin.ts');
+  writeFileSync(
+    module,
+    `export default () => ({
+      receive: async () => ({ status: 'rejected', reason: 'unauthenticated' }),
+      observe: async () => ({ acceptances: [], unserved: [], failed: [] }),
+      bindings: [],
+    });\n`
+  );
+  const { binding } = JSON.parse(
+    readFileSync(fixture.fireConfig('quick', 'quick', 'pool', 1, 'build-host'), 'utf8')
+  ) as { binding: ResourceStartBindingIntent };
+  await fixture.outside(async () => {
+    await writeEventFiles([
+      {
+        sourceInstanceId: 'forge',
+        module,
+        config: {},
+        observe: { everySeconds: 600 },
+        bindings: [{ binding: { bindingId: 'quick', hostId: 'build-host' } }],
+      },
+    ]);
+    // As a pass that recorded the start and whose drain then failed leaves it.
+    const accepted = acceptance(binding, 'met-wait');
+    await createSqlWorkflowHost().deps.store.acceptStartReceipt({
+      ...accepted,
+      receipt: { ...accepted.receipt, itemKey: 'issue-1' },
+    });
+  });
+  const item = () =>
+    fixture.cli(route.runs, ['workflow', 'runs', '--item', 'issue-1', '--project', PROJECT]);
+
+  const waiting = await item();
+  expect(waiting).toContain('waits to be prepared on host build-host');
+  expect(waiting).toContain("at the next run end on this install or the wake watcher's next pass");
+
+  const wake = JSON.parse(await fixture.cli(route.wake, ['workflow', 'wake', '--json']));
+  const [start, ...others] = queuedStarts();
+  expect(start).toEqual({ requestId: expect.any(String), hostId: 'build-host' });
+  expect(others).toEqual([]);
+  expect(wake).toMatchObject({
+    ok: true,
+    accepted: 0,
+    startedRuns: [{ runId: start?.requestId, hostId: 'build-host' }],
+  });
+  await fixture.settle();
+  completedRuns(fixture, 1);
+});
+
+// Pauses at a wait, then holds the pool slot until the test writes `release`.
+const WAITS = `name: waits
+description: Wait, then hold the pool slot until released.
+resource: pool
+mutates_checkout: false
+returns: { node: report, outcome: outcome }
+nodes:
+  - id: pause
+    wait: { duration_ms: 1500 }
+  - id: hold
+    depends_on: [pause]
+    bash: touch held-started; while [ ! -f release ]; do sleep 0.1; done
+  - id: report
+    depends_on: [hold]
+    bash: |
+      echo '{"outcome": "done"}'
+    output_format:
+      type: object
+      properties:
+        outcome: { type: string, enum: [done] }
+      required: [outcome]
+`;
+
+const NEXT = `name: next
+description: Follow the run that waited.
+mutates_checkout: false
+nodes:
+  - id: work
+    bash: echo next
+`;
+
+test('a wake names what a run it resumed started when it ended: the start queued behind it and the one it caused', async () => {
+  const fixture = await makeFixture(track, 'wake-run-end');
+  const workflows = join(fixture.projectRoot, '.archon', 'workflows');
+  writeFileSync(join(workflows, 'waits.yaml'), WAITS);
+  // The caused start takes no pool slot, so the end starts it beside the queued one.
+  writeFileSync(join(workflows, 'next.yaml'), NEXT);
+  fixture.bind(
+    'after-waits',
+    { runEnded: { workflowName: 'waits', outcome: 'done' } },
+    { workflowName: 'next' }
+  );
+  const config = fixture.fireConfig('quick', 'quick', 'pool', 1, HOST, true);
+  await fixture.cli(route.run, [...runOf('waits'), '--item', 'issue-1']);
+  await fixture.settle();
+  await Bun.sleep(1_500);
+
+  const wake = fixture.cli(route.wake, ['workflow', 'wake', '--json']);
+  const started = join(fixture.projectRoot, 'held-started');
+  for (let waited = 0; waited < 30_000 && !existsSync(started); waited += 25) await Bun.sleep(25);
+  try {
+    expect(existsSync(started)).toBe(true);
+    expect(await fixture.during(route.trigger, ['trigger', 'fire', '--binding', config])).toBe(0);
+    expect(queuedStarts()).toEqual([]);
+  } finally {
+    writeFileSync(join(fixture.projectRoot, 'release'), '');
+  }
+  // The fire's own output lands in the wake's; the pass's result is the last line.
+  const result = JSON.parse((await wake).trim().split('\n').at(-1) ?? '');
+  const handedOff = queuedStarts();
+  expect(handedOff).toHaveLength(2);
+  expect(result).toMatchObject({
+    ok: true,
+    accepted: 1,
+    outcomes: [{ status: 'completed' }],
+    startedRuns: handedOff.map(({ requestId, hostId }) => ({ runId: requestId, hostId })),
+  });
+  await fixture.settle();
+  completedRuns(fixture, 3);
+});
+
 describe('a start limit', () => {
   test('a start refused at its limit lists the item in attention, and the item read names the limit by binding', async () => {
     const fixture = await makeFixture(track, 'limit');
@@ -276,7 +439,7 @@ describe('a start limit', () => {
     );
     const refusals = () =>
       fixture.rows<{ status: string }>(
-        "SELECT preparation_status AS status FROM remote_agent_start_receipt_bindings WHERE preparation_status = 'rejected'"
+        'SELECT preparation_status AS status FROM remote_agent_start_receipt_bindings WHERE refusal IS NOT NULL ORDER BY rowid'
       );
     const stopped = async () =>
       (
@@ -305,6 +468,7 @@ describe('a start limit', () => {
           used: 2,
           bindingId: 'check-again',
           workflow: 'check',
+          startId: expect.any(String),
           receiptId: expect.any(String),
         },
       }),
@@ -326,9 +490,10 @@ describe('a start limit', () => {
       },
     ]);
 
-    // A start by hand moves the item on; its own end is refused again and stops it there.
+    // A start by hand moves the item on, which replaces the refused start; its own end is
+    // refused again and stops it there.
     await checkByHand();
-    expect(refusals()).toHaveLength(2);
+    expect(refusals()).toEqual([{ status: 'complete' }, { status: 'rejected' }]);
     const next = await stopped();
     expect(next).toHaveLength(1);
     expect(next[0]?.stoppedIn?.runId).not.toBe(runs[2]?.id);
@@ -422,7 +587,7 @@ describe('trigger check', () => {
     ]);
     expect(problems.get('order-missing')).toEqual(["workflow 'stage-z' is not in this project"]);
     expect(problems.get('stale')).toEqual([
-      `binding.launch.cwd '${gone}' does not exist, so this binding never starts; fix the path or remove the file`,
+      `binding.launch.cwd '${gone}' does not exist, so this binding never starts`,
     ]);
   });
 });

@@ -4,6 +4,7 @@ import { existsSync } from 'fs';
 import type { ChildIsolationResolver, ChildIsolationResult } from './child-isolation';
 import type { ChildWorkflowOutcome, RunChildWorkflowArgs } from './dag/child-run';
 import { childOutcomeFromRun } from './dag/child-run';
+import { maskFailureText } from './failure-text';
 import type { IWorkflowPlatform, WorkflowDeps } from './deps';
 import { executeWorkflow, type ExecuteWorkflowOptions } from './executor';
 import type { ResolvedRunModelOverrides } from './model-validation';
@@ -34,7 +35,8 @@ import type {
 } from './schemas';
 import { runFilesRetiredMessage } from './schemas/workflow-run';
 import { findWorkflowLoadError } from './schemas/workflow';
-import { SUBRUN_METADATA_KEYS, runInputsMetadata } from './schemas';
+import { SUBRUN_METADATA_KEYS } from './schemas';
+import { startInputsMetadata } from './schemas/given-inputs';
 import type { WorkflowRunConfigInput } from './schemas/run-config';
 import { requireTerminalStatusWrite } from './terminal-status-write';
 import { discoverWorkflowsWithConfig } from './workflow-discovery';
@@ -46,12 +48,15 @@ import {
   resolveChildBaseDefinitions,
   resolveChildDiscoveryRoot,
   resolveChildInstalledPacks,
+  preparedPackSettings,
   preparedSourceConfigRoot,
+  recordedPackSettings,
   runProjectConfigRoot,
+  type FrozenPackSettings,
   type InstalledPacksRoot,
 } from './workflow-source';
 import { withChildDefinitions } from './workflow-source/child-definitions';
-import type { BaseRunDefinitions } from './schemas/run-metadata';
+import type { BaseRunDefinitions } from './schemas/run-definitions';
 
 /** Depth cap on the `workflow:` sub-run tree (D9). A node nested deeper fails fast. */
 const CHILD_WORKFLOW_DEPTH_CAP = 5;
@@ -84,8 +89,7 @@ function childBaseBranch(
 
 /** A phase of a child launch either hands its value on or ends the launch with an outcome. */
 type ChildPhase<T> =
-  | { stopped: false; value: T }
-  | { stopped: true; outcome: ChildWorkflowOutcome };
+  { stopped: false; value: T } | { stopped: true; outcome: ChildWorkflowOutcome };
 
 const proceed = <T>(value: T): ChildPhase<T> => ({ stopped: false, value });
 
@@ -166,7 +170,7 @@ export async function runChildWorkflow(
     if (source.stopped) return source.outcome;
     const discovered = await resolveChildWorkflow(launch, source.value);
     if (discovered.stopped) return discovered.outcome;
-    const { workflow, source: workflowSource } = discovered.value;
+    const { workflow, source: workflowSource, parseWarnings } = discovered.value;
     const guard = await guardChildAncestry(launch, workflow);
     if (guard.stopped) return guard.outcome;
     const inputs = resolveChildInputs(args, workflow);
@@ -174,7 +178,7 @@ export async function runChildWorkflow(
     const prepared = await prepareChildAiConfiguration(
       launch,
       workflow,
-      inputs.value,
+      inputs.value.inputs,
       source.value
     );
     if (prepared.stopped) return prepared.outcome;
@@ -183,7 +187,9 @@ export async function runChildWorkflow(
     const start = await startChildRun(launch, {
       source: source.value,
       workflow,
+      parseWarnings,
       inputs: prepared.value.inputs,
+      given: inputs.value.given,
       prepared: prepared.value.config,
       placement: placement.value,
     });
@@ -225,6 +231,8 @@ interface ParentSource {
   readonly installedFrom: InstalledPacksRoot | undefined;
   /** Set when the parent's definitions came from the base branch: `root` is its capture. */
   readonly base: { definitions: BaseRunDefinitions; commandFolder: string | undefined } | undefined;
+  /** The settings the parent's capture holds, which its child is judged by too. */
+  readonly packSettings: FrozenPackSettings | undefined;
 }
 
 // A `workflow:` child freezes its own source AT ITS OWN START, from the parent's
@@ -237,20 +245,25 @@ interface ParentSource {
 // A parent whose definitions came from the base branch has no single authoring directory:
 // its child starts from the parent's captured definitions with the parent's execution
 // checkout changes laid on top, so a child written or fixed there is still the one run.
+// Pack settings are not laid that way: a run that edits its project's settings file must not
+// change the rules its child runs under, so the child freezes the parent's captured ones.
 async function readParentSource({ args }: ChildLaunch): Promise<ParentSource> {
   try {
     const installedFrom = await resolveChildInstalledPacks(args.parentRun.metadata);
     const base = await resolveChildBaseDefinitions(args.parentRun.metadata);
+    const packSettings = recordedPackSettings(args.parentRun.metadata);
     if (base)
       return {
         root: base.projectRoot,
         installedFrom,
         base: { definitions: base.definitions, commandFolder: base.commandFolder },
+        packSettings,
       };
     return {
       root: await resolveChildDiscoveryRoot(args.parentRun.metadata),
       installedFrom,
       base: undefined,
+      packSettings,
     };
   } catch (err) {
     throw parentSourceUnreadable(args.cwd, err);
@@ -273,13 +286,16 @@ async function captureChildSource(
   owner: CapturedSourceOwner
 ): Promise<ChildPhase<PreparedWorkflowSource>> {
   const sourceRoot = parentSource.root ?? args.cwd;
-  const installed =
-    parentSource.installedFrom !== undefined ? { installedFrom: parentSource.installedFrom } : {};
+  const { installedFrom, packSettings } = parentSource;
+  const inherited = {
+    ...(installedFrom !== undefined ? { installedFrom } : {}),
+    ...(packSettings !== undefined ? { packSettings } : {}),
+  };
   try {
     const { base } = parentSource;
     const childSource =
       base === undefined || parentSource.root === undefined
-        ? await prepareWorkflowSource(deps, { sourceRoot, ...installed })
+        ? await prepareWorkflowSource(deps, { sourceRoot, ...inherited })
         : await withChildDefinitions(
             {
               parentProject: parentSource.root,
@@ -295,7 +311,7 @@ async function captureChildSource(
                 origin: args.cwd,
                 includeProjectConfig: true,
                 definitions: composed.definitions,
-                ...installed,
+                ...inherited,
               })
           );
     owner.hold(childSource);
@@ -335,7 +351,8 @@ async function resolveChildWorkflow(
     const { workflows, errors } = await discoverWorkflowsWithConfig(
       args.cwd,
       deps.loadConfig,
-      childSource.roots
+      childSource.roots,
+      { admittedRun: args.resumeChild !== undefined }
     );
     const resolved = resolveWorkflowName(
       childWorkflowName,
@@ -392,17 +409,20 @@ async function guardChildAncestry(
 // child run row exists: a contract violation must never leave an orphan worktree
 // or a doomed child row behind.
 function resolveChildInputs(
-  { nodeId, inputs }: RunChildWorkflowArgs,
+  { nodeId, inputs, input, childIndex }: RunChildWorkflowArgs,
   childWorkflow: ResolvedWorkflow
-): ChildPhase<Record<string, JsonValue> | undefined> {
+): ChildPhase<ReturnType<typeof resolveCallerInputs>> {
   try {
-    const resolved = resolveCallerInputs(
-      inputs ?? {},
-      childWorkflow,
-      `Node '${nodeId}'`,
-      `sub-run workflow '${childWorkflow.name}'`
+    return proceed(
+      resolveCallerInputs(
+        inputs ?? {},
+        childWorkflow,
+        `Node '${nodeId}'`,
+        `sub-run workflow '${childWorkflow.name}'`,
+        // A fan-out item is always the child's message, also when `fan_out.as` names its input.
+        { text: input, implied: childIndex !== undefined }
+      )
     );
-    return proceed(Object.keys(resolved).length > 0 ? resolved : undefined);
   } catch (err) {
     return refuse((err as Error).message);
   }
@@ -411,12 +431,12 @@ function resolveChildInputs(
 async function prepareChildAiConfiguration(
   { deps, args, resolvedModelOverrides, runConfig }: ChildLaunch,
   childWorkflow: ResolvedWorkflow,
-  inputs: Record<string, JsonValue> | undefined,
+  inputs: Record<string, JsonValue>,
   childSource: PreparedWorkflowSource
 ): Promise<
   ChildPhase<{
     config: PreparedRunAiConfiguration;
-    inputs: Record<string, JsonValue> | undefined;
+    inputs: Record<string, JsonValue>;
   }>
 > {
   const { resumeChild } = args;
@@ -439,7 +459,7 @@ async function prepareChildAiConfiguration(
     // A child run executes on the host; it does not inherit a parent's container.
     const checkedInputs = await assertRunForgeAccess(deps, childWorkflow, childPrepared, {
       cwd: configCwd,
-      settingsCwd: configCwd,
+      settings: preparedPackSettings(childSource, configCwd),
       codebaseId: args.codebaseId,
       supplied: inputs,
     });
@@ -543,10 +563,11 @@ async function isolatedChildPlacement(
   }
 }
 
-interface ChildRunPlan {
+interface ChildRunPlan extends Pick<WorkflowWithSource, 'workflow' | 'parseWarnings'> {
   readonly source: PreparedWorkflowSource;
-  readonly workflow: ResolvedWorkflow;
-  readonly inputs: Record<string, JsonValue> | undefined;
+  readonly inputs: Record<string, JsonValue>;
+  /** The names in `inputs` that the parent gave, by `with:` or as the message. */
+  readonly given: readonly string[];
   readonly prepared: PreparedRunAiConfiguration;
   readonly placement: ChildPlacement;
 }
@@ -569,6 +590,7 @@ async function startChildRun(
     }
     return proceed(await recoverCancelledChildRun(launch, resumeChild.run, plan));
   } catch (err) {
+    if (isWorkflowExecutionInterruption(err)) throw err;
     return refuse(
       `Failed to create sub-run '${launch.args.childWorkflowName}': ${(err as Error).message}`
     );
@@ -644,6 +666,7 @@ async function createChildRun(launch: ChildLaunch, plan: ChildRunPlan): Promise<
   return {
     opts: {
       preCreatedRun: childRun,
+      parseWarnings: plan.parseWarnings,
       ...inheritedChildOptions(launch, plan.source),
       ...(runConfig ? { runConfig } : {}),
       resolvedBaseBranch: childBaseBranch(isolationEnv, parentBaseBranch),
@@ -660,7 +683,7 @@ async function createChildRun(launch: ChildLaunch, plan: ChildRunPlan): Promise<
 
 function childRunMetadata(
   { nodeId, childIndex, itemHash }: RunChildWorkflowArgs,
-  { prepared, inputs, placement }: ChildRunPlan
+  { prepared, inputs, given, placement }: ChildRunPlan
 ): Record<string, unknown> {
   return {
     [RUN_AI_CONFIGURATION_METADATA_KEY]: prepared.aiConfigurationSnapshot,
@@ -675,7 +698,7 @@ function childRunMetadata(
     // Named inputs (#2470): the CONTRACT-RESOLVED `with:` map (declared defaults
     // applied), stamped at spawn. The child's own run start layers its pack's settings
     // under it and rewrites the row's inputs with the result, which a cold resume reads.
-    ...(inputs !== undefined ? runInputsMetadata(inputs) : {}),
+    ...startInputsMetadata(inputs, given),
     ...(placement.isolationEnv ? childIsolationMetadata(placement.isolationEnv) : {}),
   };
 }
@@ -748,7 +771,7 @@ async function executeChildRun(
     // claimed, and the executor that claimed it already failed it with its own error;
     // otherwise it settled (a read-back failure can follow a pause). Either way
     // `pendingOnly` leaves it alone.
-    const reason = (err as Error).message;
+    const reason = maskFailureText((err as Error).message);
     await requireTerminalStatusWrite(
       deps.store.failWorkflowRun(start.runId, reason, { pendingOnly: true }),
       { workflowRunId: start.runId, site: 'executor.child_setup_failed' }

@@ -67,9 +67,11 @@ import {
   providerCredentialKeySchema,
   type ProviderStopReason,
 } from '@archon/provider-contract';
+import { collectCredentialValues } from '@archon/paths/credential-redaction';
 import { runProviderConformance } from '@archon/provider-contract/conformance';
 import { ClaudeProvider, shouldPassNoEnvFile } from './provider';
 import * as claudeModule from './provider';
+import * as rootUser from './root-user';
 import * as binaryResolver from './binary-resolver';
 import * as pluginsModule from './plugins';
 import { ClassifiedProviderError } from '../shared/failure';
@@ -261,27 +263,62 @@ describe('shouldPassNoEnvFile', () => {
   });
 });
 
-describe('ClaudeProvider', () => {
-  test('refuses to construct when running as root (UID 0)', () => {
-    const spy = spyOn(claudeModule, 'getProcessUid').mockReturnValue(0);
-    // IS_SANDBOX=1 bypasses the root check; clear it so the guard can trigger
-    const savedSandbox = process.env.IS_SANDBOX;
+describe('running as root', () => {
+  let uid: ReturnType<typeof spyOn<typeof rootUser, 'getProcessUid'>>;
+  let binary: ReturnType<typeof spyOn<typeof binaryResolver, 'resolveClaudeBinaryWithSource'>>;
+  const savedSandbox = process.env.IS_SANDBOX;
+  beforeEach(() => {
+    uid = spyOn(rootUser, 'getProcessUid').mockReturnValue(0);
+    binary = spyOn(binaryResolver, 'resolveClaudeBinaryWithSource').mockResolvedValue(undefined);
     delete process.env.IS_SANDBOX;
-    try {
-      expect(() => new ClaudeProvider()).toThrow(
-        'does not support bypassPermissions when running as root'
-      );
-    } finally {
-      if (savedSandbox !== undefined) process.env.IS_SANDBOX = savedSandbox;
-      spy.mockRestore();
-    }
+  });
+  afterEach(() => {
+    uid.mockRestore();
+    binary.mockRestore();
+    if (savedSandbox === undefined) delete process.env.IS_SANDBOX;
+    else process.env.IS_SANDBOX = savedSandbox;
   });
 
-  // `undefined` is Windows, where process.getuid is unavailable.
-  test.each([1000, undefined])('constructs for UID %p', uid => {
-    const spy = spyOn(claudeModule, 'getProcessUid').mockReturnValue(uid);
-    expect(() => new ClaudeProvider()).not.toThrow();
-    spy.mockRestore();
+  const diagnosis = async () =>
+    (
+      await new ClaudeProvider().diagnose({
+        assistantConfig: {},
+        signal: new AbortController().signal,
+      })
+    ).checks.map(({ label, status }) => [label, status]);
+
+  test('a turn ends misconfigured, says what to do, and starts no client', async () => {
+    const failure = await failureOf(new ClaudeProvider().sendQuery('test', '/workspace'));
+    expect(failure.class).toBe('misconfigured');
+    expect(failure.evidence).toContain('run Archon as another user');
+    expect(failure.evidence).toContain('IS_SANDBOX=1');
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  test('the diagnosis has a failed row for the user beside the binary row', async () => {
+    expect(await diagnosis()).toEqual([
+      ['Claude user', 'fail'],
+      ['Claude binary', 'skip'],
+    ]);
+  });
+
+  test('the credential check fails with the reason and starts no client', async () => {
+    const status = await new ClaudeProvider().checkCredential({
+      env: {},
+      signal: new AbortController().signal,
+    });
+    expect(status).toMatchObject({ state: 'check_failed', source: 'native' });
+    expect('evidence' in status && status.evidence).toContain('run Archon as another user');
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  test('IS_SANDBOX=1 lets the turn run and leaves no failed row', async () => {
+    process.env.IS_SANDBOX = '1';
+    sdkYields({ type: 'result', session_id: 'sid' });
+    const chunks = await Array.fromAsync(new ClaudeProvider().sendQuery('test', '/workspace'));
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(chunks.some(chunk => chunk.type === 'result' && chunk.isError)).toBe(false);
+    expect(await diagnosis()).toEqual([['Claude binary', 'skip']]);
   });
 });
 
@@ -925,6 +962,95 @@ describe('subtasks and settling', () => {
       { decision: 'block', reason: expect.any(String) },
       { continue: true },
     ]);
+  });
+
+  /** Ends a five-minute wait at once, on the clock too; every other timer keeps its delay. */
+  function shortenFiveMinutes(): { restore: () => void } {
+    const realSetTimeout = globalThis.setTimeout;
+    let now = Date.now();
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      run: () => void,
+      ms?: number
+    ) =>
+      ms === 5 * 60_000
+        ? realSetTimeout(() => {
+            now += ms;
+            run();
+          }, 0)
+        : realSetTimeout(run, ms)) as typeof setTimeout);
+    return {
+      restore: () => {
+        timer.mockRestore();
+        clock.mockRestore();
+      },
+    };
+  }
+
+  test('a question about an open shell command and an engine message both reach the session', async () => {
+    const turnMessages = createTurnMessageQueue();
+    const received: unknown[] = [];
+    const fiveMinutes = shortenFiveMinutes();
+    mockQuery.mockImplementation(async function* ({ prompt, options }) {
+      if (typeof prompt === 'string') throw new Error('Expected streaming input');
+      const input = prompt[Symbol.asyncIterator]();
+      const read = async (): Promise<void> => {
+        received.push((await input.next()).value?.message.content);
+      };
+      await read();
+      yield { type: 'system', subtype: 'task_started', task_id: 'sh1', task_type: 'local_bash' };
+      const signal = new AbortController().signal;
+      const run = (event: 'PostToolUse' | 'Stop') =>
+        options?.hooks?.[event]
+          ?.at(-1)
+          ?.hooks[0]?.({ hook_event_name: event } as never, undefined, { signal });
+      turnMessages.push('engine check-in');
+      await read();
+      await run('PostToolUse');
+      expect(await run('Stop')).toEqual({ continue: true });
+      await read();
+      turnMessages.push('second check-in');
+      await read();
+    });
+    try {
+      await chunksOf('test', '/workspace', undefined, {
+        turnMessages,
+        outputFormat: { type: 'json_schema', schema: { type: 'object' } },
+      });
+    } finally {
+      fiveMinutes.restore();
+    }
+    expect(received).toEqual([
+      'test',
+      'engine check-in',
+      expect.stringContaining('sh1'),
+      'second check-in',
+    ]);
+  });
+
+  test('a workflow node without structured output is asked while idle and its turn end is not held; a plain call is not asked', async () => {
+    const fiveMinutes = shortenFiveMinutes();
+    const texts: unknown[] = [];
+    mockQuery.mockImplementation(async function* ({ prompt, options }) {
+      if (typeof prompt === 'string') throw new Error('Expected streaming input');
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      // A held turn end keeps the session from idling, so nothing could wake the agent.
+      expect(options?.hooks?.Stop).toBeUndefined();
+      yield { type: 'system', subtype: 'init', session_id: 's', plugins: [] };
+      yield { type: 'system', subtype: 'task_started', task_id: 'sh1', task_type: 'local_bash' };
+      yield { type: 'result', subtype: 'success', session_id: 's', result: 'waiting' };
+      yield { type: 'system', subtype: 'session_state_changed', state: 'idle' };
+      const asked = input.next().then(({ value }) => value?.message.content);
+      texts.push(await Promise.race([asked, Bun.sleep(50)]));
+    });
+    try {
+      await chunksOf('test', '/workspace', undefined, { nodeConfig: { nodeId: 'review' } });
+      await chunksOf('test', '/workspace');
+    } finally {
+      fiveMinutes.restore();
+    }
+    expect(texts).toEqual([expect.stringContaining('sh1'), undefined]);
   });
 
   test('an aborted hold releases the turn end without sending the agent back', async () => {
@@ -2196,7 +2322,12 @@ describe('SDK options', () => {
   });
 
   test.each<[string, RequestOptions, Options['settingSources']]>([
-    ['default to project + user', {}, ['project', 'user']],
+    ['default to every source', {}, ['project', 'user', 'local']],
+    [
+      'assistant without local',
+      { assistantConfig: { settingSources: ['project', 'user'] } },
+      ['project', 'user'],
+    ],
     // A project-only config must NOT be silently widened to the default; that would
     // expand skill/command/agent scope for every project-only deployment.
     ['assistant project-only', { assistantConfig: { settingSources: ['project'] } }, ['project']],
@@ -2278,7 +2409,6 @@ describe('subprocess environment and binary', () => {
 
     const options = await optionsFor({ env: identity });
     expect(options.env).toMatchObject(identity);
-    expect(options.settingSources).toEqual(['project', 'user']);
   });
 
   test('requestOptions.env overrides buildSubprocessEnv values', async () => {
@@ -2663,7 +2793,7 @@ describe('workflow node capabilities', () => {
           nodeConfig: { nodeId: 'no-sources', skills: ['disabled'], settingSources: [] },
         };
       },
-      /effective settingSources currently enables none/,
+      /effective settingSources currently enables neither/,
     ],
     [
       'every declared skill when assistant-level settingSources is empty',
@@ -2674,7 +2804,7 @@ describe('workflow node capabilities', () => {
           nodeConfig: { nodeId: 'assistant-no-sources', skills: ['assistant-disabled'] },
         };
       },
-      /effective settingSources currently enables none/,
+      /effective settingSources currently enables neither/,
     ],
   ])('rejects %s', async (_label, request, evidence) => {
     expect((await workflowFailure(request())).evidence).toMatch(evidence);
@@ -2806,7 +2936,7 @@ describe('workflow-node plugin scope', () => {
       enabledPlugins: { 'posthog@official': false, 'prp-core@prp': false },
       syncClaudeAiPlugins: false,
     });
-    expect(options.settingSources).toEqual(['project', 'user']);
+    expect(options.settingSources).toEqual(['project', 'user', 'local']);
     expect(options.strictMcpConfig).toBe(true);
   });
 
@@ -2828,7 +2958,7 @@ describe('workflow-node plugin scope', () => {
       apiKeyHelper: '',
       enabledPlugins: { 'posthog@official': false },
     });
-    expect(options.settingSources).toEqual(['project', 'user']);
+    expect(options.settingSources).toEqual(['project', 'user', 'local']);
   });
 
   test('a named plugin is the only one enabled', async () => {
@@ -3940,6 +4070,24 @@ describe('buildRequestSubprocessEnv credential input log', () => {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+  });
+
+  // The masker cannot import this list: `@archon/paths` depends on no other package.
+  test('the masker knows every credential key the contract names', () => {
+    const unknown = keys.filter(
+      key => collectCredentialValues({ [key]: 'credential-value' }).length === 0
+    );
+    // These hold a file descriptor's number or switch a backend on, never a secret.
+    expect(unknown).toEqual([
+      'CLAUDE_CODE_API_KEY_HELPER_FD',
+      'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+      'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+      'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+      'CLAUDE_CODE_USE_BEDROCK',
+      'CLAUDE_CODE_USE_FOUNDRY',
+      'CLAUDE_CODE_USE_MANTLE',
+      'CLAUDE_CODE_USE_VERTEX',
+    ]);
   });
 
   const credentialInputLogs = (): unknown[] =>

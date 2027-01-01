@@ -24,7 +24,7 @@
  *   from `@anthropic-ai/claude-agent-sdk-<platform>` optional dep). See
  *   `shouldPassNoEnvFile` for the `--no-env-file` flag.
  */
-import { buildProviderSubprocessEnv } from '@archon/provider-contract';
+import { buildProviderSubprocessEnv, createTurnMessageQueue } from '@archon/provider-contract';
 import type {
   CredentialStatus,
   ProviderCredentialInput,
@@ -36,6 +36,7 @@ import {
   query,
   type Options,
   type HookCallback,
+  type HookCallbackMatcher,
   type PostToolUseFailureHookInput,
   type PostToolUseHookInput,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -50,9 +51,11 @@ import { sessionPreview, systemPromptText, truncateToolOutput } from '@archon/pr
 import { parseClaudeConfig, resolveSettingSources } from './config';
 import { CLAUDE_CAPABILITIES } from './capabilities';
 import { buildContainerSpawn } from './container-spawn';
+import { anthropicApiKeySource } from './credential-env';
 import { checkClaudeNativeAuth, listClaudeModels } from './native-auth';
 import { resolveClaudeBinaryPath, resolveClaudeBinaryWithSource } from './binary-resolver';
 import { ClassifiedProviderError } from '../shared/failure';
+import { getProcessUid, rootRefusal } from './root-user';
 import { buildArchonMcpServer, ARCHON_TOOL_SERVER } from './native-tools';
 import { readSessionSpendBaseline } from './session-spend-reader';
 import { createLogger } from '@archon/paths';
@@ -66,12 +69,12 @@ import {
   readClaudePluginInventory,
   withPluginScopeCheck,
 } from './plugins';
-import type { SETTING_SOURCES } from '@archon/paths/skills';
+import type { SettingSource } from '@archon/paths/skills';
 import { ClaudeFirstEventTimeoutError, thrownErrorChunks } from './failure';
-import { applyNodeConfig } from './node-config';
+import { applyNodeConfig, isWorkflowNode } from './node-config';
 import { requireMcpConnections } from '../mcp/readiness';
 import { streamClaudeMessages, type ToolResultEntry } from './stream';
-import { holdTurnEndWhileSubtasksRun, OpenSubtasks } from './structured-output-hold';
+import { askWhileIdle, holdTurnEnd, OpenSubtasks, type FinishedAgent } from './turn-end-hold';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -136,7 +139,7 @@ export function buildRequestSubprocessEnv(
     for (const key of CLOUD_SELECTOR_KEYS) env[key] = '0';
     // Native settings env otherwise overwrites the delivered identity.
     env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1';
-  } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
+  } else if (anthropicApiKeySource(env) === 'CLAUDE_API_KEY') {
     env.ANTHROPIC_API_KEY = env.CLAUDE_API_KEY;
     getLog().debug('claude.api_key_mirrored');
   }
@@ -257,13 +260,6 @@ export async function* withFirstMessageTimeout<T>(
   yield* gen;
 }
 
-/**
- * Returns the current process UID, or undefined on platforms that don't support it.
- */
-export function getProcessUid(): number | undefined {
-  return typeof process.getuid === 'function' ? process.getuid() : undefined;
-}
-
 // ─── Base Options Builder ────────────────────────────────────────────────
 
 /** Bun-runnable JS extensions. `.ts`/`.tsx`/`.jsx` are excluded — the SDK has
@@ -308,13 +304,10 @@ function buildBaseClaudeOptions(
   cwd: string,
   requestOptions: SendQueryOptions | undefined,
   assistantDefaults: ReturnType<typeof parseClaudeConfig>,
-  controller: AbortController,
-  stderrLines: string[],
-  toolResultQueue: ToolResultEntry[],
-  openSubtasks: OpenSubtasks,
+  run: QueryRun,
   env: NodeJS.ProcessEnv,
   cliPath: string | undefined,
-  settingSources: (typeof SETTING_SOURCES)[number][]
+  settingSources: SettingSource[]
 ): Options {
   const isJsExecutable = shouldPassNoEnvFile(cliPath);
   getLog().debug({ cliPath: cliPath ?? null, isJsExecutable }, 'claude.subprocess_env_file_flag');
@@ -331,6 +324,9 @@ function buildBaseClaudeOptions(
       }
     : {};
 
+  const captureHooks = buildToolCaptureHooks(run.toolResultQueue);
+  const hold = requestOptions?.outputFormat !== undefined ? holdTurnEnd(run.agent) : undefined;
+
   return {
     cwd,
     // In compiled binaries, the resolver supplies an absolute executable path;
@@ -344,7 +340,7 @@ function buildBaseClaudeOptions(
     ...spawnOverride,
     env,
     model: requestOptions?.model ?? assistantDefaults.model,
-    abortController: controller,
+    abortController: run.controller,
     ...(requestOptions?.outputFormat !== undefined
       ? { outputFormat: requestOptions.outputFormat }
       : {}),
@@ -375,15 +371,15 @@ function buildBaseClaudeOptions(
     // async hooks, which Archon does not register today.
     includeHookEvents: true,
     hooks: {
-      ...buildToolCaptureHooks(toolResultQueue),
-      ...(requestOptions?.outputFormat !== undefined
-        ? { Stop: [holdTurnEndWhileSubtasksRun(openSubtasks)] }
+      ...captureHooks,
+      ...(hold
+        ? { PostToolUse: [...captureHooks.PostToolUse, ...hold.PostToolUse], Stop: hold.Stop }
         : {}),
     },
     stderr: (data: string): void => {
       const output = data.trim();
       if (!output) return;
-      stderrLines.push(output);
+      run.stderrLines.push(output);
       // One fixed level: stderr is prose, and a failed turn already carries it as evidence.
       getLog().debug({ stderr: output }, 'subprocess_stderr');
     },
@@ -396,7 +392,9 @@ function buildBaseClaudeOptions(
  * Build SDK hooks that capture tool use results into a shared queue.
  * The queue is drained during stream normalization.
  */
-function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hooks'] {
+function buildToolCaptureHooks(
+  toolResultQueue: ToolResultEntry[]
+): Record<'PostToolUse' | 'PostToolUseFailure', HookCallbackMatcher[]> {
   return {
     PostToolUse: [
       {
@@ -448,7 +446,7 @@ interface QueryRun {
   controller: AbortController;
   stderrLines: string[];
   toolResultQueue: ToolResultEntry[];
-  openSubtasks: OpenSubtasks;
+  agent: FinishedAgent;
 }
 
 /**
@@ -496,10 +494,7 @@ async function* buildQueryOptions(
     cwd,
     requestOptions,
     assistantDefaults,
-    run.controller,
-    run.stderrLines,
-    run.toolResultQueue,
-    run.openSubtasks,
+    run,
     env,
     resolvedCliPath,
     [...settingSources]
@@ -517,6 +512,7 @@ async function* buildQueryOptions(
       options,
       requestOptions.nodeConfig,
       cwd,
+      requestOptions,
       skillSearch,
       () =>
         readClaudePluginInventory(
@@ -631,18 +627,31 @@ export class ClaudeProvider implements IAgentProvider {
     request: Parameters<NonNullable<IAgentProvider['diagnose']>>[0]
   ): Promise<ProviderDiagnostics> {
     const config = parseClaudeConfig(request.assistantConfig ?? {});
-    return diagnoseBinary(
+    const { checks } = await diagnoseBinary(
       'claude-binary',
       'Claude binary',
       () => resolveClaudeBinaryWithSource(config.claudeBinaryPath),
       request.signal,
       assessClaudeCodeVersion
     );
+    const refusal = rootRefusal();
+    if (refusal === undefined) return { checks };
+    return {
+      checks: [
+        { id: 'claude-user', label: 'Claude user', status: 'fail', message: refusal },
+        ...checks,
+      ],
+    };
   }
 
   async checkCredential(
     request: Parameters<IAgentProvider['checkCredential']>[0]
   ): Promise<CredentialStatus> {
+    // `check_failed`, because preflight lets it through: the turn then refuses with the reason. A
+    // missing login would stop the run first and never name root.
+    const refusal = rootRefusal();
+    if (refusal !== undefined)
+      return { state: 'check_failed', source: 'native', evidence: refusal };
     return checkClaudeNativeAuth(request, buildRequestSubprocessEnv(request));
   }
 
@@ -651,15 +660,6 @@ export class ClaudeProvider implements IAgentProvider {
   ): Promise<ProviderModelCatalog> {
     // A delivered user credential replaces every install credential here, as in a turn.
     return listClaudeModels(request, buildRequestSubprocessEnv(request));
-  }
-
-  constructor() {
-    if (getProcessUid() === 0 && process.env.IS_SANDBOX !== '1') {
-      throw new Error(
-        'Claude Code SDK does not support bypassPermissions when running as root (UID 0). ' +
-          'Run as a non-root user, set IS_SANDBOX=1, or use the Dockerfile which creates a non-root appuser.'
-      );
-    }
   }
 
   getCapabilities(): ProviderCapabilities {
@@ -692,12 +692,22 @@ export class ClaudeProvider implements IAgentProvider {
     let resultReported = false;
     let closeInput: (() => void) | undefined;
     let preparedQuery: ReturnType<typeof query> | undefined;
-    const openSubtasks = new OpenSubtasks();
+    const providerMessages = createTurnMessageQueue();
+    const agent: FinishedAgent = {
+      subtasks: new OpenSubtasks(),
+      send: text => void providerMessages.push(text),
+    };
+    const idleQuestion =
+      requestOptions?.outputFormat === undefined && isWorkflowNode(requestOptions?.nodeConfig)
+        ? askWhileIdle(agent)
+        : undefined;
 
     try {
       if (requestOptions?.abortSignal?.aborted) {
         throw new Error('Query aborted');
       }
+      const refusal = rootRefusal();
+      if (refusal !== undefined) throw new ClassifiedProviderError('misconfigured', refusal);
       const toolResultQueue: ToolResultEntry[] = [];
       const { options, env, mcpNames, pluginScope } = yield* buildQueryOptions(
         cwd,
@@ -707,16 +717,14 @@ export class ClaudeProvider implements IAgentProvider {
           controller,
           stderrLines,
           toolResultQueue,
-          openSubtasks,
+          agent,
         }
       );
 
-      const input = createQueryInput(
-        prompt,
-        resumeSessionId,
-        controller.signal,
-        requestOptions?.turnMessages
-      );
+      const input = createQueryInput(prompt, resumeSessionId, controller.signal, [
+        providerMessages,
+        ...(requestOptions?.turnMessages ? [requestOptions.turnMessages] : []),
+      ]);
       closeInput = input.close;
       controller.signal.addEventListener('abort', closeInput, { once: true });
       const spendBaseline = await readSessionSpendBaseline(resumeSessionId, {
@@ -751,14 +759,20 @@ export class ClaudeProvider implements IAgentProvider {
       // whenever a resume was requested.
       for await (const chunk of withResumedOutcome(
         closeOpenToolCalls(
-          streamClaudeMessages(events, toolResultQueue, spendBaseline, closeInput),
+          streamClaudeMessages(
+            events,
+            toolResultQueue,
+            spendBaseline,
+            closeInput,
+            idleQuestion?.onSessionState
+          ),
           // A result can arrive while background agents still run their tools.
           { resultEndsTurn: false }
         ),
         resumedOutcome(resumeSessionId, true)
       )) {
         if (chunk.type === 'result') resultReported = true;
-        else if (chunk.type === 'subtask') openSubtasks.track(chunk);
+        else if (chunk.type === 'subtask') agent.subtasks.track(chunk);
         yield chunk;
       }
     } catch (error) {
@@ -768,9 +782,10 @@ export class ClaudeProvider implements IAgentProvider {
         stderr: stderrLines.join('\n'),
         hostCwd,
         resultReported,
-        subtasksOpen: openSubtasks.size > 0,
+        subtasksOpen: agent.subtasks.size > 0,
       });
     } finally {
+      idleQuestion?.stop();
       closeInput?.();
       preparedQuery?.close();
       if (closeInput) controller.signal.removeEventListener('abort', closeInput);

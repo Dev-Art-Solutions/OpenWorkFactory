@@ -13,10 +13,16 @@ import {
 import { getDatabaseType, getDialect, pool } from './connection';
 import type { TransactionQuery } from './resource-slots';
 import { normalizeWorkflowRun, type WorkflowRunRow } from './workflow-run-normalization';
-import { getLog } from './workflow-run-shared';
-import { WorkflowStatusReadError, readWorkflowRunStatus } from './workflow-run-status';
+import { getLog, storeFailure } from './workflow-run-shared';
+import { readWorkflowRunStatus } from './workflow-run-status';
 import { sqlInList } from './sql-in-list';
 import { isNotAUuid } from './not-a-uuid';
+
+/**
+ * Whether other Archon homes can open the database (see `IWorkflowStore.canBeShared`): a SQLite
+ * one is a file in this home.
+ */
+export const canBeShared = (): boolean => getDatabaseType() === 'postgresql';
 
 export async function getWorkflowRun(id: string): Promise<WorkflowRun | null> {
   try {
@@ -27,11 +33,8 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRun | null> {
     const row = result.rows[0];
     return row ? normalizeWorkflowRun(row) : null;
   } catch (error) {
-    if (error instanceof WorkflowStatusReadError) throw error;
     if (isNotAUuid(error)) return null;
-    const err = error as Error;
-    getLog().error({ err }, 'db.workflow_run_get_failed');
-    throw new Error(`Failed to get workflow run: ${err.message}`);
+    throw storeFailure(error, 'db.workflow_run_get_failed', 'Failed to get workflow run');
   }
 }
 
@@ -54,10 +57,13 @@ export async function getWorkflowRunsByIds(ids: readonly string[]): Promise<Work
     }
     return runs;
   } catch (error) {
-    if (error instanceof WorkflowStatusReadError) throw error;
-    const err = error as Error;
-    getLog().error({ errorName: err.name, count: unique.length }, 'db.workflow_runs_by_ids_failed');
-    throw new Error(`Failed to get workflow runs by id: ${err.message}`);
+    throw storeFailure(
+      error,
+      'db.workflow_runs_by_ids_failed',
+      'Failed to get workflow runs by id',
+      { count: unique.length },
+      { withholdError: true }
+    );
   }
 }
 
@@ -122,9 +128,12 @@ export async function getRunByIsolationEnvId(envId: string): Promise<WorkflowRun
       [envId]
     )
     .catch((error: unknown) => {
-      const err = error as Error;
-      getLog().error({ err, envId }, 'db.workflow_run_get_by_isolation_env_failed');
-      throw new Error(`Failed to look up run for isolation env ${envId}: ${err.message}`);
+      throw storeFailure(
+        error,
+        'db.workflow_run_get_by_isolation_env_failed',
+        `Failed to look up run for isolation env ${envId}`,
+        { envId }
+      );
     });
   const row = result.rows[0];
   return row ? normalizeWorkflowRun(row) : null;
@@ -158,10 +167,11 @@ export async function findWorkflowRunsByIdPrefix(
     );
     return result.rows.map(normalizeWorkflowRun);
   } catch (error) {
-    if (error instanceof WorkflowStatusReadError) throw error;
-    const err = error as Error;
-    getLog().error({ err }, 'db.workflow_run_find_by_prefix_failed');
-    throw new Error(`Failed to find workflow runs by id prefix: ${err.message}`);
+    throw storeFailure(
+      error,
+      'db.workflow_run_find_by_prefix_failed',
+      'Failed to find workflow runs by id prefix'
+    );
   }
 }
 
@@ -171,9 +181,11 @@ export async function getWorkflowRunStatus(id: string): Promise<WorkflowRunStatu
   const result = await pool
     .query<{ status: string }>('SELECT status FROM remote_agent_workflow_runs WHERE id = $1', [id])
     .catch((error: unknown) => {
-      const err = error as Error;
-      getLog().error({ err }, 'db.workflow_run_get_status_failed');
-      throw new Error(`Failed to get workflow run status: ${err.message}`);
+      throw storeFailure(
+        error,
+        'db.workflow_run_get_status_failed',
+        'Failed to get workflow run status'
+      );
     });
   const row = result.rows[0];
   if (!row) return null;
@@ -195,9 +207,11 @@ export async function getActiveWorkflowRun(
     const row = result.rows[0];
     return row ? normalizeWorkflowRun(row) : null;
   } catch (error) {
-    const err = error as Error;
-    getLog().error({ err }, 'db.workflow_run_get_active_failed');
-    throw new Error(`Failed to get active workflow run: ${err.message}`);
+    throw storeFailure(
+      error,
+      'db.workflow_run_get_active_failed',
+      'Failed to get active workflow run'
+    );
   }
 }
 
@@ -226,6 +240,35 @@ export async function getPausedWorkflowRun(
     getLog().error({ err, conversationId }, 'db.workflow_run_get_paused_failed');
     return null;
   }
+}
+
+/**
+ * `FROM` text that joins to the tables before it the rows of `table`, as `alias`, that `where`
+ * matches, looked up again for each row before them, so the read costs what those rows cost and not
+ * what the table does. SQLite never reorders a CROSS JOIN, and takes `index` by name. PostgreSQL
+ * reorders one, and misjudges how few rows these reads start from, so `OFFSET 0` keeps the lookup
+ * a subquery of its own.
+ */
+export function seekEach(table: string, alias: string, where: string, index?: string): string {
+  return getDatabaseType() === 'sqlite'
+    ? `CROSS JOIN ${table} ${alias}${index === undefined ? '' : getDialect().indexedBy(index)} ON ${where}`
+    : `CROSS JOIN LATERAL (SELECT * FROM ${table} ${alias} WHERE ${where} OFFSET 0) ${alias}`;
+}
+
+/**
+ * The runs a scoped read decides on, as `FROM` text that reads them as `r`: those `candidates`
+ * select as `scoped_id`. The candidates come first (`seekEach`): given `r.id IN (...)` beside an OR
+ * of statuses, SQLite's planner chose the status index past a handful of ids and read the history.
+ */
+export function scopedRuns(candidates: readonly string[]): string {
+  return `(${candidates.join(' UNION ')}) scoped
+     ${seekEach('remote_agent_workflow_runs', 'r', 'r.id = scoped.scoped_id')}`;
+}
+
+/** The runs `ids` name, as a candidate of `scopedRuns`. `ids` names at least one. */
+export function runsById(params: unknown[], ids: readonly string[]): string {
+  return `SELECT id AS scoped_id FROM remote_agent_workflow_runs
+            WHERE id IN (${sqlInList(params, ids)})`;
 }
 
 /**
@@ -284,10 +327,12 @@ export async function findChildRuns(parentRunId: string): Promise<WorkflowRun[]>
     );
     return result.rows.map(row => normalizeWorkflowRun(row));
   } catch (error) {
-    if (error instanceof WorkflowStatusReadError) throw error;
-    const err = error as Error;
-    getLog().error({ err, parentRunId }, 'db.workflow_run_find_children_failed');
-    throw new Error(`Failed to find child workflow runs: ${err.message}`);
+    throw storeFailure(
+      error,
+      'db.workflow_run_find_children_failed',
+      'Failed to find child workflow runs',
+      { parentRunId }
+    );
   }
 }
 

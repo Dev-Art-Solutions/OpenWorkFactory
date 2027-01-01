@@ -9,9 +9,13 @@ import { access, stat, writeFile } from 'fs/promises';
 import { join } from 'path';
 
 import {
+  CheckoutNotMovedError,
+  commitOf,
   execFileAsync,
   ConfiguredBaseBranchNotFoundError,
+  fetchBaseBranch,
   chooseRemote,
+  getCurrentBranchStrict,
   getGitCheckoutIdentity,
   mkdirAsync,
   recordUntrackedCopies,
@@ -21,10 +25,14 @@ import {
   toWorktreePath,
 } from '@archon/git';
 import type { BranchName, RepoPath } from '@archon/git';
-import { isInsideArchonWorkspaces } from '@archon/paths';
+import { managedCheckoutPath } from '@archon/paths/archon-paths';
 import { canonicalPath } from '@archon/paths/canonical-path';
-import { validateWorktreeConfig } from '../../worktree-config';
-import { IsolationFailure, MissingProjectDirectoryError } from '../../errors';
+import { settingsBase, validateWorktreeConfig, type SettingsBase } from '../../worktree-config';
+import {
+  IsolationFailure,
+  MissingLocalBaseError,
+  MissingProjectDirectoryError,
+} from '../../errors';
 import { copyWorktreeFiles } from '../../worktree-copy';
 import { assertLinkFilesSupported, linkWorktreeFiles } from '../../worktree-link';
 import type {
@@ -37,7 +45,6 @@ import type {
 import { isPRIsolationRequest } from '../../types';
 import { findExisting } from './adopt';
 import {
-  commitOf,
   createFromExistingBranch,
   createFromPR,
   createNewBranch,
@@ -47,6 +54,7 @@ import {
 } from './branches';
 import { worktreeBaseFor, worktreePathFor } from './location';
 import { releaseSetupLock, rollBackOnFailure } from './setup-lock';
+import { copyWarning, linkWarning, localWorkWarnings } from './setup-warnings';
 import {
   CREATION_MARKER,
   getForkReviewBranch,
@@ -216,15 +224,26 @@ async function createWorktree(
   // isolation-environment row tracking it, and the next run on the same branch
   // adopts it as ready (#3448).
   const existingBranch = request.workflowType === 'task' && request.taskBranch?.kind === 'existing';
-  await rollBackOnFailure(repoPath, worktreePath, setupLockReason, async () => {
-    await finishWorktreeSetup(request, repoPath, worktreePath, worktreeConfig, setupExecutor);
-    if (existingBranch) return;
+  const warnings = await rollBackOnFailure(repoPath, worktreePath, setupLockReason, async () => {
+    const setupWarnings = await finishWorktreeSetup(
+      request,
+      repoPath,
+      worktreePath,
+      worktreeConfig,
+      setupExecutor
+    );
+    if (existingBranch) return setupWarnings;
     const identity = await getGitCheckoutIdentity(worktreePath);
     await writeFile(join(identity.gitDir, CREATION_MARKER), creationId, { flag: 'wx' });
+    return setupWarnings;
   });
 
+  // First: `workflow status` shows only a run's latest notice, and this one can wait.
+  if (!existingBranch && isManagedClone(request))
+    warnings.unshift(...(await localWorkWarnings(repoPath)));
+  // Last, for the same reason: this one needs action.
   const lockWarning = await releaseSetupLock(repoPath, worktreePath);
-  const warnings = lockWarning ? [lockWarning] : [];
+  if (lockWarning) warnings.push(lockWarning);
   if (existingBranch) {
     return {
       kind: 'adopted',
@@ -347,7 +366,8 @@ function adoptedExistingBranch(
 }
 
 /**
- * Turn a freshly added worktree into a checkout a run can start from.
+ * Turn a freshly added worktree into a checkout a run can start from. Returns a warning
+ * for each configured file it goes without.
  */
 async function finishWorktreeSetup(
   request: IsolationRequest,
@@ -355,7 +375,7 @@ async function finishWorktreeSetup(
   worktreePath: string,
   worktreeConfig: WorktreeCreateConfig | null,
   setupExecutor?: WorktreeSetupExecutor
-): Promise<void> {
+): Promise<string[]> {
   // Initialize submodules unless explicitly opted out. The check is free
   // when `.gitmodules` is absent (access-based short-circuit), so repos
   // without submodules pay nothing. Default-on matches git's own intent
@@ -364,11 +384,19 @@ async function finishWorktreeSetup(
     await initSubmodules(worktreePath, request.remoteEnv);
   }
 
-  const copied = await copyConfiguredFiles(repoPath, worktreePath, worktreeConfig?.copyFiles ?? []);
+  const { copied, warnings: copyWarnings } = await copyConfiguredFiles(
+    repoPath,
+    worktreePath,
+    worktreeConfig?.copyFiles ?? []
+  );
   // Before postCreate, so a setup command that edits a copy leaves it counted as work.
   await recordUntrackedCopies(toWorktreePath(worktreePath), repoPath, copied);
   // Before postCreate, so a setup command (a cache warm-up) writes into the shared path.
-  await linkConfiguredFiles(repoPath, worktreePath, worktreeConfig?.linkFiles ?? []);
+  const linkWarnings = await linkConfiguredFiles(
+    repoPath,
+    worktreePath,
+    worktreeConfig?.linkFiles ?? []
+  );
 
   if (worktreeConfig?.postCreate?.length && setupExecutor) {
     await setupExecutor({
@@ -384,6 +412,7 @@ async function finishWorktreeSetup(
   // setup lock is still held: no adopter can start git work in the checkout
   // and contend with the refresh for the index lock.
   await refreshIndex(worktreePath);
+  return [...copyWarnings, ...linkWarnings];
 }
 
 /**
@@ -437,7 +466,7 @@ export async function resolveWorktreeBase(
  * the definitions read (`resolveWorktreeBase`) gets it as `baseOverride`, like an operator's
  * `--base`, a trigger file's base or a restart's recorded one, and cannot tell which it is.
  */
-export type BaseBranchSource = 'start' | 'worktree_config' | 'project';
+export type BaseBranchSource = 'start' | SettingsBase['source'];
 
 /** A base branch a worktree is cut from, and the setting that named it. */
 interface PreferredBase {
@@ -447,8 +476,7 @@ interface PreferredBase {
 
 /**
  * Base precedence: an item's landing branch (`landing`) or a per-dispatch --base override
- * (`baseOverride`) wins, then explicit
- * repo config, then the registered codebase's default branch (`baseBranch`). Undefined
+ * (`baseOverride`) wins, then what the project's settings name (`settingsBase`). Undefined
  * means auto-detect: the remote's default branch, or with no remote the current branch.
  */
 function preferredBase(
@@ -457,10 +485,7 @@ function preferredBase(
 ): PreferredBase | undefined {
   const given = inputs.landing ?? inputs.baseOverride;
   if (given) return { branch: given, source: 'start' };
-  if (worktreeConfig?.baseBranch)
-    return { branch: worktreeConfig.baseBranch, source: 'worktree_config' };
-  if (inputs.baseBranch) return { branch: inputs.baseBranch, source: 'project' };
-  return undefined;
+  return settingsBase(worktreeConfig?.baseBranch, inputs.baseBranch);
 }
 
 /**
@@ -473,7 +498,7 @@ export function baseBranchFix(
 ): string {
   switch (source) {
     case 'start':
-      return "It is the base this start was given: the one its start named, its item's landing branch, its trigger file's base, or for a restart the base its run started from. Create the branch, or start again with a base that exists (on the CLI: `--base <branch>` on `archon workflow run`, or `archon landing record` for an item's landing branch).";
+      return "It is the base this start was given: the one its start named, its item's landing branch, its trigger file's base, or for a restart the base its run started from. Create the branch, or start again with a base that exists (on the CLI: `--base <branch>` on `archon workflow run`, or `archon landing record` for an item's landing branch). A trigger file names it in binding.launch.isolation.baseOverride.";
     case 'worktree_config':
       return 'It is worktree.baseBranch in .archon/config.yaml: create the branch, or change or remove that setting.';
     case 'project':
@@ -551,27 +576,16 @@ async function resolveRemote(
 async function resolveLocalBase(repoPath: RepoPath, preferred?: PreferredBase): Promise<string> {
   if (preferred) {
     if (!(await commitOf(repoPath, `refs/heads/${preferred.branch}`))) {
-      throw new IsolationFailure(
-        'configured_branch_missing',
-        `Base branch '${preferred.branch}' does not exist in ${repoPath}, which has no git remote. ${baseBranchFix(preferred.source)}`
+      throw new MissingLocalBaseError(
+        `Base branch '${preferred.branch}' does not exist in ${repoPath}, which has no git remote`,
+        preferred.source,
+        baseBranchFix(preferred.source)
       );
     }
     return preferred.branch;
   }
 
-  let current: string;
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', repoPath, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
-      { timeout: 10000 }
-    );
-    current = stdout.trim();
-  } catch (error) {
-    // Exit 1 is git's answer for a detached HEAD; anything else is a real failure.
-    if (!(error instanceof Error && 'code' in error && error.code === 1)) throw error;
-    current = '';
-  }
+  const current = await getCurrentBranchStrict(repoPath);
   if (!current) {
     throw new IsolationFailure(
       'no_local_base',
@@ -607,7 +621,7 @@ async function ensureStartCommit(
   repoPath: RepoPath,
   startCommit: { commit: string; branch: BranchName },
   remote: WorktreeStart,
-  request: SyncRequest,
+  request: IsolationRequest,
   /** The setting that named the base when the definitions were read with these inputs. */
   source: BaseBranchSource | undefined
 ): Promise<string> {
@@ -628,6 +642,11 @@ async function ensureStartCommit(
   );
 }
 
+/** Whether the worktree is cut from the clone Archon made for the project. */
+function isManagedClone({ project, canonicalRepoPath }: IsolationRequest): boolean {
+  return managedCheckoutPath({ ...project, default_cwd: canonicalRepoPath }) !== null;
+}
+
 /**
  * Fetch the base branch before creating a new worktree, so new work starts from the
  * latest code on the base branch. The worktree is cut from `<remote>/<branch>`.
@@ -638,35 +657,34 @@ async function ensureStartCommit(
  *   fallback to default.
  * - If `base` is omitted: Auto-detects the default branch via git.
  *
- * All sync failures are fatal — creating a worktree from an unknown
- * start-point risks branching from the wrong commit.
+ * A failed fetch is fatal: an unknown start-point risks branching from the wrong commit.
+ * A clone git refuses to fast-forward is not, since the cut does not read it.
  */
-type SyncRequest = Pick<IsolationRequest, 'landing' | 'remoteEnv'>;
-
 async function syncWorkspaceBeforeCreate(
   repoPath: RepoPath,
   base: { branch: string; source: BaseBranchSource | undefined } | undefined,
   remote: string,
-  { landing, remoteEnv }: SyncRequest
+  request: IsolationRequest
 ): Promise<string> {
   try {
     getLog().debug(
       { repoPath, branch: base?.branch ?? 'auto-detect', remote },
       'workspace_sync_starting'
     );
-    // Only hard-reset for Archon-managed clones when creating isolated worktrees. A
-    // locally registered repository is the operator's checkout: it is only fetched,
-    // never moved, since the cut reads the remote-tracking ref anyway. An item's landing
-    // branch is only fetched too (see `landing` on the request).
-    const reset = isInsideArchonWorkspaces(repoPath) && landing === undefined;
-    const { branch } = await syncWorkspace(repoPath, base ? toBranchName(base.branch) : undefined, {
-      mode: reset ? 'reset' : 'fetch-only',
-      remote,
-      env: remoteEnv,
-    });
+    // A clone Archon manages follows its base while it holds no work of its own. A repository
+    // registered by path is the operator's checkout: it is only fetched, never moved.
+    const named = base ? toBranchName(base.branch) : undefined;
+    const options = { remote, env: request.remoteEnv };
+    const branch = isManagedClone(request)
+      ? (await syncWorkspace(repoPath, named, options)).branch
+      : await fetchBaseBranch(repoPath, named, options);
     getLog().debug({ repoPath, branch, remote }, 'workspace_synced');
     return branch;
   } catch (error) {
+    if (error instanceof CheckoutNotMovedError) {
+      getLog().warn({ err: error, repoPath, remote }, 'workspace_checkout_not_moved');
+      return error.branch;
+    }
     // The named branch is proven absent: the fix is the setting that named it.
     if (error instanceof ConfiguredBaseBranchNotFoundError)
       throw new ConfiguredBaseBranchNotFoundError(
@@ -685,9 +703,10 @@ async function syncWorkspaceBeforeCreate(
 
 /**
  * Copy the files the operator listed under `worktree.copyFiles`, returning the
- * destinations copied. A copy of a file the repository does not ignore shows as
- * untracked; the caller records it so merged cleanup does not count it as work while
- * it stays unchanged (`recordUntrackedCopies` in `@archon/git`).
+ * destinations copied and a warning for each copy that failed or was refused. A copy of
+ * a file the repository does not ignore shows as untracked; the caller records it so
+ * merged cleanup does not count it as work while it stays unchanged
+ * (`recordUntrackedCopies` in `@archon/git`).
  *
  * `.archon` used to be copied unconditionally, because it was the only way a
  * workflow's own commands and scripts could be seen from inside the worktree it
@@ -705,49 +724,31 @@ async function copyConfiguredFiles(
   canonicalRepoPath: string,
   worktreePath: string,
   configuredFiles: string[]
-): Promise<string[]> {
+): Promise<{ copied: string[]; warnings: string[] }> {
   // Only what the operator explicitly configured. Set deduplicates a repeated entry.
   const copyFiles = [...new Set(configuredFiles)];
-  if (copyFiles.length === 0) return [];
+  if (copyFiles.length === 0) return { copied: [], warnings: [] };
 
-  // Copy files - errors are handled inside copyWorktreeFiles, but wrap in
-  // try/catch for defense against unexpected errors
-  try {
-    const copied = await copyWorktreeFiles(canonicalRepoPath, worktreePath, copyFiles);
-    if (copied.length > 0) {
-      getLog().debug({ worktreePath, copiedCount: copied.length }, 'worktree_files_copied');
-    }
-
-    // Log summary if some files were configured but not all were copied
-    const attemptedCount = copyFiles.length;
-    const copiedCount = copied.length;
-    if (copiedCount < attemptedCount) {
-      getLog().warn({ worktreePath, copiedCount, attemptedCount }, 'worktree_file_copy_partial');
-    }
-    return copied.map(entry => entry.destination);
-  } catch (error) {
-    // Should not happen as copyWorktreeFiles handles errors internally,
-    // but guard against unexpected errors
-    getLog().error({ err: error, worktreePath }, 'worktree_file_copy_failed');
-    return [];
+  const { copied, problems } = await copyWorktreeFiles(canonicalRepoPath, worktreePath, copyFiles);
+  if (copied.length > 0) {
+    getLog().debug({ worktreePath, copiedCount: copied.length }, 'worktree_files_copied');
   }
+  return {
+    copied: copied.map(entry => entry.destination),
+    warnings: problems.map(problem => copyWarning(problem, configuredFiles)),
+  };
 }
 
-/** Link `worktree.linkFiles`; `linkWorktreeFiles` logs each entry it could not link. */
+/** Link `worktree.linkFiles`, returning a warning for each entry that could not be linked. */
 async function linkConfiguredFiles(
   canonicalRepoPath: string,
   worktreePath: string,
   configuredFiles: string[]
-): Promise<void> {
+): Promise<string[]> {
   const linkFiles = [...new Set(configuredFiles)];
-  if (linkFiles.length === 0) return;
-  const linked = await linkWorktreeFiles(canonicalRepoPath, worktreePath, linkFiles);
-  if (linked.length < linkFiles.length) {
-    getLog().warn(
-      { worktreePath, linkedCount: linked.length, attemptedCount: linkFiles.length },
-      'worktree_file_link_partial'
-    );
-  }
+  if (linkFiles.length === 0) return [];
+  const problems = await linkWorktreeFiles(canonicalRepoPath, worktreePath, linkFiles);
+  return problems.map(problem => linkWarning(problem, configuredFiles));
 }
 
 /**

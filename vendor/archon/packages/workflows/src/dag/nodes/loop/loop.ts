@@ -1,17 +1,14 @@
 import { isWorkflowExecutionInterruption } from '../../../execution-interruption';
 import { exhaustLoop } from '../../loop-completion';
+import { readLoopCheckpoint } from '../../loop-checkpoint';
 import { requireProvider } from '@archon/provider-contract';
 import type { NodeExecutionResult } from '../../../node-record-serialization';
 import type { NodeExecutionRecord } from '../../../schemas/node-execution';
-import { NodeEventWriteError, recordNodeState } from '../../../node-event-write';
+import { NodeEventWriteError, recordNodeState, recordedNodeError } from '../../../node-event-write';
 import type { SendQueryOptions, ProviderCapabilities } from '@archon/provider-contract';
 import type { LoopNode, EffortLevel } from '../../../schemas';
 import { createAttemptEventSequence } from '../../../provider-events';
-import {
-  COMPILED_LOOP_COMMAND,
-  resolveIncludeOutputAliases,
-  type LoopWithCompiledCommand,
-} from '../../../compiled-command';
+import { readCompiledLoopCommand, resolveIncludeOutputAliases } from '../../../compiled-command';
 import { safeSendMessage } from '../../../platform-messages';
 import { type TierName } from '../../../model-validation';
 import { getLog } from '../../log';
@@ -28,6 +25,8 @@ import {
   failLoopNode,
   loopSpend,
   preserveInterruptedLoopUsage,
+  restoreCheckpoint,
+  suspendLoop,
   type LoopRun,
   type LoopState,
 } from './loop-state';
@@ -40,6 +39,8 @@ import { completeLoop, runLoopIteration } from './iteration';
  * Key behaviors:
  * - Returns NodeExecutionResult (not void) — DAG executor owns workflow lifecycle
  * - Receives upstream node outputs for $nodeId.output substitution
+ * - An operator's pause stops it between two rounds; a resume goes on with the next one. A
+ *   resume after a failure or a crash starts at round one
  * - Does not write current_step_index (DAG tracks per-node completion)
  */
 export async function executeLoopNode(
@@ -67,7 +68,9 @@ export async function executeLoopNode(
     tier: resolvedTier,
     effort: resolvedEffort,
   };
+  const checkpoint = await readLoopCheckpoint(ctx, stepName);
   const state = initialLoopState(beginExecution(ctx, node, binding));
+  if (checkpoint !== undefined) restoreCheckpoint(state, checkpoint, workflowProvider);
 
   // Resolve AI client — fail fast with descriptive error
   let aiClient: ReturnType<typeof deps.getAgentProvider>;
@@ -124,12 +127,16 @@ export async function executeLoopNode(
     checkpointSession,
     activity: { at: 0 },
   };
-  for (let i = 1; i <= node.loop.max_iterations; i++) {
+  const startIteration = checkpoint?.nextIteration ?? 1;
+  for (let i = startIteration; i <= node.loop.max_iterations; i++) {
+    // Asked between rounds only, so a resumed loop always makes progress.
+    if (i > startIteration && (await ctx.operatorPause?.stopsHere()))
+      return suspendLoop(run, state, i);
     const result = await runSettledLoopIteration(run, state, i);
     if (result !== undefined) return result;
   }
 
-  return endAtIterationLimit(run, state);
+  return endAtIterationLimit(run, state, startIteration);
 }
 
 function initialLoopState(execution: NodeExecutionRecord): LoopState {
@@ -184,7 +191,7 @@ async function resolveCommandPromptTemplate(
   stepName: string,
   state: LoopState
 ): Promise<string | NodeExecutionResult> {
-  const compiled = (node.loop as LoopNode['loop'] & LoopWithCompiledCommand)[COMPILED_LOOP_COMMAND];
+  const compiled = readCompiledLoopCommand(node);
   const failConfig = (message: string): Promise<NodeExecutionResult> =>
     failLoopNode(ctx, node.id, state, message, {
       failureKind: 'config',
@@ -222,9 +229,13 @@ async function resolveCommandPromptTemplate(
 }
 
 /** A loop that ran out of iterations unmet: it fails, or completes under `on_exhausted: complete`. */
-async function endAtIterationLimit(run: LoopRun, state: LoopState): Promise<NodeExecutionResult> {
+async function endAtIterationLimit(
+  run: LoopRun,
+  state: LoopState,
+  startIteration: number
+): Promise<NodeExecutionResult> {
   const verdict = await exhaustLoop(run.ctx, run.node, {
-    startIteration: 1,
+    startIteration,
     iterationLimit: run.node.loop.max_iterations,
   });
   if (verdict.kind === 'complete') {
@@ -264,7 +275,7 @@ async function runSettledLoopIteration(
     await safeSendMessage(
       ctx.platform,
       ctx.conversationId,
-      `Loop node '${node.id}' failed: ${message}`,
+      `Loop node '${node.id}' failed: ${recordedNodeError(failed)}`,
       run.msgContext
     );
     return failed;

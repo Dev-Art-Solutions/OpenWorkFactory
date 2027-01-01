@@ -28,6 +28,7 @@ import {
   jsonError,
   openApiRouteRegistrar,
 } from './api-route-kit';
+import { whoMayUse } from './route-access';
 import { routeWriters } from '../services/route-writers';
 import { toApiMessage } from './api-serializers';
 import {
@@ -36,6 +37,7 @@ import {
   conversationIdParamsSchema,
   dispatchResponseSchema,
   listMessagesQuerySchema,
+  type MessageAttachments,
   messageListResponseSchema,
   sendMessageBodySchema,
   sendMessageMultipartSchema,
@@ -66,6 +68,7 @@ const listMessagesRoute = createRoute({
 const sendMessageRoute = createRoute({
   method: 'post',
   path: '/api/conversations/{id}/message',
+  ...whoMayUse('conversationAccess'),
   tags: ['Conversations'],
   summary: 'Send a message (JSON or multipart with file uploads)',
   description:
@@ -97,6 +100,7 @@ const sendMessageRoute = createRoute({
 const cancelConversationRoute = createRoute({
   method: 'post',
   path: '/api/conversations/{id}/cancel',
+  ...whoMayUse('conversationAccess'),
   tags: ['Conversations'],
   summary: 'Stop the in-flight chat reply',
   description:
@@ -395,9 +399,15 @@ async function persistUserMessage(
 ): Promise<Response | undefined> {
   // Omit path from persisted metadata — the on-disk file is ephemeral and will be
   // deleted after the AI processes it; storing stale paths would confuse future readers.
-  const meta =
+  const meta: MessageAttachments | undefined =
     savedFiles.length > 0
-      ? { files: savedFiles.map(f => ({ name: f.name, mimeType: f.mimeType, size: f.size })) }
+      ? {
+          files: savedFiles.map((f): MessageAttachments['files'][number] => ({
+            name: f.name,
+            mimeType: f.mimeType,
+            size: f.size,
+          })),
+        }
       : undefined;
   try {
     await routeWriters.addMessage(conv.id, 'user', message, meta, userId);

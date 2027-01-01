@@ -1,28 +1,27 @@
-import { useState, type ReactElement } from 'react';
+import { type ReactElement } from 'react';
 import * as skill from '../skills';
 import type {
   AliasRowForm,
   ConfigResponse,
-  ProviderInfo,
-  ProviderKeyList,
   SettingsScope,
   UpdateAliasesBody,
   UserAiPrefProblem,
   UserAiPrefs,
 } from '../skills';
-import { useEntity } from '../store/cache';
-import { K } from '../store/keys';
 import { providerOptionHint } from '../lib/agent-status';
 import { effortOptionsForAgent, normalizeEffortForAgent } from '../lib/model-options';
 import { changedEntries, useSettingsSave } from '../lib/use-settings-save';
+import { useModelSettings } from '../lib/use-model-settings';
 import { useStoredForm } from '../lib/use-stored-form';
+import { AdminOnlyNote } from './AdminOnlyNote';
 import { DroppedEntriesNotice } from './DroppedEntriesNotice';
 import { UnusablePrefsNotice } from './UnusablePrefsNotice';
 import { SettingsSection } from './SettingsSection';
-import { UserScopeSlot, userScopeStatus } from './ScopeToggle';
+import { UserScopeSlot } from './ScopeToggle';
 import {
   INPUT_CLASS,
   SELECT_CLASS,
+  SaveBar,
   SelectShell,
   UninstalledProviderOption,
 } from './SettingsFormPrimitives';
@@ -40,34 +39,26 @@ function storedAliases(
 
 /**
  * Editor for `@custom` model aliases in two scopes: "This install" writes
- * PATCH /api/config/aliases → ~/.archon/config.yaml (ungated), "Just me"
- * writes the caller's per-user prefs row via PATCH /api/auth/me/ai-prefs/aliases.
+ * PATCH /api/config/aliases → ~/.archon/config.yaml (read-only unless the
+ * caller may administer), "Just me" writes the caller's per-user prefs row via
+ * PATCH /api/auth/me/ai-prefs/aliases.
  * The "Just me" scope follows ModelTiersPanel: hidden on a 401, reported on
  * any other prefs read failure. Removing a row (or renaming) sends a
  * `null` for the old name — the routes apply a per-key merge.
  */
 export function AliasesPanel(): ReactElement {
-  const { data: config, error: configError } = useEntity(K.config, skill.getConfig);
-  const { data: providers, error: providersError } = useEntity<ProviderInfo[]>(
-    K.providers,
-    skill.listProviders
-  );
-  const { data: userPrefs, error: userPrefsError } = useEntity<UserAiPrefs>(
-    K.userAiPrefs,
-    skill.getUserAiPrefs
-  );
-  // Agent credential matrix for readiness hints in the provider dropdowns.
-  // Shares the AgentsPanel cache key (one fetch); a 401/error means no hints.
-  const { data: keyData } = useEntity<ProviderKeyList>(
-    K.providerConnections,
-    skill.listProviderKeys
-  );
-
-  const userScope = userScopeStatus(userPrefsError);
-  const [selectedScope, setScope] = useState<SettingsScope>('install');
-  // Without per-user prefs the editor is install-only, so it never labels
-  // install values as "Just me".
-  const scope: SettingsScope = userScope.kind === 'available' ? selectedScope : 'install';
+  const {
+    config,
+    providers,
+    userPrefs,
+    keyData,
+    loadError,
+    userScope,
+    scope,
+    setScope,
+    readOnly,
+    note,
+  } = useModelSettings();
 
   const stored = storedAliases(scope, config, userPrefs);
   const { form: rows, setForm: setRows, dirty, reset } = useStoredForm(stored, scope);
@@ -77,7 +68,6 @@ export function AliasesPanel(): ReactElement {
     reset
   );
 
-  const loadError = configError ?? providersError;
   if (loadError !== undefined) {
     return (
       <SettingsSection title="Model Aliases">
@@ -156,12 +146,13 @@ export function AliasesPanel(): ReactElement {
         onRemove={onRemove}
       />
 
+      <AdminOnlyNote note={note} />
       {rows.length === 0 ? (
         <p className="mb-3 font-mono text-console-11 text-text-tertiary">
           No aliases yet{scope === 'user' ? ' (just you)' : ''}.
         </p>
       ) : (
-        <div className="flex flex-col gap-2.75">
+        <fieldset disabled={readOnly} className="flex min-w-0 flex-col gap-2.75">
           {rows.map((row, i) => (
             <div
               // Index key is intentional: rows are positional edit buffers and
@@ -221,45 +212,36 @@ export function AliasesPanel(): ReactElement {
                   ariaLabel: 'Effort',
                 }}
               />
-              <button
-                type="button"
-                onClick={() => {
-                  removeRow(i);
-                }}
-                aria-label={`Remove alias ${row.name}`}
-                className="shrink-0 rounded border border-border px-2.5 py-1.5 text-console-11 text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary"
-              >
-                Remove
-              </button>
+              {readOnly ? null : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeRow(i);
+                  }}
+                  aria-label={`Remove alias ${row.name}`}
+                  className="shrink-0 rounded border border-border px-2.5 py-1.5 text-console-11 text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary"
+                >
+                  Remove
+                </button>
+              )}
             </div>
           ))}
-        </div>
+        </fieldset>
       )}
 
       {scope === 'user' ? <DroppedEntriesNotice column="aliases" dropped={dropped} /> : null}
 
-      <div className="mt-4.5 flex items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={addRow}
-          className="rounded-lg border border-border px-3 py-1.5 font-mono text-console-12 font-semibold text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary"
-        >
-          + Add alias
-        </button>
-        <div className="flex items-center gap-3">
-          {saveError !== null ? (
-            <span className="font-mono text-console-11 text-error">{saveError}</span>
-          ) : null}
+      {readOnly ? null : (
+        <SaveBar dirty={dirty} saving={saving} error={saveError} onSave={onSave}>
           <button
             type="button"
-            onClick={onSave}
-            disabled={!dirty || saving}
-            className="brand-bar rounded-lg px-4.5 py-2.5 text-console-13 font-bold text-white shadow-[0_8px_22px_-10px_color-mix(in_oklch,var(--brand-magenta),transparent_20%)] transition-all hover:-translate-y-px hover:brightness-110 disabled:translate-y-0 disabled:opacity-40 disabled:shadow-none"
+            onClick={addRow}
+            className="rounded-lg border border-border px-3 py-1.5 font-mono text-console-12 font-semibold text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary"
           >
-            {saving ? 'Saving…' : 'Save changes'}
+            + Add alias
           </button>
-        </div>
-      </div>
+        </SaveBar>
+      )}
     </SettingsSection>
   );
 }

@@ -20,7 +20,7 @@ import { attentionConformance } from './attention-operations.conformance';
 import { attentionFeedConformance } from './attention-feed.conformance';
 import { attentionClaimConformance } from './attention-claim-operations.conformance';
 import { eventWaitConformance } from './event-wait-operations.conformance';
-import { triggerConformance } from './trigger-operations.conformance';
+import { startConformance } from './start-operations.conformance';
 import { capacityConformance } from './capacity-operations.conformance';
 import { eventConformance } from './event-operations.conformance';
 import { trackerConformance } from './tracker-operations.conformance';
@@ -31,7 +31,7 @@ import { itemConfigConformance } from './item-config-operations.conformance';
 import { itemConformance } from './item-operations.conformance';
 import { conformanceSubject, itemOrderConformance } from './item-order.conformance';
 import { itemRecordConformance } from './item-record-operations.conformance';
-import { holdConformance } from './hold-operations.conformance';
+import { conformancePullRequest, holdConformance } from './hold-operations.conformance';
 import { credentialConformance } from './credential-operations.conformance';
 import { itemEndConformance } from './item-end-operations.conformance';
 import { itemListConformance } from './item-list-operations.conformance';
@@ -54,10 +54,15 @@ import { runOperationsConformance } from './run-operations.conformance';
 import { runResumeConformance } from './run-resume.conformance';
 import { runRestartConformance } from './run-restart.conformance';
 import { runStartConformance } from './run-start.conformance';
+import { runGetConformance } from './run-get.conformance';
+import { runListConformance } from './run-list.conformance';
+import { runListEndedConformance } from './run-list-ended.conformance';
 import { runCleanupConformance } from './run-cleanup.conformance';
 import { runEndTurnConformance } from './end-turn.conformance';
+import { runEndProcessesConformance } from './run-end-processes.conformance';
 import { nodeSessionConformance } from './node-session-operations.conformance';
 import { whoamiConformance } from './whoami-operation.conformance';
+import { workflowValidateConformance } from './workflow-validate-operation.conformance';
 
 /** What a surface answered: the operation's result, or its refusal. */
 export type SurfaceOutcome = { ok: true; result: unknown } | { ok: false; refusal: Refusal };
@@ -123,13 +128,18 @@ const FIXTURES: readonly ((host: ConformanceHost) => void)[] = [
   attentionClaimConformance,
   eventWaitConformance,
   projectConformance,
-  triggerConformance,
+  workflowValidateConformance,
+  startConformance,
   runOperationsConformance,
   runResumeConformance,
   runRestartConformance,
   runStartConformance,
+  runGetConformance,
+  runListConformance,
+  runListEndedConformance,
   runCleanupConformance,
   runEndTurnConformance,
+  runEndProcessesConformance,
   nodeSessionConformance,
   capacityConformance,
   eventConformance,
@@ -272,7 +282,8 @@ export function runOperatorConformance(
       const { createWorkflowDeps, createWorkflowStore } = await import(
         '../workflows/store-adapter'
       );
-      const { triggerRetryDeps } = await import('./trigger-retry');
+      const { startRetryDeps } = await import('./start-retry');
+      const { handOffRetryDeps } = await import('./hand-off-retry');
       const { createCodebase, moveCodebase, renameCodebase } = await import('../db/codebases');
       const { deleteProject } = await import('./project-delete');
       const namedCredentials = await import('../db/named-credentials');
@@ -281,6 +292,7 @@ export function runOperatorConformance(
         '../workflows/resource-start-host'
       );
       const { runRestartDeps } = await import('./run-restart-operation');
+      const { runReader } = await import('../workflows/run-read');
       const { runStartDeps } = await import('./run-start-operation');
       const operatorTokens = await import('../db/operator-tokens');
       const oauthGrants = await import('../db/oauth-grants');
@@ -295,6 +307,7 @@ export function runOperatorConformance(
       const deps: OperatorDeps = {
         queue: operatorAttentionQueue(store, records.isolation, hostWaking),
         operations: createSqlWorkflowOperations(store, records),
+        turnGithub: createWorkflowDeps(),
         userOf: records.users.getUserById,
         projects: {
           codebases: records.codebases,
@@ -303,8 +316,17 @@ export function runOperatorConformance(
           deleteProject,
         },
         // No surface starts what a retry writes here; its host's drain would.
-        ...triggerRetryDeps({ deps: { ...createWorkflowDeps(), store }, records }),
+        ...startRetryDeps({ deps: { ...createWorkflowDeps(), store }, records }, {}),
+        ...handOffRetryDeps({ deps: { ...createWorkflowDeps(), store }, records }),
         runTargets: { store, codebases: records.codebases },
+        workflowCheck: {
+          codebases: records.codebases,
+          users: records.users,
+          getUserAiPrefs: createWorkflowDeps().getUserAiPrefs,
+          discoverForgePlugins: async () => {
+            throw new Error('No fixture checks a pack that needs a forge operation.');
+          },
+        },
         endTurns: { store },
         // Conversations are private here, so a surface that signs a user in shows who may
         // reach which; the operator reaches every one whatever this says.
@@ -368,9 +390,8 @@ export function runOperatorConformance(
           await store.resumeWorkflowRun(run.id);
           return { ok: true };
         },
-        // Nothing continues the signalled run here; the result says a wake pass will.
-        continueSignaledWait: async (_ref, runId) => ({ runId, kind: 'scheduled' }),
         hostWaking,
+        drainsHost: hostId => hostId === CONFORMANCE_HOST_ID,
         // A real drain of one host; an admitted start is left pending, as nothing executes it.
         drainQueuedStarts: async () => {
           await drainResourceStartHost({
@@ -381,9 +402,11 @@ export function runOperatorConformance(
           return { hostIds: [CONFORMANCE_HOST_ID], refusedStarts: [], failures: [] };
         },
         capacity: { store },
-        events: { bundled: {}, codebases: records.codebases },
+        events: { bundled: {}, codebases: records.codebases, store },
+        runReads: runReader({ store, ...records }),
+        runLists: { store },
         runCleanup: { store },
-        triggerRepairs: { store },
+        startRepairs: { store },
         itemConfig: { store },
         items: { store },
         itemEnds: { store },
@@ -391,7 +414,12 @@ export function runOperatorConformance(
         itemRecords: { store },
         landings: { store },
         links: { store },
-        holds: { store, codebases: records.codebases },
+        // No fixture depends on a forge: its pull requests stand as their URL says.
+        holds: {
+          store,
+          codebases: records.codebases,
+          readPullRequest: async url => conformancePullRequest(url),
+        },
         credentials: { store: namedCredentials, codebases: records.codebases },
         install: {
           engineVersion: 'conformance',

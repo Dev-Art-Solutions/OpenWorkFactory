@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '@archon/paths';
 import {
+  CREDENTIAL_UNRESOLVED,
+  discoveryError,
   publicError,
   type ProjectCodebase,
   type ProjectForgeAccess,
 } from '@archon/adapters/project-forge-access';
 import type { ForgeError } from '@archon/forge/operations';
 import type { PluginDiscovery } from '@archon/forge/discovery';
-import { readRefusalRemedy, repoCredentialSource } from '@archon/forge/dispatch';
-import { ForgeConfigError } from '@archon/forge/host-plugins';
+import { repoCredentialSource, unsupportedOpRemedy } from '@archon/forge/dispatch';
 import type { ProjectForge } from '../routes/schemas/forge.schemas';
 
 export interface ProjectForgeDeps extends ProjectForgeAccess {
@@ -45,10 +46,7 @@ async function readProjectForge(
     discovery = await deps.discover();
   } catch (error) {
     log.warn({ err: error, codebaseId: codebase.id }, 'project_forge.discovery_failed');
-    // A config refusal names the file, key and reason, never a value; other causes stay in the log.
-    const message =
-      error instanceof ForgeConfigError ? error.message : 'forge plugin discovery failed';
-    return unresolved({ kind: 'process_failed', message });
+    return unresolved(discoveryError(error));
   }
   const resolved = (
     await deps.dispatch({ operationId: randomUUID(), op: 'resolve', remote }, { discovery })
@@ -95,34 +93,23 @@ async function readProjectForge(
     credentialEnv = await deps.credentialEnv(codebase, userId, source);
   } catch (error) {
     log.warn({ err: error, codebaseId: codebase.id }, 'project_forge.credential_failed');
-    // No plugin remedy: the plugin's is about its own token, and this credential is Archon's
-    // to resolve. The cause may name an account or an installation, so it stays in the log.
-    return failed({
-      kind: 'no_credential',
-      message:
-        'Archon could not resolve the forge credential for this project. The server log has the cause.',
-    });
+    return failed(CREDENTIAL_UNRESOLVED);
   }
-  const overview = (
-    await deps.dispatch(
-      {
-        operationId: randomUUID(),
-        op: 'repo.overview',
-        repo: forge.repo,
-        since: new Date(deps.now().getTime() - SINCE_MS).toISOString(),
-      },
-      // The credential environment is the project's resolved run environment, so a GitHub
-      // App refresh goes through the shim a run of this project uses, not the server's `gh`.
-      { discovery, credentialEnv, appRefreshInCredentialEnv: true }
-    )
-  ).response;
+  const { response: overview, remedy } = await deps.dispatch(
+    {
+      operationId: randomUUID(),
+      op: 'repo.overview',
+      repo: forge.repo,
+      since: new Date(deps.now().getTime() - SINCE_MS).toISOString(),
+    },
+    // The credential environment is the project's resolved run environment, so a GitHub
+    // App refresh goes through the shim a run of this project uses, not the server's `gh`.
+    { discovery, credentialEnv, appRefreshInCredentialEnv: true }
+  );
   if (!overview.ok) {
-    const { kind } = overview.error;
     return failed(
       overview.error,
-      kind === 'unsupported_op' || kind === 'no_credential'
-        ? readRefusalRemedy(kind, forge.repo, discovery)
-        : undefined
+      overview.error.kind === 'unsupported_op' ? unsupportedOpRemedy(source.plugin) : remedy
     );
   }
   if (overview.result.op !== 'repo.overview')

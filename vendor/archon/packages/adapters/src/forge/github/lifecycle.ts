@@ -10,13 +10,14 @@
  */
 
 import type { ForgeMutationRequest, ForgeResponse } from '@archon/forge/operations';
-import { GitHubError, githubErrorDetail, type Fetch, type Sleep } from './api';
+import { GitHubError, type Fetch } from '@archon/core/github-auth/github-client';
+import { githubErrorDetail, type Sleep } from './api';
 import { handleGithubChecksRerun } from './checks-rerun';
 import { refused, unknown, unreadable, type Submit } from './mutation-outcome';
 import {
   closePullRequest,
   createPullRequest,
-  editPullRequestBody,
+  editPullRequest,
   setDraftState,
 } from './pull-requests';
 import { mergePullRequest } from './merge';
@@ -69,8 +70,8 @@ export async function handleGithubMutation(
         return await mergePullRequest(request, fetchImpl, token, submit, sleep);
       case 'pr.create':
         return await createPullRequest(request, fetchImpl, token, submit);
-      case 'pr.edit-body':
-        return await editPullRequestBody(request, fetchImpl, token, submit);
+      case 'pr.edit':
+        return await editPullRequest(request, fetchImpl, token, submit, sleep);
       case 'pr.ready':
       case 'pr.draft':
         return await setDraftState(request, fetchImpl, token, submit, sleep);

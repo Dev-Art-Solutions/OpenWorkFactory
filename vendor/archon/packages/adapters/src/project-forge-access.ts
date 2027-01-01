@@ -12,10 +12,10 @@ import {
   type ForgeDispatchResult,
   type RepoCredentialSource,
 } from '@archon/forge/dispatch';
-import { hostForgeDiscovery } from '@archon/forge/host-plugins';
+import { ForgeConfigError, hostForgeDiscovery } from '@archon/forge/host-plugins';
 import { GITHUB_COM_HOST, parseGitHubHost } from '@archon/git';
 import {
-  resolveUserGithubIdentityEnv,
+  resolveUserGithubIdentity,
   resolveWorkflowGithubEnvironment,
   type WorkflowGithubDeps,
 } from '@archon/workflows/run-credential-env';
@@ -37,7 +37,7 @@ export interface ProjectForgeAccess {
     > & {
       discovery: PluginDiscovery;
     }
-  ) => Promise<Pick<ForgeDispatchResult, 'response'>>;
+  ) => Promise<Pick<ForgeDispatchResult, 'response' | 'plugin' | 'remedy'>>;
   /** The environment the forge credential is read from for this project and user. */
   credentialEnv: (
     codebase: ProjectCodebase,
@@ -46,6 +46,13 @@ export interface ProjectForgeAccess {
     source: RepoCredentialSource
   ) => Promise<NodeJS.ProcessEnv>;
 }
+
+/** `ProjectForgeAccess['credentialEnv']`, for a caller that may hold only the codebase's id. */
+export type ProjectCredentialEnv = (
+  codebase: ProjectCodebase | string,
+  userId: string | undefined,
+  source: RepoCredentialSource
+) => Promise<NodeJS.ProcessEnv>;
 
 /**
  * The forge as every host reaches it, through `hostForgeDiscovery`. The project's
@@ -88,13 +95,14 @@ export function hostForgeAccess(
 export function projectCredentialEnv(
   deps: () => WorkflowGithubDeps,
   env: NodeJS.ProcessEnv = process.env
-): ProjectForgeAccess['credentialEnv'] {
+): ProjectCredentialEnv {
   return async (codebase, userId, source) => {
     if (source.plugin.metadata.forge !== 'github') return env;
     const host = deps();
-    // The user's token, '' for the scrub, or undefined when no per-user identity applies.
-    const token = (await resolveUserGithubIdentityEnv(host, userId)).GH_TOKEN;
-    if (token !== undefined) {
+    const identity = await resolveUserGithubIdentity(host, userId);
+    if (identity.kind !== 'none') {
+      // The user's token, or '' for the scrub.
+      const token = identity.env.GH_TOKEN;
       const githubCom =
         parseGitHubHost(`https://${source.repository}`)?.host === GITHUB_COM_HOST.host;
       return Object.fromEntries(source.names.map(name => [name, githubCom ? token : '']));
@@ -125,3 +133,24 @@ export function publicError({ kind, message, exitCode }: ForgeError): {
     message: exitCode === undefined ? message : 'The forge plugin could not be run.',
   };
 }
+
+/**
+ * A failed plugin search, as a caller of the read may see it. A config refusal names the file,
+ * key and reason, never a value; any other cause is left out.
+ */
+export function discoveryError(error: unknown): ForgeError {
+  const message =
+    error instanceof ForgeConfigError ? error.message : 'forge plugin discovery failed';
+  return { kind: 'process_failed', message };
+}
+
+/**
+ * A project credential that did not resolve (`credentialEnv` threw). It names no plugin remedy:
+ * the plugin's is about its own token, and this credential is Archon's to resolve. The cause may
+ * name an account or an installation, so it stays in the caller's log.
+ */
+export const CREDENTIAL_UNRESOLVED: ForgeError = {
+  kind: 'no_credential',
+  message:
+    "Archon could not resolve the forge credential for this project. Archon's log has the cause.",
+};

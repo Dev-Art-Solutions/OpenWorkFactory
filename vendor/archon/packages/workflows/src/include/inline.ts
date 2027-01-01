@@ -4,7 +4,7 @@ import type { JsonValue } from '../output-ref';
 import { validateDagStructure } from '../loader/dag-structure';
 import { sessionInputNames } from '../workflow-inputs';
 import {
-  COMPOSED_NODE,
+  attachComposedMeta,
   readComposedMeta,
   cloneNodeWithEngineMetadata,
   attachForwardedFanOutWith,
@@ -12,7 +12,6 @@ import {
   type ComposedBlockBoundary,
   type ComposedNodeMeta,
   type IncludeCommandContent,
-  type NodeWithComposedMeta,
 } from '../compiled-command';
 import { materializeBlockCommandPrompts } from './command-prompts';
 import { IncludeExpansionError } from './expansion-error';
@@ -56,20 +55,17 @@ function isSamePack(left: PackIdentity, right: PackIdentity): boolean {
  * cumulative: each outer include prepends its own entry without replacing the inner ones.
  */
 function markComposedNode(node: DagNode, patch: ComposedNodeMeta): void {
-  const target = node as DagNode & NodeWithComposedMeta;
-  const existing = target[COMPOSED_NODE];
+  const existing = readComposedMeta(node);
   if (existing === undefined) {
-    target[COMPOSED_NODE] = {
+    attachComposedMeta(node, {
       ...patch,
       includes: [...patch.includes],
-      ...(patch.boundaries !== undefined ? { boundaries: cloneBoundaries(patch.boundaries) } : {}),
-    };
+      boundaries: cloneBoundaries(patch.boundaries),
+    });
   } else {
     if (patch.blockSessionStart === true) existing.blockSessionStart = true;
     existing.includes = [...patch.includes, ...existing.includes];
-    if (patch.boundaries !== undefined) {
-      existing.boundaries = [...cloneBoundaries(patch.boundaries), ...(existing.boundaries ?? [])];
-    }
+    existing.boundaries = [...cloneBoundaries(patch.boundaries), ...existing.boundaries];
   }
   narrowForwarded(node, existing, patch.forwarded);
   // A loop_group body node was authored in the same file and reads the same inputs, so
@@ -121,7 +117,7 @@ function bodyComposedMeta(patch: ComposedNodeMeta, body: DagNode): ComposedNodeM
     ...(patch.pack !== undefined ? { pack: patch.pack } : {}),
     ...(patch.inputs !== undefined ? { inputs: patch.inputs } : {}),
     ...(patch.forwarded !== undefined ? { forwarded: patch.forwarded } : {}),
-    ...(patch.boundaries !== undefined ? { boundaries: patch.boundaries.map(bodyBoundary) } : {}),
+    boundaries: patch.boundaries.map(bodyBoundary),
   };
 }
 
@@ -149,7 +145,6 @@ interface InlineScope {
   rename: (id: string) => string;
   parentDeps: string[];
   entryTriggerRules: ComposedBlockBoundary['entryTriggerRules'];
-  hasActivationBoundary: boolean;
   resolvedInputs: Record<string, JsonValue>;
   resumeInputs: ReadonlyMap<string, string>;
   /** Names in `resolvedInputs` forwarded implicitly from the includer's `$INPUTS`. */
@@ -169,13 +164,15 @@ function inlineInclude(
   namedScripts: ReadonlyMap<string, ExecInputSource>,
   includeId: string,
   includes: readonly string[],
-  includerPack: PackIdentity
+  includerPack: PackIdentity,
+  admittedRun: boolean | undefined
 ): ExpandedInclude {
   // Prove the child's lexical boundary before its nodes share the parent's flat id/output
   // maps. Discovery already parsed each file independently; this repeat is intentional so
   // direct/programmatic callers of the pure expander cannot bypass the same invariant.
   const childStructureError = validateDagStructure(child.nodes, {
     sessionInputs: sessionInputNames(child.inputs),
+    admittedRun,
   });
   if (childStructureError !== null) {
     throw new IncludeExpansionError(
@@ -357,7 +354,6 @@ function inlineScope(
     rename: id => (childTopLevelIds.has(id) ? prefix + id : id),
     parentDeps,
     entryTriggerRules: [firstEntryTriggerRule, ...remainingEntryTriggerRules],
-    hasActivationBoundary: parentDeps.length > 0 || includeNode.when !== undefined,
     resolvedInputs: valueInputs,
     resumeInputs,
     forwarded,
@@ -454,7 +450,7 @@ function composedMeta(scope: InlineScope, cn: DagNode, wasEntry: boolean): Compo
     ...(Object.keys(resolvedInputs).length > 0 ? { inputs: { ...resolvedInputs } } : {}),
     ...(scope.forwarded.length > 0 ? { forwarded: [...scope.forwarded] } : {}),
     ...(scope.sessionColdIds.has(cn.id) ? { blockSessionStart: true as const } : {}),
-    ...(scope.hasActivationBoundary ? { boundaries: [blockBoundary(scope, cn, wasEntry)] } : {}),
+    boundaries: [blockBoundary(scope, cn, wasEntry)],
   };
 }
 
@@ -545,6 +541,8 @@ export function instantiateResolvedInclude(
     includes?: readonly string[];
     /** The pack of the workflow that authored the include, undefined outside a pack. */
     includerPack?: PackIdentity;
+    /** See `ParseContext.admittedRun`. */
+    admittedRun?: boolean;
   } = {}
 ): ExpandedInclude {
   return inlineInclude(
@@ -554,7 +552,8 @@ export function instantiateResolvedInclude(
     options.namedScripts ?? new Map(),
     options.includeId ?? boundaryIdComponent(includeNode.id),
     options.includes ?? [includeNode.id],
-    options.includerPack
+    options.includerPack,
+    options.admittedRun
   );
 }
 

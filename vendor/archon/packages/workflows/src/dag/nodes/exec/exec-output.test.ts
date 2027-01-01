@@ -29,7 +29,7 @@ import { executeDagWorkflow } from '../../../dag-executor';
 import { getWorkflowEventEmitter, type WorkflowEmitterEvent } from '../../../event-emitter';
 import type { DagNode, WorkflowDefinition } from '../../../schemas';
 import { dagNodeSchema } from '../../../schemas';
-import { runWithRunRepository } from '../../../workflow-variables';
+import { runWithRunScope } from '../../../workflow-variables';
 import type { IWorkflowStore, PersistedNodeOutput } from '../../../store';
 
 describe('executeDagWorkflow -- exec timeout outcomes', () => {
@@ -117,8 +117,9 @@ describe('executeDagWorkflow -- exec timeout outcomes', () => {
         cause: { kind: 'timeout' },
         type: kind,
       });
+      // First, and whole, so a failure here says why the consumer did not complete.
+      expect(events.filter(event => event.event_type === 'node_failed')).toEqual([]);
       expect(completed?.data?.node_output).toBe('fallback');
-      expect(events.some(event => event.event_type === 'node_failed')).toBe(false);
       expect(emitted).toContainEqual(
         expect.objectContaining({
           type: 'node_skipped',
@@ -501,7 +502,7 @@ describe('subprocess credential redaction', () => {
 
     try {
       // The executor enters a container run with the unavailable marker.
-      await runWithRunRepository('', () =>
+      await runWithRunScope({ adoptedRunDir: undefined, repository: '', startCommit: null }, () =>
         executeDagWorkflow(
           dagOptions({
             deps: createMockDeps(store),
@@ -1489,7 +1490,7 @@ describe('exec result contracts (#2453)', () => {
   });
 });
 
-// Both kinds run, fail and complete through one runner (exec-run.ts). Fed the same
+// Both kinds run, fail and complete through one path (exec-attempt.ts, exec-run.ts). Fed the same
 // subprocess result, a bash node and a script node must write the same record.
 describe('bash and script nodes record one subprocess result the same way', () => {
   let testDir: string;
@@ -1594,4 +1595,27 @@ describe('bash and script nodes record one subprocess result the same way', () =
       runSpy.mockRestore();
     }
   });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['bash', 'sh', 'kill -9 $$'],
+    ['script', 'bun', "process.kill(process.pid, 'SIGKILL')"],
+  ] as const)(
+    'a killed %s node records the signal in its error',
+    async (_kind, runtime, script) => {
+      const store = createMockStore();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          workflow: { name: 'exec-killed', nodes: [{ id: 'run', kind: 'exec', runtime, script }] },
+          workflowRun: makeWorkflowRun(`exec-killed-${runtime}`),
+        })
+      );
+      const failed = store.createWorkflowEvent.mock.calls
+        .map(([event]) => event as { event_type: string; data?: Record<string, unknown> })
+        .find(event => event.event_type === 'node_failed')?.data;
+      expect(failed?.error).toContain("node 'run' failed [signal SIGKILL] running ");
+      expect(failed?.failure_kind).toBe('exec_failed');
+    }
+  );
 });

@@ -17,7 +17,7 @@ import type { WebhookSourcePluginHost } from '@archon/core/workflows/source-plug
 import type { QueuedStartDrain } from '@archon/core/operations/queued-start-drain';
 import type { OperatorDeps } from '@archon/core/operations/operator-operations';
 import { getAuth, getMcpOAuth, getSignupMode, isArchonOwnedAuthPath } from './auth';
-import { getConnInfo } from 'hono/bun';
+import { getConnInfo } from '@hono/bun';
 import type { Context } from 'hono';
 import { withClientAddress } from './auth/client-address';
 import {
@@ -26,8 +26,10 @@ import {
   isOAuthProviderPath,
   MCP_OAUTH_OFF_HINTS,
   type McpOAuth,
+  oauthClientEndpoint,
   withoutWithheldMetadata,
 } from './auth/mcp-oauth';
+import { withLoggedRefusal } from './auth/mcp-oauth-refusals';
 import { apiError } from './routes/api-route-kit';
 import type { PlatformAdapters } from './platform-adapters';
 import { operatorRoutes } from './services/operator-routes';
@@ -126,11 +128,15 @@ export function mountWebAuth(app: OpenAPIHono): void {
   const oauth = getMcpOAuth();
   app.on(['POST', 'GET'], '/api/auth/*', async (c, next) => {
     if (isArchonOwnedAuthPath(c.req.path)) return next();
-    const response = await webAuth.handler(forBetterAuth(c, oauth));
-    // A refused registration, the only limited path, answers in OAuth's error shape.
-    return oauth.kind === 'on' && isOAuthProviderPath(c.req.path)
-      ? asOAuthRateLimit(response)
-      : response;
+    const request = forBetterAuth(c, oauth);
+    if (oauth.kind === 'off') return webAuth.handler(request);
+    const answer = async (asked: Request): Promise<Response> => {
+      const response = await webAuth.handler(asked);
+      // A refused registration, the only limited provider path, answers in OAuth's error shape.
+      return isOAuthProviderPath(c.req.path) ? asOAuthRateLimit(response) : response;
+    };
+    const endpoint = oauthClientEndpoint(c.req.path);
+    return endpoint ? withLoggedRefusal(endpoint, request, answer) : answer(request);
   });
   getLog().info('web_auth.handler_registered');
   // Safe-default signal: web auth is on but no allowlist + no open-signup flag

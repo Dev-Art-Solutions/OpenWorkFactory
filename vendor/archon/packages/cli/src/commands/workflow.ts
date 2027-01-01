@@ -8,16 +8,10 @@ import type { CliCommandHost } from '../utils/command-host';
 import { isDurableWorkflowEventType, type WorkflowEventType } from '@archon/workflows/store';
 import { resolveRunIdArg } from './workflow-shared';
 
-export {
-  WORKFLOW_ITEMS_USAGE,
-  WORKFLOW_NOTICE_USAGE,
-  WORKFLOW_RESULT_USAGE,
-} from './workflow-command-usage';
-
 // Each subcommand loads its own module on first call. A static re-export would make
 // every `archon workflow` invocation load every command's graph, workflow discovery
 // and the loader included; scripts/check-cli-import-boundary.ts holds that line.
-type RunOwnedModule = typeof import('./workflow-run-owned');
+type DryRunModule = typeof import('./workflow-dry-run');
 type GetModule = typeof import('./workflow-get');
 type QueryModule = typeof import('./workflow-query');
 type ItemRunsModule = typeof import('./workflow-item-runs');
@@ -29,19 +23,19 @@ type OperatorOperationsModule = typeof import('./operator-operations');
 type ControlModule = typeof import('./workflow-control');
 
 export async function workflowDryRunCommand(
-  ...args: Parameters<RunOwnedModule['workflowDryRunCommand']>
-): ReturnType<RunOwnedModule['workflowDryRunCommand']> {
-  return (await import('./workflow-run-owned')).workflowDryRunCommand(...args);
+  ...args: Parameters<DryRunModule['workflowDryRunCommand']>
+): ReturnType<DryRunModule['workflowDryRunCommand']> {
+  return (await import('./workflow-dry-run')).workflowDryRunCommand(...args);
 }
 export async function workflowTryCommand(
   ...args: Parameters<OperatorOperationsModule['workflowTryCommand']>
 ): ReturnType<OperatorOperationsModule['workflowTryCommand']> {
   return (await import('./operator-operations')).workflowTryCommand(...args);
 }
-export async function workflowGetCommand(
-  ...args: Parameters<GetModule['workflowGetCommand']>
-): ReturnType<GetModule['workflowGetCommand']> {
-  return (await import('./workflow-get')).workflowGetCommand(...args);
+export async function writeRunEvents(
+  ...args: Parameters<GetModule['writeRunEvents']>
+): ReturnType<GetModule['writeRunEvents']> {
+  return (await import('./workflow-get')).writeRunEvents(...args);
 }
 export async function workflowLogsCommand(
   ...args: Parameters<QueryModule['workflowLogsCommand']>

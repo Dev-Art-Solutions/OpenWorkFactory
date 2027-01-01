@@ -5,6 +5,7 @@ import {
   forgeResponseSchema,
   pluginIdentitySchema,
   pluginMetadataSchema,
+  textMaskedSchema,
 } from './operations';
 
 export const cliForgeMetadataRequestSchema = z.object({
@@ -46,14 +47,18 @@ const cliForgeCheckSchema = z.object({
 
 const [success, failure] = forgeResponseSchema.options;
 const credential = { credentialSource: z.string().min(1).optional() };
+// A write's text held a secret, which `[REDACTED]` replaced before the plugin got the request.
+// Also on a failure: the forge may hold the masked text of a write that did not verify.
+const masked = { textMasked: textMaskedSchema.optional() };
 
 /**
  * What the host recorded on the run's item for a `pr.merge` from a run on an item: on the
  * success response for an applied merge, and on the refusal of a pull request the forge
  * reports already merged. `no_merge_time`: the forge reported no merge time, so nothing
  * was recorded. `already_recorded`: the item already had its merge and landing, or a merge
- * of another change, so nothing was written. `write_failed`: the store refused the write,
- * and the command exits 2 with the reason on stderr. The merge itself happened either way.
+ * of another change, and kept them; its current pull request still reads as merged once its own
+ * merge is reported. `write_failed`: the store refused the write, and the command exits 2 with
+ * the reason on stderr. The merge itself happened either way.
  * Absent for every other operation and outcome, and for a run on no item.
  */
 export const cliForgeItemRecordSchema = z.discriminatedUnion('recorded', [
@@ -70,6 +75,7 @@ export type CliForgeItemRecord = z.infer<typeof cliForgeItemRecordSchema>;
 export const cliForgeResponseSchema = z.discriminatedUnion('ok', [
   success.extend({
     ...credential,
+    ...masked,
     itemRecord: cliForgeItemRecordSchema.optional(),
     // For an applied body write: whether the forge stored the requested body or rewrote it.
     // `bodyDigest` in the result is always the stored body's.
@@ -82,10 +88,12 @@ export const cliForgeResponseSchema = z.discriminatedUnion('ok', [
   }),
   failure.extend({
     ...credential,
+    ...masked,
     itemRecord: cliForgeItemRecordSchema.optional(),
-    // `forge check` only: the named capabilities the plugin does not advertise, and the
-    // operator's next step, from the plugin when it states one.
+    // `forge check` only: the named capabilities the plugin does not advertise.
     unsupported: z.array(z.string().min(1)).optional(),
+    // The operator's next step for a refused `forge check` or an operation refused as
+    // `no_credential`, from the plugin when it states one.
     remedy: z.string().min(1).optional(),
   }),
 ]);

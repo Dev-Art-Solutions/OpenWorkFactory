@@ -6,20 +6,24 @@
  *
  * It also holds the results of the cards' run actions (`useRunActions`). When an action with a
  * result to show closes its card, the result is shown above the list, until it is dismissed or
- * the page is left. A successful abandon has none.
+ * the page is left. An abandon has one only when it left something behind.
+ *
+ * A run answered in this tab that something else must continue is not listed any more, so what
+ * continues it is shown above the list too, until the run moves on.
  */
 import type { ReactElement } from 'react';
-import { Link } from 'react-router';
-import { useKeptResults, type KeptResult } from '../lib/action-results';
-import { shortRunId } from '../lib/format';
-import { displayItemKey, inItemFilter } from '../lib/item-key';
+import { runCard, useKeptResults } from '../lib/action-results';
+import { type AnsweredRun, isHeldAtAnswer, useAnsweredRuns } from '../lib/answered-runs';
+import { inItemFilter } from '../lib/item-key';
 import { waitingCount } from '../lib/pending-input';
-import { runDetailPath, type RunsAttention } from '../primitives/run';
-import { invalidate } from '../store/cache';
-import { K } from '../store/keys';
+import type { RunsAttention } from '../primitives/run';
+import * as skill from '../skills';
+import { invalidate, useEntity } from '../store/cache';
+import { ALL_SCOPE, K } from '../store/keys';
+import { AnsweredRunList } from './AnsweredRunNotice';
+import { ClosedCardResults } from './ClosedCardResults';
 import { EmptyState } from './EmptyState';
 import { listedCardKeys, PendingInputList, type PendingInputListProps } from './PendingInputList';
-import { ActionFeedback } from './RunActionButtons';
 
 /** The page's status: the read's error, else that it is being read, else how many wait. */
 export function waitingStatus(
@@ -51,11 +55,40 @@ function LoadingRows(): ReactElement {
 
 const NONE_LISTED: ReadonlySet<string> = new Set();
 
+/** The runs of the page's scope answered in this tab that still wait for something to continue them. */
+function useHeldAnswers(
+  projectId: string | undefined,
+  stuck: RunsAttention['stuck']
+): readonly AnsweredRun[] {
+  const answered = useAnsweredRuns().filter(
+    ({ run }) =>
+      (projectId === undefined || run.projectId === projectId) &&
+      // Its stuck card says why nothing moves it and what does.
+      !stuck.some(({ runId }) => runId === run.id)
+  );
+  const { data, error } = useEntity(
+    K.activeRuns(projectId ?? ALL_SCOPE),
+    () => skill.listActiveRuns(projectId),
+    { enabled: answered.length > 0 }
+  );
+  // When the runs cannot be read, every answer shows: a notice that outlasts its run costs less
+  // than a run that stands still unsaid.
+  if (data === undefined) return error === undefined ? [] : answered;
+  return answered.flatMap(entry => {
+    const run = data.runs.find(({ id }) => id === entry.run.id);
+    if (run === undefined || !isHeldAtAnswer(run, entry.occurrence)) return [];
+    // The run as listed names the project and its item, which the run page's read lacks. A
+    // sub-run's row names no item, so it keeps the one it was listed under when it was answered.
+    return [{ ...entry, run: { ...run, itemKey: run.itemKey ?? entry.run.itemKey } }];
+  });
+}
+
 export function NeedsYouBody({
   attention,
   error,
   emptyTitle,
   itemFilter = [],
+  projectId,
   ...list
 }: {
   attention: RunsAttention | undefined;
@@ -63,9 +96,14 @@ export function NeedsYouBody({
   emptyTitle: string;
   /** The items `attention` was narrowed to (`waitingOn`), none for all of them. */
   itemFilter?: readonly string[];
+  /** The project `attention` was read for, none for the whole install. */
+  projectId?: string;
 } & Omit<PendingInputListProps, 'waiting' | 'keep'>): ReactElement | null {
   const listed = attention === undefined ? NONE_LISTED : listedCardKeys(attention);
   const { closed, keep, dismiss } = useKeptResults(listed, attention?.askedAt);
+  const held = useHeldAnswers(projectId, attention?.stuck ?? []).filter(({ run }) =>
+    inItemFilter(runCard(run), itemFilter)
+  );
   const incomplete = error !== undefined || (attention?.degraded.length ?? 0) > 0;
   if (attention === undefined && !incomplete) return <LoadingRows />;
   const empty =
@@ -75,68 +113,19 @@ export function NeedsYouBody({
   const results = closed.filter(({ card }) => inItemFilter(card, itemFilter));
   return (
     <>
-      <ClosedCardResults results={results} showProject={list.showProject} onDismiss={dismiss} />
+      {/* `-top-4` takes up the scroll area's `pt-4`, where cards would show above it. */}
+      <ClosedCardResults
+        results={results}
+        showProject={list.showProject}
+        onDismiss={dismiss}
+        className="sticky -top-4"
+      />
+      <AnsweredRunList answered={held} showProject={list.showProject} />
       {/* An empty list is the answer only when everything was read. */}
-      {empty && !incomplete ? <EmptyState title={emptyTitle} /> : null}
+      {empty && !incomplete && held.length === 0 ? <EmptyState title={emptyTitle} /> : null}
       {incomplete ? <IncompleteRead error={error} unread={attention?.degraded ?? []} /> : null}
       {empty ? null : <PendingInputList waiting={attention} keep={keep} {...list} />}
     </>
-  );
-}
-
-/**
- * What was done on cards that have since closed. It sticks to the top of the page's scroll area,
- * because the card may have been far down the list; `-top-4` takes up that area's `pt-4`, where
- * cards would show above it.
- */
-function ClosedCardResults({
-  results,
-  showProject,
-  onDismiss,
-}: {
-  results: readonly KeptResult[];
-  showProject: boolean;
-  onDismiss: (cardKey: string) => void;
-}): ReactElement | null {
-  if (results.length === 0) return null;
-  return (
-    <ul className="sticky -top-4 z-10 flex max-h-[40%] shrink-0 flex-col gap-2 overflow-y-auto rounded border border-border-bright bg-surface-elevated px-4 py-3">
-      {results.map(({ card, run, result }) => (
-        <li
-          key={card.key}
-          data-action-result={card.key}
-          className="flex flex-wrap items-center gap-x-3 gap-y-1"
-        >
-          <span className="text-sm font-medium text-text-primary">{run.workflow}</span>
-          <Link
-            className="font-mono text-console-11 text-text-tertiary underline"
-            to={runDetailPath({ id: run.id, projectId: null })}
-          >
-            {shortRunId(run.id)}
-          </Link>
-          {card.item === undefined ? null : (
-            <span className="font-mono text-sm text-text-primary">
-              {displayItemKey(card.item.key)}
-            </span>
-          )}
-          {showProject && card.projectName !== null ? (
-            <span className="truncate text-console-11 text-text-secondary">
-              · {card.projectName}
-            </span>
-          ) : null}
-          <ActionFeedback {...result} />
-          <button
-            type="button"
-            onClick={() => {
-              onDismiss(card.key);
-            }}
-            className="ml-auto rounded border border-border px-2 py-0.5 text-console-11 text-text-tertiary hover:border-border-bright hover:bg-surface-hover hover:text-text-primary"
-          >
-            Dismiss
-          </button>
-        </li>
-      ))}
-    </ul>
   );
 }
 
@@ -162,7 +151,7 @@ function IncompleteRead({
       </p>
       <button
         type="button"
-        onClick={() => invalidate(K.runsAttention)}
+        onClick={() => invalidate(K.attention)}
         className="rounded border border-border px-3 py-1 text-console-12 hover:bg-surface-hover"
       >
         Try again

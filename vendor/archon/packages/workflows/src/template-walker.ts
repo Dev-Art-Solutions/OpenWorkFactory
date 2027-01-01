@@ -25,21 +25,14 @@ import {
   isWorkflowNode,
 } from './schemas';
 import {
-  COMPILED_LOOP_COMMAND,
   cloneNodeWithEngineMetadata,
-  type LoopWithCompiledCommand,
+  readCompiledLoopCommand,
   readComposedBindings,
   readComposedMeta,
 } from './compiled-command';
 
 export type TemplateSurface =
-  | 'condition'
-  | 'prompt'
-  | 'shell'
-  | 'script'
-  | 'value'
-  | 'binding_from'
-  | 'binding_default';
+  'condition' | 'prompt' | 'shell' | 'script' | 'value' | 'binding_from' | 'binding_default';
 
 export type TemplateSlotName =
   | 'when'
@@ -62,6 +55,8 @@ export type TemplateSlotName =
   | 'wait.attention'
   | 'wait.options'
   | 'wait.recommendation'
+  | 'wait.artifacts'
+  | 'wait.artifacts.*'
   | 'wait.labels.*'
   | 'workflow.input'
   | 'workflow.with.*'
@@ -71,11 +66,7 @@ export type TemplateSlotName =
   | 'composed.inputs.*';
 
 export type TemplateValuePosition =
-  | 'binding'
-  | 'binding_default'
-  | 'workflow_with'
-  | 'compose_fan_out_with'
-  | 'composed_input';
+  'binding' | 'binding_default' | 'workflow_with' | 'compose_fan_out_with' | 'composed_input';
 
 interface SlotDefinition {
   surface: TemplateSurface;
@@ -109,6 +100,8 @@ export const SLOT_SPEC = {
   'wait.attention': { surface: 'prompt', outputReference: true },
   'wait.options': { surface: 'value', outputReference: true },
   'wait.recommendation': { surface: 'value', outputReference: true },
+  'wait.artifacts': { surface: 'value', outputReference: true },
+  'wait.artifacts.*': { surface: 'value', outputReference: true },
   'wait.labels.*': { surface: 'value', outputReference: true },
   'workflow.input': { surface: 'value', outputReference: true },
   'workflow.with.*': { surface: 'value', outputReference: true, valuePosition: 'workflow_with' },
@@ -310,7 +303,7 @@ function walkLoop(node: LoopNode, emit: SlotEmitter): void {
       node.loop.until_bash,
       value => (node.loop.until_bash = value)
     );
-  const compiled = (node.loop as typeof node.loop & LoopWithCompiledCommand)[COMPILED_LOOP_COMMAND];
+  const compiled = readCompiledLoopCommand(node);
   if (compiled?.prompt !== undefined)
     emit.slot(
       'loop.compiled_prompt',
@@ -367,12 +360,34 @@ function walkWait(node: WaitNode, emit: SlotEmitter): void {
       const wait = node.wait;
       if (wait.attention !== undefined) node.wait = { ...wait, recommendation: value };
     });
+  walkWaitArtifacts(node, emit);
   for (const [key, label] of Object.entries(node.wait.labels ?? {}))
     emit.slot('wait.labels.*', `wait.labels.${key}`, label, value => {
       const wait = node.wait;
       if (wait.attention !== undefined)
         node.wait = { ...wait, labels: { ...wait.labels, [key]: value } };
     });
+}
+
+function walkWaitArtifacts(node: WaitNode, emit: SlotEmitter): void {
+  const { artifacts } = node.wait;
+  if (typeof artifacts === 'string')
+    emit.slot('wait.artifacts', 'wait.artifacts', artifacts, value => {
+      const wait = node.wait;
+      if (wait.attention !== undefined) node.wait = { ...wait, artifacts: value };
+    });
+  else
+    for (const [index, { path }] of (artifacts ?? []).entries())
+      emit.slot('wait.artifacts.*', `wait.artifacts.${String(index)}.path`, path, value => {
+        const wait = node.wait;
+        if (wait.attention !== undefined && Array.isArray(wait.artifacts))
+          node.wait = {
+            ...wait,
+            artifacts: wait.artifacts.map((file, at) =>
+              at === index ? { ...file, path: value } : file
+            ),
+          };
+      });
 }
 
 function walkComposition(node: WorkflowNode | ComposeFanOutNode, emit: SlotEmitter): void {

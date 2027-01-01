@@ -5,58 +5,97 @@ import { parsePackagedResourceReference } from './packaged-workflow';
 import { resolvePackagedCommand } from './packaged-command';
 import { commandBody, type CommandResolution } from './command-result';
 import { assertCapturedFilesPresent, capturedSourceReadGuard } from './workflow-source/integrity';
-import type { WorkflowSourceRoots } from './workflow-source/roots';
+import {
+  workflowSourceConfigForRoots,
+  type LiveWorkflowSourceRoots,
+  type WorkflowSourceRoots,
+} from './workflow-source/roots';
 
 export type { CommandResolution } from './command-result';
-
-export interface CommandLookup {
-  /** The configured extra command folder of the project. */
-  commandFolder?: string;
-  /** `false` turns bundled commands off, as `defaults.loadDefaultCommands` does. */
-  loadDefaultCommands?: boolean;
-  /** A run's verified capture: a verified file that cannot be read fails the lookup. */
-  verifiedFiles?: ReadonlySet<string>;
-}
 
 /**
  * The one lookup of a command file and its body, shared by the loader, include
  * expansion, `archon validate` and the run, so they accept and refuse the same command
  * with the same words. Flat names search the project's command folders, then
  * `~/.archon/commands/`, then (for a capture taken by an older build) its frozen flat
- * defaults; the first directory holding the name decides. Callers check the name with
- * `isValidCommandName` first.
+ * defaults; the first directory holding the name decides. The configured command folder and
+ * the bundled-commands switch are the roots' own (`workflowSourceConfigForRoots`). Callers
+ * check the name with `isValidCommandName` first.
  */
 export async function resolveCommand(
   roots: WorkflowSourceRoots,
   commandName: string,
-  lookup: CommandLookup = {}
+  /** A run's verified capture: a verified file that cannot be read fails the lookup. */
+  verifiedFiles?: ReadonlySet<string>
 ): Promise<CommandResolution> {
   const packaged = parsePackagedResourceReference(commandName);
   if (packaged !== null) {
-    const command = await resolvePackagedCommand(roots, packaged, lookup);
+    const command = await resolvePackagedCommand(roots, packaged);
     // A verified captured file that vanished reads as absent; this refuses the run instead.
-    await assertCapturedFilesPresent(lookup.verifiedFiles);
+    await assertCapturedFilesPresent(verifiedFiles);
     return command;
   }
 
-  const folders = archonPaths.getCommandFolderSearchPaths(lookup.commandFolder);
-  const { project } = roots;
-  const searched: { dir: string; label: string }[] = [
-    ...(project === null
-      ? []
-      : folders.map(folder => ({ dir: join(project, folder), label: folder }))),
-    { dir: roots.globalCommands, label: '~/.archon/commands' },
-  ];
-  // Every bundled command a build ships now is packaged and resolved above. A run captured
-  // by an older build may have frozen flat bundled commands; it keeps reading those.
-  if (lookup.loadDefaultCommands !== false && roots.kind === 'captured') {
-    searched.push({ dir: roots.bundledCommands, label: 'app defaults' });
-  }
+  const searched = commandSearchPath(roots);
   for (const { dir } of searched) {
-    const command = await readCommandFromDir(dir, commandName, lookup.verifiedFiles);
+    const command = await readCommandFromDir(dir, commandName, verifiedFiles);
     if (command !== undefined) return command;
   }
   return { kind: 'not_found', tried: searched.map(({ label }) => label) };
+}
+
+/** One folder that holds flat commands. */
+interface CommandFolder {
+  dir: string;
+  /** The folder as an operator knows it, such as `.archon/commands`. */
+  label: string;
+  scope: 'project' | 'global' | 'bundled';
+}
+
+/** The folders searched for a flat command, in order; the first one holding a name decides. */
+function commandSearchPath(roots: WorkflowSourceRoots): CommandFolder[] {
+  const config = workflowSourceConfigForRoots(roots);
+  const folders = archonPaths.getCommandFolderSearchPaths(config.command_folder);
+  const { project } = roots;
+  const searched: CommandFolder[] =
+    project === null
+      ? []
+      : folders.map(folder => ({ dir: join(project, folder), label: folder, scope: 'project' }));
+  searched.push({ dir: roots.globalCommands, label: '~/.archon/commands', scope: 'global' });
+  // Every bundled command a build ships now is packaged. A run captured by an older build may
+  // have frozen flat bundled commands; it keeps reading those.
+  if (config.load_default_commands && roots.kind === 'captured') {
+    searched.push({ dir: roots.bundledCommands, label: 'app defaults', scope: 'bundled' });
+  }
+  return searched;
+}
+
+export interface CommandListing {
+  /** Each command's name and its file, under its folder's label. */
+  commands: { name: string; path: string }[];
+  /** The folder that could not be read; no folder after it was looked at. */
+  unreadable?: { folder: string; scope: CommandFolder['scope']; cause: unknown };
+}
+
+/**
+ * The flat commands `resolveCommand` finds under live roots. It stops at the first folder it
+ * cannot read, because `resolveCommand` does: a run refuses every name that only a later
+ * folder holds. A packaged command belongs to its workflow and is not listed.
+ */
+export async function listCommands(roots: LiveWorkflowSourceRoots): Promise<CommandListing> {
+  const paths = new Map<string, string>();
+  const listing = (): CommandListing['commands'] =>
+    [...paths].map(([name, path]) => ({ name, path }));
+  for (const { dir, label, scope } of commandSearchPath(roots)) {
+    try {
+      for (const { commandName, relativePath } of await archonPaths.findCommandFiles(dir)) {
+        if (!paths.has(commandName)) paths.set(commandName, join(label, relativePath));
+      }
+    } catch (cause) {
+      return { commands: listing(), unreadable: { folder: label, scope, cause } };
+    }
+  }
+  return { commands: listing() };
 }
 
 /** A command from one search directory; `undefined` when the directory lacks it. */

@@ -27,6 +27,7 @@ export class CLIAdapter implements IPlatformAdapter {
   readonly capabilities = {
     messagePersistence: 'core',
   } as const;
+  readonly projectChoice = CLI_WORKFLOW_SURFACE.projectChoice;
   private readonly recordMessage: CLIAdapterOptions['recordMessage'];
 
   constructor(options?: CLIAdapterOptions) {
@@ -67,10 +68,6 @@ export class CLIAdapter implements IPlatformAdapter {
 
   formatWorkflowCommand(command: string): string {
     return CLI_WORKFLOW_SURFACE.formatWorkflowCommand(command);
-  }
-
-  formatWorkflowChatCommand(command: string): string {
-    return CLI_WORKFLOW_SURFACE.formatWorkflowChatCommand(command);
   }
 
   async start(): Promise<void> {

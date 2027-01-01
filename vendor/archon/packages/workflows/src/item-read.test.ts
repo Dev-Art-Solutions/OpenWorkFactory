@@ -1,11 +1,12 @@
 import { stoppedQueueItem } from './queue-items-without-run';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, test } from 'bun:test';
 import { readItem, readItemOfRun, readWindowItemOfRun, type ItemReadSource } from './item-read';
 import { readRunItemId } from './item-of-run';
 import { heldRunOf } from './attention-queue';
 import { finishNodeExecution, newNodeInvocation, startNodeExecution } from './node-execution';
 import { serializeNodeStateRecord } from './node-record-serialization';
-import { aggregateUsageReports, unknownRunUsageReport } from './run-usage-report';
+import { aggregateUsageReports } from './item-usage-sum';
+import { unknownRunUsageReport } from './run-usage-report';
 import type { ResourceStartRequestInspection } from './resource-start-store';
 import type { ItemMerge } from './schemas/item-merge';
 import type { ItemEnd } from './schemas/item-end';
@@ -218,6 +219,33 @@ const links: ItemLink[] = [
   },
 ];
 
+/** The start request of a run admitted on `build`. */
+const ADMITTED: ResourceStartRequestInspection = {
+  id: 'admitted',
+  resource: 'build',
+  hostId: 'host',
+  overlap: 'queue',
+  status: 'admitted',
+  runStatus: 'pending',
+  blocker: null,
+  blockerRunStatus: null,
+  launch: {
+    version: 2,
+    run: {
+      id: 'admitted',
+      workflow_name: 'deliver',
+      codebase_id: 'codebase',
+      user_message: '',
+      metadata: {},
+    },
+    execution: {
+      cwd: '/repo',
+      conversationId: 'conversation',
+      isolation: { kind: 'in-place' },
+    },
+  },
+};
+
 const source: ItemReadSource = {
   branchOf: async () => null,
   store: {
@@ -241,6 +269,7 @@ const source: ItemReadSource = {
     getWorkflowRun: async id => runs.get(id) ?? null,
     getWorkflowRunForAttention: async id => runs.get(id) ?? null,
     getWorkflowRunsByIds: async ids => ids.flatMap(id => runs.get(id) ?? []),
+    findChildRuns: async () => [],
     getProjectIdentity: async () => null,
     getProjectByKey: async () => null,
     getItem: async id => (id === item.id ? item : null),
@@ -248,6 +277,7 @@ const source: ItemReadSource = {
     listOpenItemWaits: async () => [],
     listItemRulings: async id => (id === item.id ? rulings : []),
     getItemMerge: async id => (id === item.id ? merge : null),
+    listItemPullRequests: async () => new Map(),
     getItemLanding: async id => (id === item.id ? landing : null),
     getItemRunConfig: async () => null,
     getItemPriority: async () => null,
@@ -259,12 +289,12 @@ const source: ItemReadSource = {
     readItemStartLimits: async () => ({ limits: [], countedUnder: {} }),
     listQueuedItemStarts: async () => [],
     listHolds: async () => ({ holds: [], allows: [] }),
+    listResourceSlots: async () => [],
     holdsKeeping: async () => [],
     getRunLimit: async () => null,
     listHeldItemStarts: async () => [],
     listAllHeldItemStarts: async () => [],
     listPreparingStarts: async () => [],
-    listItemStarts: async () => [],
     getStartReceipt: async id =>
       id === SECOND_RECEIPT
         ? {
@@ -288,6 +318,53 @@ const source: ItemReadSource = {
 };
 
 describe('reading an item', () => {
+  test('a run ready to continue names the full resource it waits for, and no other run reads one', async () => {
+    const waiting = run('waiting', {
+      status: 'paused',
+      metadata: {
+        wait: {
+          owner: 'node',
+          nodeId: 'pause',
+          kind: 'time',
+          waitingSince: '2026-11-01T09:00:00.000Z',
+          resumeAt: '2026-11-01T09:01:00.000Z',
+        },
+        capacity_wait: { since: '2026-11-01T09:02:00.000Z' },
+      },
+    });
+    const slot = {
+      resource: 'plan',
+      limit: 1,
+      source: 'start' as const,
+      holders: [{ runId: 'holder', workflowName: 'plan' }],
+      waiters: [{ runId: 'waiting', workflowName: 'plan', since: '2026-11-01T09:02:00.000Z' }],
+      queued: [],
+    };
+    const slots = mock(async () => [slot]);
+    const requests = mock(async () => ({ ...ADMITTED, id: 'waiting', resource: 'plan' }));
+    const reading = (own: WorkflowRun[]) =>
+      readItem(
+        {
+          ...source,
+          store: {
+            ...source.store,
+            getItemRuns: async () => ({ item, runs: own, descendantIds: [] }),
+            getResourceStartRequest: requests,
+            listResourceSlots: slots,
+          },
+        },
+        item.projectKey,
+        item.key
+      );
+    const read = await reading([first, waiting]);
+    expect(read?.runs.map(({ capacityWait }) => capacityWait)).toEqual([
+      null,
+      { since: '2026-11-01T09:02:00.000Z', slot, ahead: null, runHolds: [] },
+    ]);
+    expect(slots).toHaveBeenCalledTimes(1);
+    await reading([first]);
+    expect(slots).toHaveBeenCalledTimes(1);
+  });
   test('sums only own-run amounts and does not count a child run twice', async () => {
     const own = run('root', {
       status: 'completed',
@@ -472,6 +549,7 @@ describe('reading an item', () => {
           coverage: unknownRunUsageReport(first, 'history_absent').coverage,
         },
         heldBehind: null,
+        capacityWait: null,
         operatorPause: null,
         hasResult: false,
         resultCommit: null,
@@ -498,6 +576,7 @@ describe('reading an item', () => {
           coverage: unknownRunUsageReport(second, 'history_absent').coverage,
         },
         heldBehind: null,
+        capacityWait: null,
         operatorPause: null,
         hasResult: false,
         resultCommit: null,
@@ -658,7 +737,14 @@ describe('reading an item', () => {
       ...source,
       // The stop rule lists the failed run, which fails the item, until an end holds.
       itemsWithoutRun: async () => {
-        const stop = await stoppedQueueItem(source.store, failed);
+        const stop = await stoppedQueueItem(
+          {
+            ...source.store,
+            canBeShared: () => false,
+            readCheckoutRefusal: async () => undefined,
+          },
+          failed
+        );
         return stop === null || holding !== null ? [] : [stop];
       },
       store: {
@@ -676,7 +762,7 @@ describe('reading an item', () => {
     expect(read?.ended).toEqual(end);
   });
 
-  test('an end the store holds reads as ended until a held trigger start waits on the item', async () => {
+  test('an end the store holds reads as ended', async () => {
     const end: ItemEnd = {
       kind: 'ended',
       id: 'end-1',
@@ -692,25 +778,6 @@ describe('reading an item', () => {
       store: { ...source.store, getHoldingItemEnd: async id => (id === item.id ? end : null) },
     };
     expect((await readItem(ended, item.projectKey, item.key))?.ended).toEqual(end);
-    // A start waiting on the item opens the end when it will run a step, not an observer.
-    const waiting = (role: 'step' | 'observer'): ItemReadSource => ({
-      ...ended,
-      store: {
-        ...ended.store,
-        listItemStarts: async () => [
-          {
-            phase: 'queued',
-            requestId: 'request-1',
-            workflow: 'build',
-            receivedAt: null,
-            cause: null,
-            role,
-          },
-        ],
-      },
-    });
-    expect((await readItem(waiting('observer'), item.projectKey, item.key))?.ended).toEqual(end);
-    expect((await readItem(waiting('step'), item.projectKey, item.key))?.ended).toBeNull();
   });
 
   test('a held start naming its key that no project could place is reported, not left out', async () => {
@@ -727,6 +794,7 @@ describe('reading an item', () => {
         listAllHeldItemStarts: async () => [
           {
             ...heldFields,
+            startId: 'ambiguous-start',
             receiptId: 'ambiguous',
             itemKey: item.key,
             projectKey: null,
@@ -735,6 +803,7 @@ describe('reading an item', () => {
           // Another key's unplaced start is not this item's to report.
           {
             ...heldFields,
+            startId: 'elsewhere-start',
             receiptId: 'elsewhere',
             itemKey: 'issue-99',
             projectKey: null,
@@ -748,6 +817,7 @@ describe('reading an item', () => {
     expect(read?.degraded).toContainEqual({
       type: 'degraded',
       reason: 'held_start_unplaced',
+      startId: 'ambiguous-start',
       receiptId: 'ambiguous',
       workflow: 'deliver',
       message: 'the checkout matches two projects',
@@ -809,12 +879,15 @@ describe('reading an item', () => {
 
   test('an unknown key reads as null, an item with no runs as empty but for its rulings', async () => {
     expect(await readItem(source, item.projectKey, 'issue-8')).toBeNull();
+    // What the store reads for an item with this merge and no recorded change.
+    const pullRequest = { url: merge.change, number: null, merged: true };
     const empty: ItemReadSource = {
       ...source,
       store: {
         ...source.store,
         getItemRuns: async () => ({ item, runs: [], descendantIds: [] }),
         listItemLinks: async () => [],
+        listItemPullRequests: async () => new Map([[item.id, pullRequest]]),
       },
     };
     expect(await readItem(empty, item.projectKey, item.key)).toEqual({
@@ -835,6 +908,7 @@ describe('reading an item', () => {
       questions: [],
       answers: rulings,
       merged: merge,
+      pullRequest,
       landing: { branch: 'feat/order-1', from: { kind: 'own' } },
       runConfig: null,
       priority: null,
@@ -937,37 +1011,12 @@ describe('reading an item', () => {
 
   test('an admitted start reads what the observer sees of its executor, and unknown without one', async () => {
     const admitted = run('admitted', { status: 'pending' });
-    const request: ResourceStartRequestInspection = {
-      id: 'admitted',
-      resource: 'build',
-      hostId: 'host',
-      overlap: 'queue',
-      status: 'admitted',
-      runStatus: 'pending',
-      blocker: null,
-      blockerRunStatus: null,
-      launch: {
-        version: 2,
-        run: {
-          id: 'admitted',
-          workflow_name: 'deliver',
-          codebase_id: 'codebase',
-          user_message: '',
-          metadata: {},
-        },
-        execution: {
-          cwd: '/repo',
-          conversationId: 'conversation',
-          isolation: { kind: 'in-place' },
-        },
-      },
-    };
     const pending: ItemReadSource = {
       ...source,
       store: {
         ...source.store,
         getItemRuns: async () => ({ item, runs: [admitted], descendantIds: [] }),
-        getResourceStartRequest: async id => (id === 'admitted' ? request : null),
+        getResourceStartRequest: async id => (id === 'admitted' ? ADMITTED : null),
       },
     };
     const awaiting = async (from: ItemReadSource) =>
@@ -1204,6 +1253,21 @@ describe('reading an item', () => {
     expect(read?.skipped.map(start => [start.requestId, start.heldBehind])).toEqual([
       ['skipped-deliver', behindSecond],
     ]);
+    // Asked to stop, the holder says so: only abandon then ends it as asked.
+    const stopRequested = { at: '2026-11-01T13:00:00.000Z', by: 'ana' };
+    const stopping = { ...second, metadata: { ...second.metadata, stop_requested: stopRequested } };
+    const asked = await readItem(
+      {
+        ...held,
+        store: {
+          ...held.store,
+          getItemRuns: async () => ({ item, runs: [first, stopping, waiting], descendantIds: [] }),
+        },
+      },
+      item.projectKey,
+      item.key
+    );
+    expect(asked?.runs.at(-1)?.heldBehind).toEqual({ ...behindSecond, stopRequested });
     // The lost owner is also the item's open question, as attention lists it, and the item
     // stands stopped at that run rather than running.
     expect(read?.questions).toMatchObject([{ kind: 'owner_lost', run: { id: 'second' } }]);
@@ -1287,24 +1351,6 @@ describe('reading a work order', () => {
         { item: b, state: 'merged' },
       ],
     });
-  });
-
-  test('an ended member whose end no longer holds makes the order open again', async () => {
-    // A step queued on the member reopens it; the store's newer-run rule is `getHoldingItemEnd`'s.
-    const queued = {
-      phase: 'queued',
-      requestId: 'request-a',
-      workflow: 'build',
-      receivedAt: null,
-      cause: null,
-      role: 'step',
-    } as const;
-    const read = await readOrder({
-      links: [partOf(a, order)],
-      ended: [a.id],
-      store: { listItemStarts: async id => (id === a.id ? [queued] : []) },
-    });
-    expect(read.workOrder?.state).toBe('open');
   });
 
   test('an unreadable member merge reads unknown, never done, and is reported with its member', async () => {

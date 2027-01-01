@@ -55,11 +55,13 @@ import {
   abandonWorkflow,
   abandonResumableRunsForConversation,
 } from './test-harness';
-import { describeReleasedWorktrees } from './abandon';
 
 const trackTempRoot = trackTempRoots();
 const scratchRoot = () =>
   trackTempRoot(join(getArchonWorkspacesPath(), '_cwd', `abandon-${randomUUID()}`));
+
+/** The spend read for each cancel; what it holds is `readRunEndUsage`'s, tested with real stores. */
+const readSpend = { usage: expect.anything() };
 
 describe('abandonWorkflow', () => {
   beforeEach(() => {
@@ -87,7 +89,11 @@ describe('abandonWorkflow', () => {
     expect(cancelled).toBe(true);
     expect(cascadeFailures).toBe(0);
     expect(blockedParentRunId).toBeNull();
-    expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-1', { cancel_reason: 'operator' });
+    expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+      'run-1',
+      { cancel_reason: 'operator' },
+      readSpend
+    );
   });
 
   test.each(['completed', 'cancelled'] as const)('refuses a %s run', async status => {
@@ -363,9 +369,13 @@ describe('abandonWorkflow', () => {
       mockCancelWorkflowRun.mockImplementation(async id => ({ cancelled: id !== 'child' }));
       const result = await abandonWorkflow('run-1', operator);
       expect(result.cascadeFailures).toBe(0);
-      expect(mockCancelWorkflowRun).toHaveBeenCalledWith('grandchild', {
-        cancel_reason: 'operator',
-      });
+      expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+        'grandchild',
+        {
+          cancel_reason: 'operator',
+        },
+        readSpend
+      );
     });
   }
 
@@ -541,11 +551,15 @@ describe('abandonWorkflow', () => {
       kind: 'stopped',
       unconfirmed: ['Owner cleanup warning'],
     });
-    expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-1', {
-      cancel_reason: 'operator',
-      reason: 'Owner cleanup warning',
-      warnings: ['Owner cleanup warning'],
-    });
+    expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+      'run-1',
+      {
+        cancel_reason: 'operator',
+        reason: 'Owner cleanup warning',
+        warnings: ['Owner cleanup warning'],
+      },
+      readSpend
+    );
   });
 
   test('stops a live owner before recording cancelled', async () => {
@@ -701,7 +715,11 @@ describe('abandonWorkflow', () => {
 
     expect(cancelled).toBe(true);
     expect(owner.kind).toBe('no_owner_answered');
-    expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-1', { cancel_reason: 'operator' });
+    expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+      'run-1',
+      { cancel_reason: 'operator' },
+      readSpend
+    );
   });
 });
 
@@ -823,7 +841,7 @@ describe('abandonResumableRunsForConversation', () => {
       const refusal = error as InstanceType<typeof AbandonRefusedError>;
       expect(refusal.reason).toBe('not_stopped');
       expect(refusal.message).toStartWith('Reset refused; no run was changed');
-      return refusal;
+      return refusal.message;
     };
 
     test.each(['running', 'pending'] as const)(
@@ -839,7 +857,7 @@ describe('abandonResumableRunsForConversation', () => {
           id === 'run-a' ? [live] : id === 'run-b' ? [makePausedRun({ id: 'run-c' })] : []
         );
 
-        const { message } = await refused();
+        const message = await refused();
 
         expect(message).toContain(`Run run-a (paused) has sub-run run-b still ${status}`);
         expect(message).toContain('archon workflow abandon --run run-a');
@@ -863,7 +881,7 @@ describe('abandonResumableRunsForConversation', () => {
           return { pid: 5151, stop, release };
         });
 
-        const { message } = await refused();
+        const message = await refused();
 
         const commands = ['cancel --run run-b', 'abandon --run run-a'];
         const [works, refusedNow] = host === 'server' ? commands : commands.reverse();
@@ -878,11 +896,9 @@ describe('abandonResumableRunsForConversation', () => {
       mockListResumableRunsForConversation.mockResolvedValue([makePausedRun({ id: 'run-a' })]);
       mockFindChildRuns.mockRejectedValue(new Error('db down'));
 
-      const { message, publicMessage } = await refused();
+      const message = await refused();
       expect(message).toContain('the sub-runs of run run-a could not be read (db down)');
       expect(message).not.toContain('bandon');
-      expect(publicMessage).toContain('The sub-runs of run run-a could not be read');
-      expect(publicMessage).not.toContain('db down');
     });
 
     test('a running run outside every reset tree neither blocks nor is touched', async () => {
@@ -1095,7 +1111,11 @@ describe('abandon owned worktrees', () => {
 
       expect(result.owner.kind).toBe('no_owner_answered');
       expect(result.cancelled).toBe(true);
-      expect(mockCancelWorkflowRun).toHaveBeenCalledWith(parent.id, { cancel_reason: 'operator' });
+      expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+        parent.id,
+        { cancel_reason: 'operator' },
+        readSpend
+      );
       expect(reclaim.mock.calls.map(([run]) => run.id)).toEqual([parent.id]);
     });
 
@@ -1379,8 +1399,12 @@ describe('abandon owned worktrees', () => {
       expect(mockCancelWorkflowRun.mock.calls.map(call => call[0])).toEqual(
         retry ? [] : [root, ...(reversed ? [...children].reverse() : children)].map(row => row.id)
       );
-      expect(result.cleanupWarnings?.join(' ')).toContain(
-        'descendants could not all be accounted for'
+      const rootWarning = result.cleanupWarnings?.at(-1);
+      expect(rootWarning).toStartWith(`Retained checkout ${root.working_path} of run ${root.id}:`);
+      expect(rootWarning).toContain(
+        mode.startsWith('silent')
+          ? 'No owner answered for sub-run unresolved'
+          : '1 sub-run(s) of run run-1 could not be recorded cancelled. Abandon run run-1 again'
       );
       if (mode.startsWith('silent')) {
         expect(result.cleanupWarnings?.join(' ')).toContain('owning execution');
@@ -1538,10 +1562,8 @@ describe('abandon owned worktrees', () => {
         ...(depth === 2 ? [intermediate.id] : []),
         ...(state === 'cancelled concurrently' ? [child.id] : []),
       ]);
-      expect(result.cleanupWarnings?.join(' ')).toContain('owning execution');
-      expect(result.cleanupWarnings?.join(' ')).toContain(
-        'descendants could not all be accounted for'
-      );
+      expect(result.cleanupWarnings).toEqual([expect.stringContaining('owning execution')]);
+      expect(result.cleanupWarnings?.[0]).toContain('No owner answered for sub-run silent');
       expect(mockPersistWorkflowEvent).toHaveBeenCalledWith({
         workflow_run_id: child.id,
         event_type: 'workflow_cleanup_warning',
@@ -1663,9 +1685,10 @@ describe('abandon owned worktrees', () => {
         [grandchild.id],
       ]);
       expect(reclaim).not.toHaveBeenCalled();
-      expect(result.cleanupWarnings?.join(' ')).toContain(
-        'descendants could not all be accounted for'
-      );
+      const rootWarning = result.cleanupWarnings?.at(-1);
+      expect(rootWarning).toContain('of run selected:');
+      expect(rootWarning).toContain('sub-run child (parent selected)');
+      expect(rootWarning).toContain('sub-run grandchild (parent child)');
       for (const row of [child, grandchild]) {
         expect(mockPersistWorkflowEvent).toHaveBeenCalledWith({
           workflow_run_id: row.id,
@@ -2061,6 +2084,313 @@ describe('abandon owned worktrees', () => {
     expect(reclaim.mock.calls.map(call => call[0].id)).toEqual(['child', 'run-1']);
   });
 
+  describe('a kept checkout is reported once, with the step that removes it', () => {
+    /** The active isolation record behind `run`'s creation proof. */
+    const recordOf = (run: WorkflowRun): IsolationEnvironmentRow => ({
+      id: `env-${run.id}`,
+      codebase_id: 'cb-1',
+      workflow_type: 'task',
+      workflow_id: run.id,
+      provider: 'worktree',
+      working_path: run.working_path ?? '',
+      branch_name: `archon/task-${run.id}`,
+      status: 'active',
+      created_at: new Date(),
+      created_by_platform: 'cli',
+      created_by_user_id: null,
+      metadata: { worktree_creation_id: '58e2e55c-b565-4cca-8786-4bc9b86d6fa8' },
+    });
+    const withRecords = (...records: IsolationEnvironmentRow[]) =>
+      createWorkflowOperations({
+        ...operationsDeps,
+        hostStore: {
+          isolation: {
+            ...isolationStore,
+            getById: async id => records.find(record => record.id === id) ?? null,
+          },
+        },
+        reclaimRunWorktree: reclaim,
+      });
+    /** A sub-run that works in its parent's checkout holds no creation proof of its own. */
+    const inheriting = (id: string, parent: WorkflowRun): WorkflowRun => {
+      const run = owned(id, {
+        parent_run_id: parent.id,
+        status: parent.status,
+        working_path: parent.working_path,
+      });
+      delete run.metadata.owned_worktree;
+      return run;
+    };
+    const complete = (run: WorkflowRun) =>
+      `isolationComplete (on the CLI: \`archon isolation complete --branch archon/task-${run.id}\`)`;
+    const abandonAgain = (run: WorkflowRun) => `\`archon workflow abandon --run ${run.id}\``;
+    const stops = (pid: number, warnings: string[] = []) => ({
+      pid,
+      stop: async () => ({ warnings }),
+      release: () => undefined,
+    });
+    beforeEach(() => mockPersistWorkflowEvent.mockClear());
+
+    test.each(
+      (['first abandon', 'repeat'] as const).flatMap(mode =>
+        [1, 2].map(subruns => [mode, subruns] as const)
+      )
+    )('over silent sub-runs in the checkout of their parent: %s, %s', async (mode, subruns) => {
+      const root = owned('run-1', {
+        status: mode === 'repeat' ? 'cancelled' : 'running',
+        working_path: '/wt/shared',
+      });
+      const children = ['child-a', 'child-b'].slice(0, subruns).map(id => inheriting(id, root));
+      mockGetWorkflowRun.mockResolvedValue(root);
+      mockFindChildRuns.mockImplementation(async id => (id === root.id ? children : []));
+      mockRequestDetachedRunStop.mockImplementation(async id => {
+        if (id === root.id && mode === 'first abandon') return stops(4242);
+        throw new DetachedRunOwnerUnavailableError(id, 'ENOENT', 'unreachable');
+      });
+
+      const result = await withRecords(recordOf(root)).abandonWorkflow(root.id, operator);
+
+      expect(result.cleanupWarnings).toHaveLength(1);
+      const [warning = ''] = result.cleanupWarnings ?? [];
+      expect(warning.split('/wt/shared')).toHaveLength(2);
+      expect(warning).toContain(complete(root));
+      for (const child of children) {
+        expect(warning).toContain(`No owner answered for sub-run ${child.id} (parent run-1)`);
+      }
+      expect(warning).not.toContain('workflow abandon');
+      expect(
+        mockPersistWorkflowEvent.mock.calls.map(([event]) => [event.workflow_run_id, event.data])
+      ).toEqual([root, ...children].map(({ id }) => [id, { warnings: [warning] }]));
+      expect(reclaim).not.toHaveBeenCalled();
+    });
+
+    test('separately for a silent sub-run in a checkout of its own', async () => {
+      const root = owned('run-1', { status: 'running', working_path: '/wt/root' });
+      const child = owned('child', {
+        parent_run_id: root.id,
+        status: 'running',
+        working_path: '/wt/child',
+      });
+      mockGetWorkflowRun.mockResolvedValue(root);
+      mockFindChildRuns.mockImplementation(async id => (id === root.id ? [child] : []));
+
+      const result = await withRecords(recordOf(root), recordOf(child)).abandonWorkflow(
+        root.id,
+        operator
+      );
+
+      expect(result.cleanupWarnings).toHaveLength(2);
+      for (const [index, run] of [child, root].entries()) {
+        const warning = result.cleanupWarnings?.[index];
+        expect(warning).toStartWith(`Retained checkout ${run.working_path} of run ${run.id}:`);
+        expect(warning).toContain(complete(run));
+      }
+    });
+
+    test('by abandoning again for an owner on another host', async () => {
+      const run = owned();
+      run.metadata.execution_owner = { host: 'another-host', pid: 4242 };
+      mockGetWorkflowRun.mockResolvedValue(run);
+      const result = await withRecords(recordOf(run)).abandonWorkflow(run.id, operator);
+      expect(result.cleanupWarnings).toHaveLength(1);
+      expect(result.cleanupWarnings?.[0]).toContain(`${abandonAgain(run)}) from its host and user`);
+      expect(result.cleanupWarnings?.[0]).not.toContain('isolation complete');
+    });
+
+    test('by withdrawing the hold and abandoning again for a held run', async () => {
+      const run = owned();
+      mockGetWorkflowRun.mockResolvedValue(run);
+      mockRequestDetachedRunStop.mockResolvedValue(stops(4242, ['Held output']));
+      const result = await withRecords(recordOf(run)).abandonWorkflow(run.id, operator);
+      const [hold, warning, ...rest] = result.cleanupWarnings ?? [];
+      expect(rest).toEqual([]);
+      expect(hold).toContain('Held output');
+      expect(warning).toContain('withdraw the hold');
+      expect(warning).toContain(abandonAgain(run));
+      expect(warning).not.toContain('isolation complete');
+    });
+
+    test.each(['unreadable', 'missing', 'destroyed'] as const)(
+      'with its path and cause when its isolation record is %s',
+      async state => {
+        const root = owned('run-1', { status: 'running', working_path: '/wt/shared' });
+        const child = inheriting('child', root);
+        mockGetWorkflowRun.mockResolvedValue(root);
+        mockFindChildRuns.mockImplementation(async id => (id === root.id ? [child] : []));
+        const getById = async (): Promise<IsolationEnvironmentRow | null> => {
+          if (state === 'unreadable') throw new Error('database is locked');
+          return state === 'missing' ? null : { ...recordOf(root), status: 'destroyed' };
+        };
+        const result = await createWorkflowOperations({
+          ...operationsDeps,
+          hostStore: { isolation: { ...isolationStore, getById } },
+          reclaimRunWorktree: reclaim,
+        }).abandonWorkflow(root.id, operator);
+
+        expect(result.cleanupWarnings).toHaveLength(1);
+        const warning = result.cleanupWarnings?.[0];
+        expect(warning).toStartWith('Retained checkout /wt/shared of run run-1:');
+        expect(warning).toContain('No owner answered for sub-run child');
+        expect(warning).toContain('`archon isolation list`');
+        expect(warning).not.toContain('--branch');
+        if (state === 'unreadable') expect(warning).toContain('database is locked');
+      }
+    );
+
+    test('by /reset of two runs that share it', async () => {
+      const root = owned('run-1', { working_path: '/wt/shared' });
+      const child = owned('child', { parent_run_id: root.id, working_path: '/wt/shared' });
+      child.metadata.owned_worktree = root.metadata.owned_worktree;
+      mockCancelResumableRunsForConversation.mockResolvedValueOnce([child, root]);
+
+      const result = await withRecords(recordOf(root)).abandonResumableRunsForConversation(
+        'conv-1',
+        operator
+      );
+
+      expect(result.cleanupWarnings).toEqual([expect.stringContaining(complete(root))]);
+      expect(mockPersistWorkflowEvent).toHaveBeenCalledTimes(2);
+      expect(reclaim).not.toHaveBeenCalled();
+    });
+
+    const ownerStates = [
+      [
+        'on another host',
+        { host: 'another-host', pid: 4242 },
+        'The execution owner belongs to host another-host for sub-run child (parent run-1)',
+      ],
+      [
+        'not recorded',
+        undefined,
+        'No execution owner is recorded for sub-run child (parent run-1)',
+      ],
+      [
+        'silent on this host',
+        { host: hostname(), pid: 4242, uid: process.getuid?.() },
+        'No owner answered for sub-run child (parent run-1)',
+      ],
+    ] as const;
+    test.each(
+      ownerStates.flatMap(([state, execution_owner, reason]) =>
+        (['parent first', 'sub-run first', 'sub-run cancelled before'] as const).map(
+          order => [state, order, execution_owner, reason] as const
+        )
+      )
+    )(
+      'by /reset over a sub-run in the checkout of its parent, its owner %s: %s',
+      async (_state, order, execution_owner, reason) => {
+        // This process's pid is an owner whose scratch would go if nothing kept the checkout.
+        const { run: root, checkout: scratch } = makeRunWithScratch(scratchRoot(), {
+          id: 'run-1',
+          working_path: '/wt/shared',
+          metadata: { owned_worktree: owned('run-1').metadata.owned_worktree },
+        });
+        const child = inheriting('child', root);
+        child.metadata.execution_owner = execution_owner;
+        mockGetWorkflowRun.mockImplementation(async id => (id === root.id ? root : child));
+        const before = order === 'sub-run cancelled before';
+        if (before) {
+          child.status = 'cancelled';
+          mockListResumableRunsForConversation.mockResolvedValueOnce([root]);
+          mockFindChildRuns.mockImplementation(async id => (id === root.id ? [child] : []));
+        }
+        mockCancelResumableRunsForConversation.mockResolvedValueOnce(
+          before ? [root] : order === 'parent first' ? [root, child] : [child, root]
+        );
+
+        const result = await withRecords(recordOf(root)).abandonResumableRunsForConversation(
+          'conv-1',
+          operator
+        );
+
+        expect(result.abandoned).toBe(before ? 1 : 2);
+        expect(reclaim).not.toHaveBeenCalled();
+        expect(result.cleanupWarnings).toHaveLength(1);
+        const [warning = ''] = result.cleanupWarnings ?? [];
+        expect(warning).toStartWith('Retained checkout /wt/shared of run run-1:');
+        expect(warning).toContain(reason);
+        expect(warning).toContain(complete(root));
+        expect(
+          mockPersistWorkflowEvent.mock.calls
+            .map(([event]) => [event.workflow_run_id, event.data])
+            .sort()
+        ).toEqual([child, root].map(({ id }) => [id, { warnings: [warning] }]));
+        expect(existsSync(scratch)).toBe(true);
+      }
+    );
+
+    test('but not by /reset once the owner of a sub-run in it stops cleanly', async () => {
+      const root = owned('run-1', { working_path: '/wt/shared' });
+      const child = inheriting('child', root);
+      mockCancelResumableRunsForConversation.mockResolvedValueOnce([child, root]);
+      mockRequestDetachedRunStop.mockResolvedValue(stops(4242));
+
+      const result = await operations.abandonResumableRunsForConversation('conv-1', operator);
+
+      expect(mockRequestDetachedRunStop.mock.calls).toEqual([[child.id], [root.id]]);
+      expect(reclaim.mock.calls.map(([run]) => run.id)).toEqual([root.id]);
+      expect(result.cleanupWarnings).toBeUndefined();
+    });
+
+    test('but /reset asks no owner over a checkout none of its runs created', async () => {
+      const root = owned('run-1', { working_path: '/wt/adopted' });
+      delete root.metadata.owned_worktree;
+      const child = inheriting('child', root);
+      mockCancelResumableRunsForConversation.mockResolvedValueOnce([root, child]);
+
+      const result = await operations.abandonResumableRunsForConversation('conv-1', operator);
+
+      expect(mockRequestDetachedRunStop).not.toHaveBeenCalled();
+      expect(reclaim.mock.calls.map(([run]) => run.id)).toEqual([root.id]);
+      expect(result.cleanupWarnings).toBeUndefined();
+    });
+
+    test('by abandoning its creator here when another top-level run has an owner elsewhere', async () => {
+      const creator = owned('run-1', { working_path: '/wt/shared' });
+      const other = owned('other', { working_path: '/wt/shared' });
+      other.metadata = { execution_owner: { host: 'another-host', pid: 4242 } };
+      mockCancelResumableRunsForConversation.mockResolvedValueOnce([other, creator]);
+
+      const result = await operations.abandonResumableRunsForConversation('conv-1', operator);
+
+      expect(reclaim).not.toHaveBeenCalled();
+      expect(result.cleanupWarnings).toHaveLength(1);
+      const warning = result.cleanupWarnings?.[0];
+      expect(warning).toContain('The execution owner belongs to host another-host for run other');
+      expect(warning).toContain(`Stop that owner, then abandon run ${creator.id} again`);
+      expect(warning).toContain(abandonAgain(creator));
+      expect(warning).not.toContain('from its host and user');
+    });
+
+    test('when a silent sub-run works in the checkout of another sub-run', async () => {
+      const root = owned('run-1', { status: 'running', working_path: '/wt/root' });
+      const child = owned('child', {
+        parent_run_id: root.id,
+        status: 'running',
+        working_path: '/wt/child',
+      });
+      const grandchild = inheriting('grandchild', child);
+      mockGetWorkflowRun.mockResolvedValue(root);
+      mockFindChildRuns.mockImplementation(async id =>
+        id === root.id ? [child] : id === child.id ? [grandchild] : []
+      );
+      mockRequestDetachedRunStop.mockImplementation(async id => {
+        if (id !== grandchild.id) return stops(4242);
+        throw new DetachedRunOwnerUnavailableError(id, 'ENOENT', 'unreachable');
+      });
+
+      const result = await operations.abandonWorkflow(root.id, operator);
+
+      expect(reclaim).not.toHaveBeenCalled();
+      expect(result.cleanupWarnings).toHaveLength(2);
+      for (const [index, run] of [child, root].entries()) {
+        const warning = result.cleanupWarnings?.[index];
+        expect(warning).toStartWith(`Retained checkout ${run.working_path} of run ${run.id}:`);
+        expect(warning).toContain('No owner answered for sub-run grandchild (parent child)');
+      }
+    });
+  });
+
   describe('a cancelled run is refused once its worktree is released', () => {
     const creationId = '58e2e55c-b565-4cca-8786-4bc9b86d6fa8';
     // A real scratch repository that never registered the checkout, so the predicate's
@@ -2185,9 +2515,9 @@ describe('abandon owned worktrees', () => {
       id === 'run-1' ? [makePausedRun({ id: 'child', parent_run_id: 'run-1', metadata: {} })] : []
     );
     const result = await operations.abandonWorkflow('run-1', operator);
-    expect(result.cleanupWarnings?.join(' ')).toContain(
-      'descendants could not all be accounted for'
-    );
+    expect(result.cleanupWarnings).toEqual([
+      expect.stringContaining('No execution owner is recorded for sub-run child (parent run-1)'),
+    ]);
     expect(reclaim).not.toHaveBeenCalled();
   });
 
@@ -2286,14 +2616,29 @@ describe('abandon owned worktrees', () => {
       expect(result.cleanupWarnings?.join('\n')).toContain(
         'Output is still held; inspect checkout'
       );
+      // Every run of a kept checkout keeps why. The root's own hold is stored by the
+      // cancellation, or on a retry by an event of its own.
+      const held = expect.stringContaining('Output is still held; inspect checkout');
+      const kept = (id: string) =>
+        expect.stringContaining(`Retained checkout /workspace/worktree of run ${id}:`);
+      const child = [
+        ['child', { warnings: [held, kept('child')] }],
+        ['run-1', { warnings: [kept('run-1')] }],
+      ];
+      const stored = {
+        root: [['run-1', { warnings: [kept('run-1')] }]],
+        retry: [
+          ['run-1', { warnings: [held] }],
+          ['run-1', { warnings: [kept('run-1')] }],
+        ],
+        descendant: child,
+        'shared-owner descendant': child,
+        reset: [['run-1', { warnings: [held, kept('run-1')] }]],
+      };
+      expect(
+        mockPersistWorkflowEvent.mock.calls.map(([event]) => [event.workflow_run_id, event.data])
+      ).toEqual(stored[mode]);
       if (mode !== 'root') {
-        expect(mockPersistWorkflowEvent).toHaveBeenCalledWith({
-          workflow_run_id:
-            mode === 'descendant' || mode === 'shared-owner descendant' ? 'child' : 'run-1',
-          event_type: 'workflow_cleanup_warning',
-          data: { warnings: [expect.stringContaining('Output is still held; inspect checkout')] },
-        });
-        expect(mockPersistWorkflowEvent).toHaveBeenCalledTimes(1);
         const persisted = mockPersistWorkflowEvent.mock.calls[0][0];
         const wireEvent = workflowEventRowSchema.parse(
           JSON.parse(
@@ -2306,15 +2651,19 @@ describe('abandon owned worktrees', () => {
             })
           )
         );
-        expect(wireEvent.data).toEqual({ warnings: [expect.stringContaining(ownerWarnings[0])] });
+        expect(wireEvent.data).toEqual({ ...persisted.data });
       }
       expect(reclaim).not.toHaveBeenCalled();
       if (mode === 'root')
-        expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-1', {
-          cancel_reason: 'operator',
-          reason: 'Output is still held; inspect checkout',
-          warnings: ownerWarnings,
-        });
+        expect(mockCancelWorkflowRun).toHaveBeenCalledWith(
+          'run-1',
+          {
+            cancel_reason: 'operator',
+            reason: 'Output is still held; inspect checkout',
+            warnings: ownerWarnings,
+          },
+          readSpend
+        );
     }
   );
 
@@ -2489,7 +2838,12 @@ describe('abandon owned worktrees', () => {
     expect(mockPersistWorkflowEvent).toHaveBeenCalledWith({
       workflow_run_id: 'warned',
       event_type: 'workflow_cleanup_warning',
-      data: { warnings: [expect.stringContaining('Held output')] },
+      data: {
+        warnings: [
+          expect.stringContaining('Held output'),
+          expect.stringContaining('Retained checkout'),
+        ],
+      },
     });
   });
 
@@ -2539,13 +2893,80 @@ describe('abandon owned worktrees', () => {
   });
 });
 
-test('a removed worktree is named by path only in private', () => {
-  expect(
-    describeReleasedWorktrees([{ path: '/srv/wt', branch: 'task-1', branchDeleted: false }])
-  ).toEqual([
-    {
-      message: 'Removed worktree /srv/wt with any uncommitted changes; branch task-1 is kept.',
-      publicMessage: 'Removed a worktree with any uncommitted changes; branch task-1 is kept.',
-    },
-  ]);
+describe('what a run had spent when it is abandoned', () => {
+  /** A parent that spent $0.01, paused on a child that spent $0.02; no process runs either. */
+  async function pausedTree() {
+    const fileStore = await createFileWorkflowStore({ root: scratchRoot() });
+    const pausedRun = async (
+      input: Partial<Parameters<typeof fileStore.createWorkflowRun>[0]>,
+      cost_usd: number
+    ): Promise<WorkflowRun> => {
+      const run = await fileStore.createWorkflowRun({
+        workflow_name: 'spends',
+        user_message: '',
+        ...input,
+      });
+      await fileStore.claimPendingWorkflowRun(run.id);
+      await fileStore.persistWorkflowEvent({
+        workflow_run_id: run.id,
+        event_type: 'node_completed',
+        step_name: 'build',
+        data: { type: 'agent', cost_usd },
+      });
+      // What the run stored when it paused, before its child had spent anything.
+      await fileStore.updateWorkflowRun(run.id, { metadata: { total_cost_usd: 0.01 } });
+      return run;
+    };
+    const pause = (id: string): Promise<void> =>
+      fileStore.updateWorkflowRun(id, { status: 'paused' });
+    const parent = await pausedRun({ origin: { conversationId: 'conv-1' } }, 0.01);
+    const child = await pausedRun(
+      { parent_run_id: parent.id, metadata: { parent_node_id: 'sub' } },
+      0.02
+    );
+    await fileStore.persistWorkflowEvent({
+      workflow_run_id: parent.id,
+      event_type: 'node_started',
+      step_name: 'sub',
+      data: { type: 'workflow' },
+    });
+    await pause(child.id);
+    await pause(parent.id);
+    const stored = async (id: string) =>
+      (await fileStore.getWorkflowRun(id))?.metadata.total_cost_usd;
+    const operations = createWorkflowOperations({
+      ...operationsDeps,
+      store: fileStore,
+      requestDetachedRunStop: noOwnerAnswers,
+      isRunOwnedByThisProcess: () => false,
+      probeRunOwner: async () => 'absent',
+    });
+    return { fileStore, parent, child, stored, operations };
+  }
+
+  test('abandon stores it for the run and its child', async () => {
+    const { parent, child, stored, operations } = await pausedTree();
+    await operations.abandonWorkflow(parent.id, operator);
+    expect(await stored(parent.id)).toBeCloseTo(0.03, 9);
+    expect(await stored(child.id)).toBe(0.02);
+  });
+
+  test('reset stores it, child included', async () => {
+    const { parent, stored, operations } = await pausedTree();
+    const { abandoned } = await operations.abandonResumableRunsForConversation('conv-1', operator);
+    expect(abandoned).toBe(1);
+    expect(await stored(parent.id)).toBeCloseTo(0.03, 9);
+  });
+
+  test('a run whose spend cannot be read is still abandoned, with an unknown total', async () => {
+    const { fileStore, parent, operations } = await pausedTree();
+    fileStore.listUsageHistories = async () => {
+      throw new Error('disk gone');
+    };
+    const { cancelled, cascadeFailures } = await operations.abandonWorkflow(parent.id, operator);
+    expect({ cancelled, cascadeFailures }).toEqual({ cancelled: true, cascadeFailures: 0 });
+    const ended = await fileStore.getWorkflowRun(parent.id);
+    expect(ended?.metadata.total_cost_usd).toBeUndefined();
+    expect(ended?.metadata.total_tokens_unknown).toBe(true);
+  });
 });

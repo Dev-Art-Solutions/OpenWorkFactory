@@ -177,7 +177,6 @@ export function registerTransientTests() {
         completedNodeOutputs: new Map(),
         fanOutSnapshots: new Map(),
         failedNodes: new Map(),
-        unresolvedNodeStarts: new Set(),
         budget: { workUnits: 0, spendUsd: 0 },
         costUsd: 0,
         unfinishedInvocations: new Map([[nodeInvocationKey('work', []), original]]),
@@ -564,7 +563,7 @@ export function registerTransientTests() {
         ]);
         const snapshot = await foldDagResumeSnapshot(rows, run.id);
         expect(snapshot.failedNodes.has('my-node')).toBe(false);
-        expect(snapshot.unresolvedNodeStarts.has('my-node')).toBe(true);
+        expect(snapshot.completedNodeOutputs.has('my-node')).toBe(false);
         expect(buildRunNodeStates(run, rows)).toEqual([{ node_id: 'my-node', state: 'running' }]);
       } finally {
         execSpy.mockRestore();
@@ -808,10 +807,10 @@ export function registerTransientTests() {
       expect(error).toBeInstanceOf(ParentStatusReadError);
       expect(calls).toBe(1);
 
-      // The resume reads the stored rows: the node is unresolved, not a failure to replay.
+      // The resume reads the stored rows: the node is neither finished nor a failure to replay.
       const snapshot = await foldDagResumeSnapshot(persistedEvents(store), workflowRun.id);
       expect(snapshot.failedNodes.has('my-node')).toBe(false);
-      expect(snapshot.unresolvedNodeStarts.has('my-node')).toBe(true);
+      expect(snapshot.completedNodeOutputs.has('my-node')).toBe(false);
       await executeDagWorkflow(
         dagOptions({
           deps,
@@ -938,12 +937,12 @@ export function registerTransientTests() {
     );
 
     it.each([
-      [undefined, 1],
+      [undefined, 2],
       ['transient', 1],
       ['schema_unmet', 2],
       ['all', 2],
     ] as const)(
-      'an output that did not meet its schema retries only when on_error opts in: %s',
+      'an output that did not meet its schema is retried unless on_error is transient: %s',
       async (onError, expectedCalls) => {
         const evidence =
           'error_max_structured_output_retries: Failed to provide valid structured output';
@@ -956,6 +955,58 @@ export function registerTransientTests() {
         expect(result.failedKinds).toEqual(['schema_unmet']);
       }
     );
+
+    it('an agent without retry: gets one fresh attempt when its output did not meet its schema', async () => {
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 1)) as typeof setTimeout;
+      try {
+        let calls = 0;
+        mockSendQueryDag.mockImplementation(async function* () {
+          calls++;
+          if (calls === 1) {
+            yield {
+              type: 'result',
+              isError: true,
+              failure: { class: 'schema_unmet', evidence: 'error_max_structured_output_retries' },
+            };
+            return;
+          }
+          yield { type: 'result', sessionId: 'fits', structuredOutput: { done: true } };
+        });
+        const store = createMockStore();
+        await executeDagWorkflow(
+          dagOptions({
+            deps: createMockDeps(store),
+            platform: createMockPlatform(),
+            cwd: testDir,
+            workflow: {
+              name: 'dag-default-fresh-attempt',
+              nodes: [
+                {
+                  id: 'my-node',
+                  kind: 'agent',
+                  source: { kind: 'command', name: 'my-cmd' },
+                  output_format: {
+                    type: 'object',
+                    properties: { done: { type: 'boolean' } },
+                    required: ['done'],
+                  },
+                },
+              ],
+            },
+            workflowRun: makeWorkflowRun('dag-default-fresh-attempt-run'),
+          })
+        );
+        expect(calls).toBe(2);
+        expect(store.completeWorkflowRun).toHaveBeenCalledTimes(1);
+        const retries = persistedEvents(store).filter(
+          event => event.event_type === 'node_retry_scheduled'
+        );
+        expect(retries.map(event => event.data?.retry_class)).toEqual(['schema_unmet']);
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+      }
+    });
 
     it('on_error: schema_unmet is a ladder step: transient still retries, unknown does not', async () => {
       const transient = await attemptsForTypedFailure(

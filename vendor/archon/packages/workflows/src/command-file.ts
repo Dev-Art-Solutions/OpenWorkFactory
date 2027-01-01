@@ -1,10 +1,6 @@
 import type { AuthoredNode } from './schemas';
 import { isAgentNode, isIncludeDirective, isLoopGroupNode, isLoopNode } from './schemas';
-import {
-  COMPILED_LOOP_COMMAND,
-  readComposedFanOutBody,
-  type LoopWithCompiledCommand,
-} from './compiled-command';
+import { readCompiledLoopCommand, readComposedFanOutBody } from './compiled-command';
 
 /** One node's use of a command file: where it is, the field that names it, and the name. */
 export interface CommandFileUse {
@@ -16,6 +12,8 @@ export interface CommandFileUse {
   nodeId: string;
   field: 'command' | 'loop.command';
   name: string;
+  /** The names a command node's own `with:` supplies to its body. */
+  boundInputs: readonly string[];
   /** A loop's prompt as composition compiled it, with its caller's `with:` values in place. */
   compiledPrompt?: string;
   /**
@@ -35,15 +33,20 @@ export function commandFileUses(nodes: readonly AuthoredNode[]): CommandFileUse[
     if (isIncludeDirective(node)) return;
     const nodeId = path + node.id;
     if (isAgentNode(node) && node.source.kind === 'command') {
-      uses.push({ nodeId, field: 'command', name: node.source.name, inFanOutBody });
+      uses.push({
+        nodeId,
+        field: 'command',
+        name: node.source.name,
+        boundInputs: Object.keys(node.source.with ?? {}),
+        inFanOutBody,
+      });
     } else if (isLoopNode(node) && typeof node.loop.command === 'string') {
-      const compiled = (node.loop as typeof node.loop & LoopWithCompiledCommand)[
-        COMPILED_LOOP_COMMAND
-      ];
+      const compiled = readCompiledLoopCommand(node);
       uses.push({
         nodeId,
         field: 'loop.command',
         name: node.loop.command,
+        boundInputs: [],
         inFanOutBody,
         ...(compiled?.prompt !== undefined ? { compiledPrompt: compiled.prompt } : {}),
       });

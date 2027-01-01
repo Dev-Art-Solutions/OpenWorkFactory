@@ -4,14 +4,16 @@
  * again, follows the file's start config: rebuilt when it is prepared, or taken from its
  * queue and prepared again, or refused on its item when the file no longer starts it.
  */
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getTriggerHostPath } from '@archon/paths/archon-paths';
+import * as engineFingerprint from '@archon/paths/engine-fingerprint';
+import { registerSecret } from '@archon/paths/credential-redaction';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { registerBuiltinProviders } from '@archon/providers/in-process';
 import { drainFailedItems } from '@archon/workflows/drain-failed-items';
@@ -31,14 +33,19 @@ import { sealWorkflowRunConfig, unsealWorkflowRunConfig } from '../config/run-co
 import { closeDatabase, getDatabase, resetDatabase } from '../db/connection';
 import * as codebaseDb from '../db/codebases';
 import { registerFolder } from '../handlers/clone';
+import { installNoWakerItems } from '../operations/attention-queue';
 import { setPlatformPolicies } from '../platforms/registry';
 import { registeredProjectKeyForPath } from '../services/codebase-checkout-resolver';
-import { drainResourceStartHost } from './resource-start-host';
-import { ResourceStartDrainError } from './resource-start-drain-error';
+import { drainResourceStartHost, startReceiptBindings } from './resource-start-host';
+import { writeEventFiles } from './event-files.test-fixture';
+import { ResourceStartDrainError, unrecordedFaults } from './resource-start-drain-error';
 import type { RefusedStartFields } from '@archon/workflows/refused-start';
+import { keptMessageRetry } from './kept-message-retry';
 import { retryRefusedStart } from './retry-start';
 import { createRunEndedStarts, getTriggersPath, launchProjectKey } from './run-ended';
+import { createRunFailedStarts } from './run-failed';
 import { createSqlWorkflowHost } from './sql-host';
+import { startNamed } from './start-state';
 import { drainedHosts } from './trigger-host';
 
 const USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -283,6 +290,35 @@ test('a pending start whose trigger file now reads an input the ended workflow d
   });
 });
 
+test('a start its changed trigger file refuses is stored, and answers a retry, with a login in the reason masked', async () => {
+  const setupped = await setup();
+  await stage(['issue']);
+  await trigger(afterA({ issue: { input: 'issue' } }));
+  const receiptId = await endA(setupped, 'Fix the login page');
+
+  await trigger(afterA({ issue: { input: 'https://user:hunter2@example.com/x' } }));
+  await setupped.pass();
+
+  const receipt = await setupped.store.getStartReceipt(receiptId);
+  const stopped = await setupped.store.listStoppedItemRuns();
+  const stop = stopped.find(run => 'id' in run)?.metadata.item_stopped;
+  const retry = await retryRefusedStart(
+    setupped.host,
+    keptMessageRetry(setupped.host, {}),
+    receiptId
+  );
+  // Before any `toMatchObject`: Bun's replaces each string an asymmetric matcher matched.
+  expect(JSON.stringify([receipt, stop, retry])).not.toContain('hunter2');
+  const reason = expect.stringContaining("reads 'https://***@example.com/x'");
+  expect(receipt?.bindings[0]).toMatchObject({
+    status: 'rejected',
+    error: reason,
+    refusal: { problem: reason, binding: { reason } },
+  });
+  expect(stop).toMatchObject({ refused: [{ binding: { reason } }] });
+  expect(retry).toMatchObject({ kind: 'not_retryable', message: reason });
+});
+
 test('an unchanged trigger file starts the start as its receipt froze it', async () => {
   const setupped = await setup();
   await stage(['issue']);
@@ -365,7 +401,16 @@ for (const damage of ['malformed', 'retyped'] as const) {
             `Unreadable start binding 'stage-b' of receipt '${damaged}'`
           ),
         }),
-        starts: [{ kind: 'trigger', receiptId: damaged, bindingId: 'stage-b', workflow: null }],
+        starts: [
+          {
+            kind: 'trigger',
+            startId: expect.any(String),
+            receiptId: damaged,
+            bindingId: 'stage-b',
+            workflow: null,
+            reason: null,
+          },
+        ],
       }),
     ]);
   });
@@ -531,8 +576,14 @@ test("a queued start whose trigger file changed leaves the queue and starts once
   const run = await setupped.store.getWorkflowRun(String(runs[0]));
   const sealed = readWorkflowRunConfigMetadata(run?.metadata);
   expect(sealed && unsealWorkflowRunConfig(sealed).docsPath).toBe('docs/stage');
-  // The request it left stays inspectable.
-  expect((await setupped.store.getResourceStartRequest(requestId))?.status).toBe('withdrawn');
+  // The start kept its id through the send-back, and its run has it.
+  expect(String(runs[0])).toBe(requestId);
+  expect(await startNamed(setupped.store, requestId)).toMatchObject({
+    startId: requestId,
+    receiptId,
+    bindingId: 'stage-b',
+    start: { status: 'admitted', runId: requestId },
+  });
 });
 
 /** Give the receipt the revision an older Archon recorded: a hash of the file's binding alone. */
@@ -572,6 +623,13 @@ test('a queued start runs as prepared, on its captured source, when only its wor
 const requestOf = async ({ store }: Setup, receiptId: string) =>
   (await store.getStartReceipt(receiptId))?.bindings[0]?.disposition?.requestId;
 
+/** Where the source its queued request runs was captured, which each preparation does anew. */
+const captureOf = async ({ store }: Setup, receiptId: string) => {
+  const [binding] = (await store.getStartReceipt(receiptId))?.bindings ?? [];
+  const request = await store.getResourceStartRequest(String(binding?.requestId));
+  return (request?.launch.run.metadata.workflow_source as { root: string } | undefined)?.root;
+};
+
 const unrevised = (receiptId: string) => setRevision(receiptId, null);
 
 test.each([
@@ -580,12 +638,16 @@ test.each([
 ])('a queued start recorded with %s is rebuilt once, then kept', async (_case, revision) => {
   const setupped = await setup();
   const { receiptId, release, requestId } = await queueB(setupped);
+  const captured = await captureOf(setupped, receiptId);
   await revision(receiptId);
   await setupped.pass();
-  const rebuilt = await requestOf(setupped, receiptId);
-  expect(rebuilt).not.toBe(requestId);
+  const rebuilt = await captureOf(setupped, receiptId);
+  expect(rebuilt).toBeString();
+  expect(rebuilt).not.toBe(captured);
   await setupped.pass();
-  expect(await requestOf(setupped, receiptId)).toBe(rebuilt);
+  expect(await captureOf(setupped, receiptId)).toBe(rebuilt);
+  // Prepared again, it is the same start.
+  expect(await requestOf(setupped, receiptId)).toBe(requestId);
 
   await release();
   await setupped.pass();
@@ -593,7 +655,7 @@ test.each([
     status: 'admitted',
     inputs: { issue: 'Fix the login page' },
   });
-  expect(setupped.started).toEqual([String(rebuilt)]);
+  expect(setupped.started).toEqual([requestId]);
 });
 
 test.each([
@@ -619,6 +681,7 @@ test('a queued start whose file changed is prepared again, even when its inputs 
   const setupped = await setup();
   // The run was given its item's key, so mapping the key instead maps the same value.
   const { receiptId, release, requestId } = await queueB(setupped, {}, 'issue-1');
+  const captured = await captureOf(setupped, receiptId);
   await trigger(afterA({ issue: { item: 'key' } }), 1);
   await release();
   await setupped.pass();
@@ -627,8 +690,11 @@ test('a queued start whose file changed is prepared again, even when its inputs 
     status: 'admitted',
     inputs: { issue: 'issue-1' },
   });
-  expect(setupped.started).not.toEqual([requestId]);
-  expect(setupped.started).toHaveLength(1);
+  // The capture it was sent back with is released; its run reads the one it was prepared with.
+  const kept = await captureOf(setupped, receiptId);
+  expect(kept).not.toBe(captured);
+  expect([captured, kept].map(root => existsSync(String(root)))).toEqual([false, true]);
+  expect(setupped.started).toEqual([requestId]);
 });
 
 test.each([
@@ -769,7 +835,9 @@ test('a pending start whose trigger file was removed is refused on its item', as
   await expectRemovedRefusal(setupped, receiptId);
   // The retry the stop offers starts it once the binding is registered again unchanged.
   await trigger(afterA({ issue: { input: 'issue' } }));
-  expect(await retryRefusedStart(setupped.host, receiptId)).toMatchObject({ kind: 'retried' });
+  expect(
+    await retryRefusedStart(setupped.host, keptMessageRetry(setupped.host, {}), receiptId)
+  ).toMatchObject({ kind: 'retried' });
 });
 
 /**
@@ -793,6 +861,27 @@ async function queueElsewhere(setupped: Setup) {
 test('a queued start on a host whose only trigger file was removed is refused on its item', async () => {
   const setupped = await setup();
   const receiptId = await queueElsewhere(setupped);
+  await setupped.pass('elsewhere');
+
+  await expectRemovedRefusal(setupped, receiptId, 'elsewhere');
+});
+
+test('a start with no trigger file on a host only an observing event binding names is refused on its item', async () => {
+  const setupped = await setup();
+  await stage(['issue']);
+  await trigger(afterA({ issue: { input: 'issue' } }), 1, 'stage-b', { hostId: 'elsewhere' });
+  const receiptId = await endA(setupped, 'Fix the login page');
+  // Gone before any command read the host from it.
+  await rm(join(getTriggersPath(), 'stage-b.json'));
+  await writeEventFiles([
+    {
+      sourceInstanceId: 'forge',
+      module: 'archon:github',
+      config: {},
+      observe: { everySeconds: 60 },
+      bindings: [{ binding: { bindingId: 'label', hostId: 'elsewhere' } }],
+    },
+  ]);
   await setupped.pass('elsewhere');
 
   await expectRemovedRefusal(setupped, receiptId, 'elsewhere');
@@ -857,6 +946,40 @@ test('a start refused after its causing run was deleted is listed, with the reas
   expect(await setupped.store.listRefusedStarts()).toMatchObject([
     { receiptId, workflow: 'stage-b', itemKey: 'issue-1' },
   ]);
+});
+
+test('on a replaced engine a refusal by the trigger file waits for the installed one, and an unreadable file is still tried', async () => {
+  const setupped = await setup();
+  await stage(['issue']);
+  await trigger(afterA({ issue: { input: 'issue' } }));
+  const receiptId = await endA(setupped, 'Fix the login page');
+  const file = join(getTriggersPath(), 'stage-b.json');
+  const registered = await readFile(file, 'utf8');
+  const changed = spyOn(engineFingerprint, 'engineChangedSinceLoad').mockReturnValue(true);
+  try {
+    await writeFile(file, '{ not json');
+    for (let pass = 0; pass < 2; pass += 1)
+      await expect(setupped.pass()).rejects.toBeInstanceOf(ResourceStartDrainError);
+    expect(await bindingIn(setupped, receiptId)).toMatchObject({
+      status: 'pending',
+      error: expect.stringMatching(/installed engine.*stage-b\.json/),
+    });
+
+    await rm(file);
+    await expect(setupped.pass()).rejects.toBeInstanceOf(ResourceStartDrainError);
+    expect(await bindingIn(setupped, receiptId)).toMatchObject({
+      status: 'pending',
+      error: expect.stringMatching(/installed engine/),
+    });
+    expect(setupped.refusedStarts).toEqual([]);
+
+    await writeFile(file, registered);
+    changed.mockReturnValue(false);
+    await setupped.pass();
+    expect(setupped.started).toHaveLength(1);
+  } finally {
+    changed.mockRestore();
+  }
 });
 
 test('an unreadable trigger file of another source does not affect a start whose own file is found', async () => {
@@ -926,7 +1049,10 @@ async function settleAsk(
     ...runs,
     ...(handoff ? { id: handoff.runId } : {}),
     workflow_name: 'plan',
-    ...(handoff ? { metadata: asksCheckoutMetadata({ handoff, worktree: project }) } : {}),
+    metadata: {
+      inputs: { issue: 'Fix the login page' },
+      ...(handoff ? asksCheckoutMetadata({ handoff, worktree: project }) : {}),
+    },
   });
   await store.claimPendingWorkflowRun(run.id);
   await store.completeWorkflowRun(run.id, { duration_ms: 1 }, undefined, {
@@ -964,6 +1090,75 @@ test('a pending start of settled asks is rebuilt from the answers when its file 
   expect(status).toBe('admitted');
   expect(inputs).toMatchObject({ decision: expect.stringContaining('Keep the flag?') });
 });
+
+/** A failed run of stage-a on issue-1 given an issue, and the receipt its failure writes. */
+async function failA({ store, runs, onDeps }: Setup): Promise<string> {
+  const inputs = { issue: 'Fix the login page' };
+  const run = await store.createWorkflowRun({
+    ...runs,
+    workflow_name: 'stage-a',
+    metadata: { inputs },
+  });
+  await store.claimPendingWorkflowRun(run.id);
+  const claimed = await store.getWorkflowRun(run.id);
+  if (!claimed) throw new Error('run missing');
+  const [receipt] = await createRunFailedStarts({
+    ...onDeps,
+    endedCheckout: () => Promise.reject(new Error('no checkout here')),
+    readItemAnswers: () => Promise.reject(new Error('no answers here')),
+  })({ run: claimed, declaredInputs: ['issue'], inputs, failure: 1 });
+  if (!receipt) throw new Error('no start matched');
+  await store.failWorkflowRun(run.id, 'boom');
+  return (await store.acceptStartReceipt(receipt)).receiptId;
+}
+
+// Each starts stage-b with an `issue` that is not the run's own input, until its file is edited.
+for (const [event, workflowName, first, cause] of [
+  ['runFailed', 'stage-a', { item: 'key' }, failA],
+  ['asksSettled', 'plan', { answers: true }, settleAsk],
+] as const) {
+  const reading = (issue: Record<string, unknown>) => ({
+    [event]: {
+      workflowName,
+      ...(event === 'asksSettled' ? { settled: 'any' } : {}),
+      inputs: { issue },
+    },
+  });
+  /** A pending start whose file is edited to read the run's input `name`, after a pass. */
+  const editedToRead = async (name: string) => {
+    const setupped = await setup();
+    await writeFile(
+      join(project, '.archon/workflows/plan.yaml'),
+      'name: plan\ndescription: Plan\ninputs:\n  issue: { required: true }\nnodes:\n  - id: a\n    bash: echo a\n'
+    );
+    await stage(['issue']);
+    await trigger(reading(first));
+    const receiptId = await cause(setupped);
+    await trigger(reading({ input: name }));
+    await setupped.pass();
+    return { setupped, receiptId };
+  };
+
+  test(`a pending ${event} start whose file now reads an undeclared input is refused`, async () => {
+    const { setupped, receiptId } = await editedToRead('isue');
+    expect(setupped.started).toEqual([]);
+    expect(setupped.refusedStarts).toMatchObject([{ receiptId, reason: 'inputs_unmapped' }]);
+    expect((await setupped.store.getStartReceipt(receiptId))?.bindings[0]).toMatchObject({
+      status: 'rejected',
+      error: expect.stringContaining(
+        `input 'issue' reads 'isue', which '${workflowName}' does not declare`
+      ),
+    });
+  });
+
+  test(`a pending ${event} start whose file now reads a declared input starts with it`, async () => {
+    const { setupped, receiptId } = await editedToRead('issue');
+    expect(await startedInputs(setupped, receiptId)).toEqual({
+      status: 'admitted',
+      inputs: { issue: 'Fix the login page' },
+    });
+  });
+}
 
 test('a pending start of settled asks whose file newly takes a checkout without a hand-off is refused', async () => {
   const setupped = await setup();
@@ -1061,4 +1256,185 @@ test('a returned start whose source cannot be removed is reported, and the start
   const reported = await pass().catch((error: unknown) => error);
   expect(started).toEqual([next.run.id]);
   expect(reported).toBeInstanceOf(ResourceStartDrainError);
+});
+
+/** The triggers directory cannot be listed while `call` runs: a file is in its place. */
+async function withBusyTriggers<T>(call: () => Promise<T>): Promise<T> {
+  const away = `${getTriggersPath()}-away`;
+  await rename(getTriggersPath(), away);
+  await writeFile(getTriggersPath(), '');
+  try {
+    return await call();
+  } finally {
+    await rm(getTriggersPath());
+    await rename(away, getTriggersPath());
+  }
+}
+
+/** What attention lists of hosts that could not start waiting work. */
+const listedHosts = async ({ store }: Setup) =>
+  drainFailedItems(store, await store.listFailedHostDrains(), []);
+
+/** Two pending starts of stage-b, oldest first. */
+async function twoPending(setupped: Setup): Promise<[string, string]> {
+  await stage(['issue']);
+  await trigger(afterA({ issue: { input: 'issue' } }));
+  return [await endA(setupped, 'one'), await endA(setupped, 'two')];
+}
+
+const bindingIn = async ({ store }: Setup, receiptId: string) =>
+  (await store.getStartReceipt(receiptId))?.bindings[0];
+
+test('a start a fault stopped keeps the reason and is listed, until a later drain starts it', async () => {
+  const setupped = await setup();
+  const receipts = await twoPending(setupped);
+  const { host, store } = setupped;
+  const reason = expect.stringContaining('ENOTDIR');
+
+  // As the command that wrote it prepares it: no drain of the host is recorded.
+  await withBusyTriggers(() =>
+    startReceiptBindings(
+      { ...host, hostId: 'host', startAdmitted: async () => null },
+      new Set([receipts[0]])
+    ).catch(() => undefined)
+  );
+  expect(await bindingIn(setupped, receipts[0])).toMatchObject({
+    status: 'pending',
+    error: reason,
+  });
+  const start = { kind: 'trigger', bindingId: 'stage-b', workflow: 'stage-b' };
+  const [item, ...others] = await listedHosts(setupped);
+  expect(others).toEqual([]);
+  expect(item).toMatchObject({
+    host: { hostId: 'host', cause: null, failedAt: null },
+    pausedAt: (await store.getStartReceipt(receipts[0]))?.receivedAt,
+    starts: [{ ...start, receiptId: receipts[0], reason }],
+    drainWith: 'archon trigger drain --host host',
+  });
+  // With no waker running, `no_waker` lists only the other one: each start is listed once.
+  expect(await installNoWakerItems(store, 'wakes_none')).toMatchObject([
+    { starts: [{ ...start, receiptId: receipts[1], reason: null }] },
+  ]);
+
+  // A failed drain of the host lists its starts in the same one item.
+  await withBusyTriggers(() => setupped.pass().catch(() => undefined));
+  expect(await listedHosts(setupped)).toMatchObject([
+    {
+      host: { hostId: 'host', cause: reason },
+      starts: receipts.map(receiptId => ({ ...start, receiptId, reason })),
+    },
+  ]);
+
+  await setupped.pass();
+  // Both starts are on one item, so the second waits its turn there.
+  expect(setupped.started).toHaveLength(1);
+  for (const [index, status] of ['admitted', 'queued'].entries())
+    expect(await bindingIn(setupped, receipts[index]!)).toMatchObject({
+      error: null,
+      disposition: { status },
+    });
+  expect(await listedHosts(setupped)).toEqual([]);
+  const { rows } = await getDatabase().query('SELECT id FROM remote_agent_start_receipts');
+  expect(rows).toHaveLength(2);
+});
+
+test('a fault before the claim is stored on each start, once, and does not end the pass', async () => {
+  const setupped = await setup();
+  const receipts = await twoPending(setupped);
+  const { host, store } = setupped;
+  let faults = 0;
+  let written = 0;
+  const pass = () =>
+    drainResourceStartHost({
+      ...host,
+      deps: {
+        ...host.deps,
+        store: {
+          ...store,
+          holdsKeeping: async () => {
+            faults += 1;
+            throw new Error('the store is busy');
+          },
+          resetStartBindingPreparation: async input => {
+            written += 1;
+            return store.resetStartBindingPreparation(input);
+          },
+        },
+      },
+      hostId: 'host',
+      startAdmitted: async () => null,
+    }).catch((error: unknown) => error);
+  // Any hold makes a pass ask, of each start, what keeps it.
+  await store.setHold({
+    target: {
+      scope: 'project',
+      projectKey: 'elsewhere',
+      project: { id: 'elsewhere', name: 'elsewhere' },
+    } as never,
+    setBy: 'operator',
+    reason: null,
+  });
+  await pass();
+  await pass();
+  expect(faults).toBe(4);
+  expect(written).toBe(2);
+  for (const receiptId of receipts)
+    expect(await bindingIn(setupped, receiptId)).toMatchObject({
+      status: 'pending',
+      error: 'the store is busy',
+    });
+});
+
+test('while the holds cannot be read nothing starts, and each waiting start stores that, its secrets masked', async () => {
+  registerSecret('hold-store-secret-1234');
+  const setupped = await setup();
+  const [receiptId] = await twoPending(setupped);
+  const { host, store } = setupped;
+  const pass = (listHolds: typeof store.listHolds) =>
+    drainResourceStartHost({
+      ...host,
+      deps: { ...host.deps, store: { ...store, listHolds } },
+      hostId: 'host',
+      startAdmitted: async () => null,
+    });
+  await expect(
+    pass(async () => {
+      throw new Error('the holds are busy at hold-store-secret-1234');
+    })
+  ).rejects.toThrow();
+  expect(await bindingIn(setupped, receiptId)).toMatchObject({
+    status: 'pending',
+    error: 'the holds are busy at [REDACTED]',
+  });
+  await pass(store.listHolds);
+  expect(await bindingIn(setupped, receiptId)).toMatchObject({
+    error: null,
+    disposition: { status: 'admitted' },
+  });
+});
+
+test('a reason the store does not take is reported as unrecorded, without the fault', async () => {
+  const setupped = await setup();
+  const [receiptId] = await twoPending(setupped);
+  const { host, store } = setupped;
+  const error = await withBusyTriggers(() =>
+    startReceiptBindings(
+      {
+        ...host,
+        deps: {
+          ...host.deps,
+          store: {
+            ...store,
+            resetStartBindingPreparation: async () => {
+              throw new Error('disk full');
+            },
+          },
+        },
+        hostId: 'host',
+        startAdmitted: async () => null,
+      },
+      new Set([receiptId])
+    ).catch((caught: unknown) => caught)
+  );
+  expect(unrecordedFaults([error])).toEqual([new Error('disk full')]);
 });

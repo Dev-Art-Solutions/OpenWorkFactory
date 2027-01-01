@@ -1,7 +1,7 @@
 // @archon-test-isolated
 import { createEscalationStore } from '../../pause-test-utils';
 import { describe, it, expect, beforeEach, afterEach, mock, setSystemTime } from 'bun:test';
-import { mkdir } from 'fs/promises';
+import { mkdir, rm, symlink, writeFile } from 'fs/promises';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -13,6 +13,7 @@ import {
   dagOptions,
   makeWorkflowRun,
   persistedEvents,
+  setMockArtifactHome,
 } from '../../test-utils';
 import { executeDagWorkflow } from '../../../dag-executor';
 import { workflowWaitContextSchema, type WorkflowWaitContext } from '../../../schemas';
@@ -152,6 +153,36 @@ describe('executeDagWorkflow -- durable wait node', () => {
       expect.objectContaining({ owner: 'node', nodeId: 'deploy', event: 'deploy:prod' }),
       { kind: 'started', stepName: 'deploy' }
     );
+  });
+
+  it("fills the run's variables in a question and its labels, and leaves an event name as written", async () => {
+    const pausedOn = async (wait: Record<string, unknown>) => {
+      const store = createMockStore();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          platform: createMockPlatform(),
+          conversationId: 'conv-wait-variables',
+          cwd: testDir,
+          workflow: { name: 'wait-variables', nodes: [{ id: 'ask', kind: 'wait', wait } as never] },
+          workflowRun: makeWorkflowRun('run-7'),
+        })
+      );
+      return (store.pauseWorkflowRunForWait as ReturnType<typeof mock>).mock.calls[0]?.[1];
+    };
+
+    expect(
+      await pausedOn({
+        attention: 'Read it with: archon workflow get $WORKFLOW_ID (onto $BASE_BRANCH)',
+        labels: { run: '$WORKFLOW_ID' },
+      })
+    ).toMatchObject({
+      message: 'Read it with: archon workflow get run-7 (onto $BASE_BRANCH)',
+      labels: { run: 'run-7' },
+    });
+    expect(await pausedOn({ event: 'done:$WORKFLOW_ID', deadline_ms: 60_000 })).toMatchObject({
+      event: 'done:$WORKFLOW_ID',
+    });
   });
 
   it('pauses an attention wait with a rendered message, a pause id and its form', async () => {
@@ -674,6 +705,100 @@ describe('executeDagWorkflow -- durable wait node', () => {
     );
   });
 
+  describe('a question that names files', () => {
+    beforeEach(() => {
+      setMockArtifactHome(testDir);
+    });
+    afterEach(() => {
+      setMockArtifactHome('/nonexistent/home');
+    });
+
+    /** Run a wait that names `path`, which an earlier node gives, in a run with artifacts. */
+    const ask = async (path: string, wait?: WorkflowWaitContext) => {
+      const store = createMockStore();
+      const outputRoot = join(testDir, 'workspaces', 'proj');
+      const artifactsDir = join(outputRoot, 'artifacts', 'runs', 'files-run');
+      await mkdir(artifactsDir, { recursive: true });
+      await writeFile(join(testDir, 'secret.md'), 'secret');
+      await rm(join(artifactsDir, 'link.md'), { force: true });
+      await symlink(join(testDir, 'secret.md'), join(artifactsDir, 'link.md'));
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          artifactsDir,
+          workflow: {
+            name: 'files-test',
+            nodes: [
+              { id: 'plan', kind: 'exec', runtime: 'sh', script: `printf '%s' '${path}'` },
+              {
+                id: 'ask',
+                kind: 'wait',
+                depends_on: ['plan'],
+                wait: {
+                  attention: 'Ok?',
+                  form: 'approval',
+                  artifacts: [
+                    { type: 'archon_artifact', run_id: '$WORKFLOW_ID', path: '$plan.output' },
+                  ],
+                },
+              },
+            ],
+          },
+          ...(wait === undefined
+            ? {}
+            : { priorCompletedNodes: new Map([['unrelated', { output: 'x' }]]) }),
+          workflowRun: makeWorkflowRun('files-run', {
+            output_root: outputRoot,
+            metadata: wait === undefined ? {} : { wait },
+          }),
+        })
+      );
+      return store;
+    };
+
+    it('pauses and says a named file is missing', async () => {
+      const store = await ask('plan.md');
+      expect(store.pauseWorkflowRunForWait.mock.calls[0]?.[1]).toMatchObject({
+        artifacts: [
+          { type: 'archon_artifact', run_id: 'files-run', path: 'plan.md', unavailable: 'missing' },
+        ],
+      });
+    });
+
+    it('fails the node instead of asking when a named file leads outside', async () => {
+      const store = await ask('link.md');
+      expect(store.pauseWorkflowRunForWait).not.toHaveBeenCalled();
+      const failed = persistedEvents(store).find(
+        event => event.event_type === 'node_failed' && event.step_name === 'ask'
+      );
+      expect(String(failed?.data?.error)).toContain("outside this run's artifacts directory");
+    });
+
+    it('asks again when it names another file, and keeps the answer when only its state changed', async () => {
+      const answered = (path: string): WorkflowWaitContext => ({
+        owner: 'node',
+        nodeId: 'ask',
+        kind: 'attention',
+        waitingSince: '2026-08-24T10:00:00.000Z',
+        message: 'Ok?',
+        pauseId: 'ask-1',
+        form: 'approval',
+        artifacts: [{ type: 'archon_artifact', run_id: 'files-run', path }],
+        answer: { decision: 'approve', text: '' },
+        answeredVia: 'cli',
+        answeredAt: '2026-08-24T10:05:00.000Z',
+      });
+      const renamed = await ask('plan-2.md', answered('plan.md'));
+      expect(renamed.pauseWorkflowRunForWait.mock.calls[0]?.[1]).toMatchObject({
+        reaskedFrom: 'ask-1',
+      });
+      const same = await ask('plan.md', answered('plan.md'));
+      expect(same.pauseWorkflowRunForWait).not.toHaveBeenCalled();
+      expect(same.clearWorkflowWaitContext).toHaveBeenCalled();
+    });
+  });
+
   // An answer belongs to the question it answered. When a dependency re-executes on
   // the resume that applies the answer, the question the wait would ask now is not the
   // one that was answered, so the stored answer must not complete the wait.
@@ -929,6 +1054,85 @@ describe('executeDagWorkflow -- durable wait node', () => {
 
   // A question built from a value that changes on every resume would otherwise be asked
   // forever. An answer to a question already re-asked once applies.
+  it('stores the deadline of a question under a key an older binary can ignore', async () => {
+    const store = createMockStore();
+    const before = Date.now();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        conversationId: 'conv-attention-deadline',
+        cwd: testDir,
+        workflow: {
+          name: 'attention-deadline-test',
+          nodes: [
+            {
+              id: 'ask',
+              kind: 'wait',
+              wait: { attention: 'Ship it?', form: 'approval', deadline_ms: 60_000 },
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun('attention-deadline'),
+      })
+    );
+    const paused = store.pauseWorkflowRunForWait.mock.calls[0]?.[1] as WorkflowWaitContext;
+    if (paused.kind !== 'attention') throw new Error('Expected an attention wait');
+    expect(Date.parse(paused.deadlineAt ?? '')).toBeGreaterThanOrEqual(before + 60_000);
+    // `resumeAt` on an attention wait makes the whole wait unreadable to an older binary.
+    expect(paused).not.toHaveProperty('resumeAt');
+  });
+
+  it('completes an expired question as expired, even when the question changed since', async () => {
+    const store = createMockStore();
+    const persisted: WorkflowWaitContext = {
+      owner: 'node',
+      nodeId: 'ask',
+      kind: 'attention',
+      waitingSince: '2026-08-24T10:00:00.000Z',
+      message: 'Ship it? prior says old',
+      pauseId: 'ask-1',
+      form: 'approval',
+      deadlineAt: '2026-08-24T10:05:00.000Z',
+      answer: { decision: 'expired', text: '' },
+      answeredVia: 'engine',
+      answeredAt: '2026-08-24T10:05:01.000Z',
+    };
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(store),
+        conversationId: 'conv-attention-expired',
+        cwd: testDir,
+        workflow: {
+          name: 'attention-expired-test',
+          nodes: [
+            { id: 'prior', kind: 'exec', runtime: 'sh', script: 'printf new' },
+            {
+              id: 'ask',
+              kind: 'wait',
+              depends_on: ['prior'],
+              wait: {
+                attention: 'Ship it? prior says $prior.output',
+                form: 'approval',
+                deadline_ms: 300_000,
+              },
+            },
+          ],
+        },
+        priorCompletedNodes: new Map([['unrelated', { output: 'x' }]]),
+        workflowRun: makeWorkflowRun('attention-expired', { metadata: { wait: persisted } }),
+      })
+    );
+    expect(store.pauseWorkflowRunForWait).not.toHaveBeenCalled();
+    expect(store.clearWorkflowWaitContext).toHaveBeenCalledWith(
+      'attention-expired',
+      persisted,
+      expect.objectContaining({
+        result: expect.objectContaining({ status: 'expired' }),
+        answer: { decision: 'expired', text: '' },
+      })
+    );
+  });
+
   it('applies the answer to a re-asked question even when the question changed again', async () => {
     const store = createMockStore();
     const persisted: WorkflowWaitContext = {

@@ -12,16 +12,21 @@ import { bunTestCommand, bunTestEnv } from './bun-test-command';
 import {
   planRequestedRuns,
   planShard,
-  rootTestEnv,
-  runsPackTests,
   planStepCommand,
+  planStepPackages,
   ROOT_TEST_PLAN,
   type RootTestStep,
   PACKAGE_TEST_RUNNER,
+  rootStepSelectors,
   testSetRuns,
   testSetFiles,
 } from './repo-tests';
-import { SCHEDULED_TEST_DIRECTIVE, WINDOWS_TEST_DIRECTIVE } from './package-test-groups';
+import { workspacePackages } from './type-check';
+import {
+  POSTGRES_TEST_DIRECTIVE,
+  SCHEDULED_TEST_DIRECTIVE,
+  WINDOWS_TEST_DIRECTIVE,
+} from './package-test-groups';
 
 const REPO_ROOT = join(import.meta.dir, '..');
 const fromRoot = (path: string): string => join(REPO_ROOT, path);
@@ -50,7 +55,7 @@ describe('planRequestedRuns', () => {
     expect(runs[0].args).toEqual(['./scripts/test-inventory.test.ts']);
   });
 
-  test.each(['.archon/scripts', '.archon/scripts/', 'scripts', 'scripts/'])(
+  test.each(['scripts', 'scripts/', '.archon/workflows'])(
     'routes the root-owned directory %s',
     selector => {
       expect(planRequestedRuns([selector])).toEqual([
@@ -77,14 +82,14 @@ describe('planRequestedRuns', () => {
     const runs = planRequestedRuns([
       fromRoot('packages/isolation/src/resolver.test.ts'),
       fromRoot('packages/paths/src/skills.test.ts'),
-      fromRoot('packages/isolation/src/pr-state.test.ts'),
+      fromRoot('packages/isolation/src/factory.test.ts'),
     ]);
 
     expect(runs.map((run): string => run.owner.label)).toEqual([
       'packages/isolation',
       'packages/paths',
     ]);
-    expect(runs[0].args).toEqual(['src/resolver.test.ts', 'src/pr-state.test.ts']);
+    expect(runs[0].args).toEqual(['src/resolver.test.ts', 'src/factory.test.ts']);
     expect(runs[1].args).toEqual(['src/skills.test.ts']);
   });
 
@@ -173,14 +178,17 @@ describe('testSetFiles', () => {
     write('packages/a/src/marked.test.ts', `${WINDOWS_TEST_DIRECTIVE}\n`);
     write('packages/a/src/unmarked.test.ts', '');
     write('packages/a/src/scheduled.test.ts', `${SCHEDULED_TEST_DIRECTIVE}\n`);
+    write('packages/a/src/postgres.test.ts', `${POSTGRES_TEST_DIRECTIVE}\n`);
     write('scripts/marked.test.ts', `${WINDOWS_TEST_DIRECTIVE}\n`);
-    write('.archon/scripts/__tests__/unmarked.test.ts', '');
+    write('.archon/workflows/pack/stage/marked.test.ts', `${WINDOWS_TEST_DIRECTIVE}\n`);
 
     expect(testSetFiles('windows', root)).toEqual([
+      '.archon/workflows/pack/stage/marked.test.ts',
       'packages/a/src/marked.test.ts',
       'scripts/marked.test.ts',
     ]);
     expect(testSetFiles('scheduled', root)).toEqual(['packages/a/src/scheduled.test.ts']);
+    expect(testSetFiles('postgres', root)).toEqual(['packages/a/src/postgres.test.ts']);
   });
 });
 
@@ -195,19 +203,13 @@ describe('testSetRuns', () => {
       JSON.stringify({ scripts: { test: PACKAGE_TEST_RUNNER } })
     );
     const runs = testSetRuns(
-      [
-        'packages/a/src/x.test.ts',
-        'packages/a/src/y.test.ts',
-        'scripts/s.test.ts',
-        '.archon/scripts/__tests__/p.test.ts',
-      ],
+      ['packages/a/src/x.test.ts', 'packages/a/src/y.test.ts', 'scripts/s.test.ts'],
       'scheduled',
       root
     );
     expect(runs.map(({ owner, args }) => ({ label: owner.label, args }))).toEqual([
       { label: 'packages/a', args: ['--scheduled'] },
       { label: 'scripts', args: ['./scripts/s.test.ts'] },
-      { label: '.archon/scripts', args: ['./.archon/scripts/__tests__/p.test.ts'] },
     ]);
   });
 
@@ -225,7 +227,7 @@ describe('testSetRuns', () => {
 });
 
 describe('planShard', () => {
-  test.each(['cli', 'core', 'packages', 'scripts', 'pack'] as const)(
+  test.each(['cli', 'core', 'packages', 'scripts'] as const)(
     '--plan %s selects that shard',
     shard => {
       expect(planShard(['--plan', shard])).toBe(shard);
@@ -236,7 +238,7 @@ describe('planShard', () => {
     'rejects the malformed request %j',
     requested => {
       expect(() => planShard(requested)).toThrow(
-        'Usage: bun run test --plan <cli|core|packages|scripts|pack>'
+        'Usage: bun run test --plan <cli|core|packages|scripts>'
       );
     }
   );
@@ -246,49 +248,20 @@ describe('planShard', () => {
   });
 });
 
-describe('rootTestEnv', () => {
-  test('publishes the given CLI for pack tests, even when a host CLI is inherited', () => {
-    const cli = ['/tmp/archon-test-cli-x/archon'];
-    expect(JSON.parse(rootTestEnv(cli, {}).ARCHON_CLI_COMMAND ?? '')).toEqual(cli);
-    expect(
-      JSON.parse(rootTestEnv(cli, { ARCHON_CLI_COMMAND: '["archon"]' }).ARCHON_CLI_COMMAND ?? '')
-    ).toEqual(cli);
-  });
-});
-
-describe('runsPackTests', () => {
-  test('only the pack step and selectors under .archon/scripts/ get the compiled test CLI', () => {
-    const steps: readonly RootTestStep[] = ROOT_TEST_PLAN;
-    expect(
-      steps
-        .filter(step => step.kind === 'root' && runsPackTests(step.selectors))
-        .map(step => step.shard)
-    ).toEqual(['pack']);
-    expect(runsPackTests(['./.archon/scripts/__tests__/split.test.ts'])).toBe(true);
-    expect(runsPackTests(['./scripts/repo-tests.test.ts', '.archon/scripts/'])).toBe(true);
-    expect(runsPackTests(['./scripts/', './scripts/repo-tests.test.ts'])).toBe(false);
-    expect(runsPackTests([])).toBe(false);
-  });
-});
-
 describe('planStepCommand', () => {
-  test('the workspaces step leaves out exactly the packages that run alone', () => {
+  test('the workspace steps together run every tested package exactly once', () => {
     const steps: readonly RootTestStep[] = ROOT_TEST_PLAN;
-    const solo = steps.flatMap(step => (step.kind === 'workspace' ? [step.package] : []));
-    expect(solo.length).toBeGreaterThan(0);
-    for (const step of steps) {
-      if (step.kind === 'workspace') {
-        expect(planStepCommand(step)).toEqual(['bun', '--filter', step.package, 'test']);
-      }
-      if (step.kind === 'workspaces') {
-        expect(planStepCommand(step)).toEqual([
-          'bun',
-          ...solo.flatMap(name => ['--filter', `!${name}`]),
-          '--parallel',
-          'test',
-        ]);
-      }
-    }
+    const planned = steps.flatMap(step =>
+      step.kind === 'root' ? [] : planStepPackages(step).map(({ name }) => name)
+    );
+    const tested = workspacePackages().filter(({ scripts }) => scripts?.test !== undefined);
+    expect(planned.sort()).toEqual(tested.map(({ name }) => name).sort());
+  });
+
+  test('a step that names a missing package is refused, not run as a bare `bun test`', () => {
+    expect(() =>
+      planStepCommand({ kind: 'workspace', shard: 'cli', package: '@archon/renamed' })
+    ).toThrow('matches no package');
   });
 
   const track = trackTempRoots();
@@ -298,10 +271,54 @@ describe('planStepCommand', () => {
     mkdirSync(join(root, 'scripts'));
     writeFileSync(join(root, 'scripts/a.test.ts'), '');
     const step = { kind: 'root', shard: 'scripts', selectors: ['./scripts/'] } as const;
-    expect(planStepCommand(step, root).slice(-1)).toEqual(['./scripts/']);
+    expect(rootStepSelectors(step, root)).toEqual(['./scripts/']);
 
     writeFileSync(join(root, 'scripts/slow.test.ts'), `${SCHEDULED_TEST_DIRECTIVE}\n`);
-    expect(planStepCommand(step, root).slice(-1)).toEqual(['./scripts/a.test.ts']);
+    expect(rootStepSelectors(step, root)).toEqual(['./scripts/a.test.ts']);
+  });
+
+  test('a failed package and a killed runner leave the others running, and both are listed', () => {
+    const root = track(mkdtempSync(join(tmpdir(), 'plan-step-')));
+    const write = (path: string, source: string): void => {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), source);
+    };
+    const runner = `bun run ${JSON.stringify(fromRoot('scripts/package-tests.ts').replaceAll('\\', '/'))}`;
+    const pack = (name: string, script: string): void =>
+      write(`packages/${name}/package.json`, JSON.stringify({ name, scripts: { test: script } }));
+    write('package.json', JSON.stringify({ name: 'root', workspaces: ['packages/*'] }));
+    pack('fails', runner);
+    write(
+      'packages/fails/src/a.test.ts',
+      `import { test } from 'bun:test';\ntest('breaks', () => { throw new Error('expected'); });`
+    );
+    pack('dies', 'bun die.ts');
+    write('packages/dies/die.ts', `process.kill(process.pid, 'SIGKILL');`);
+    pack('later', runner);
+    write(
+      'packages/later/src/a.test.ts',
+      `import { test } from 'bun:test';\nimport { writeFileSync } from 'node:fs';\ntest('ends', async () => { await Bun.sleep(1500); writeFileSync('ended', ''); });`
+    );
+    write(
+      'run.ts',
+      `import { runPlanStep } from ${JSON.stringify(fromRoot('scripts/repo-tests.ts'))};
+       import { withTestResults } from ${JSON.stringify(fromRoot('scripts/test-results.ts'))};
+       const step = { kind: 'workspaces', shard: 'packages' };
+       process.exitCode = await withTestResults(results => runPlanStep(step, results, ${JSON.stringify(root)}));`
+    );
+
+    const result = Bun.spawnSync([process.execPath, join(root, 'run.ts')], {
+      cwd: root,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(existsSync(join(root, 'packages/later/ended'))).toBe(true);
+    const list = result.stdout.toString().split('=== Failing tests ===')[1];
+    expect(list.match(/✖/g)).toHaveLength(2);
+    expect(list).toContain('✖ fails ');
+    expect(list).toContain('a.test.ts > breaks');
+    expect(list).toContain('✖ packages/dies: its test runner ended before it finished');
   });
 });
 
@@ -311,7 +328,7 @@ describe('planStepCommand', () => {
  *
  * Each assertion fails on a one-line regression: returning 0 from the zero-owner branch
  * answers a mistyped path with success, which is the defect this runner exists to remove,
- * and dropping the `code !== 0` check turns a failing suite into a green run.
+ * and dropping the first failure's code turns a failing suite into a green run.
  *
  * `runPlan`'s loop shares that propagation shape, but exercising it would run every suite
  * in the repository. It stays uncovered here by choice, not by oversight.
@@ -371,7 +388,7 @@ describe('repo-tests exit codes', () => {
     const { exitCode, stderr } = invoke(['--plan', 'nope']);
 
     expect(exitCode).toBe(1);
-    expect(stderr).toContain('Usage: bun run test --plan <cli|core|packages|scripts|pack>');
+    expect(stderr).toContain('Usage: bun run test --plan <cli|core|packages|scripts>');
   });
 
   test('propagates a failing run instead of reporting success', () => {
@@ -504,7 +521,7 @@ for (const second of ['package', 'root']) {
   });
 }
 
-test('root JUnit includes a failing owner and stops before unstarted owners', () => {
+test('a root request runs the owners after a failing one, and its JUnit report holds them all', () => {
   const root = track(mkdtempSync(join(tmpdir(), 'root-junit-')));
   const report = join(root, 'failure.xml');
   const result = Bun.spawnSync(
@@ -524,7 +541,9 @@ test('root JUnit includes a failing owner and stops before unstarted owners', ()
   expect(xml).toContain('<testcase name="returns empty paths and missing for undefined input"');
   expect(xml).toContain('no-matching-file.test.ts');
   expect(xml).toContain('<error');
-  expect(xml).not.toContain('bun-test-command.test.ts');
+  expect(xml).toContain('sets the default per-test budget');
+  const list = result.stdout.toString().split('=== Failing tests ===')[1];
+  expect(list).toContain('no-matching-file.test.ts');
 });
 
 for (const secondFile of [

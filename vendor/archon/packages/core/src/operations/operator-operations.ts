@@ -32,12 +32,20 @@ import { nodeSessionOperationEntries } from './node-session-operations';
 import { operatorTokenOperationEntries } from './operator-token-operations';
 import { oauthGrantOperationEntries } from './oauth-grant-operations';
 import { whoamiOperationEntries } from './whoami-operation';
+import type { WorkflowGithubDeps } from '@archon/workflows/run-credential-env';
 import type { AnyOperation, TableDeps } from './operation';
 import type { OperatorDeclarations, OperatorOperationName } from './operator-declarations';
+import type { WorkflowOperations } from './workflow-operations';
 import { trackerOperationEntries } from './tracker-operations';
+import { startOperationEntries } from './start-operations';
 import { triggerOperationEntries } from './trigger-operations';
 import { runOperationEntries } from './run-operations';
+import { runEndProcessesOperationEntries } from './run-end-processes-operation';
+import { runGetOperationEntries } from './run-get-operation';
+import { runListEndedOperationEntries } from './run-list-ended-operation';
+import { runListOperationEntries } from './run-list-operation';
 import { runCleanupOperationEntries } from './run-cleanup-operations';
+import { workflowValidateOperationEntries } from './workflow-validate-operation';
 
 export type { OperatorOperationName } from './operator-declarations';
 
@@ -58,9 +66,15 @@ export const operatorOperations = operatorTable({
   ...attentionClaimOperationEntries,
   ...eventWaitOperationEntries,
   ...projectOperationEntries,
+  ...workflowValidateOperationEntries,
+  ...startOperationEntries,
   ...triggerOperationEntries,
   ...eventOperationEntries,
   ...runOperationEntries,
+  ...runEndProcessesOperationEntries,
+  ...runGetOperationEntries,
+  ...runListOperationEntries,
+  ...runListEndedOperationEntries,
   ...runCleanupOperationEntries,
   ...nodeSessionOperationEntries,
   ...itemConfigOperationEntries,
@@ -85,5 +99,12 @@ export const operatorOperations = operatorTable({
   ...oauthGrantOperationEntries,
 });
 export type OperatorOperations = typeof operatorOperations;
-/** What the table's operations read, all together. */
-export type OperatorDeps = TableDeps<OperatorOperations>;
+/**
+ * What a host hands the table and chat: what the table's operations read, all together, and
+ * two things chat reads that are no operation of their own. `/reset` abandons a conversation's
+ * runs, and a turn resolves its GitHub access with `turnGithub`, as the host's runs do.
+ */
+export type OperatorDeps = TableDeps<OperatorOperations> & {
+  operations: Pick<WorkflowOperations, 'abandonResumableRunsForConversation'>;
+  turnGithub: WorkflowGithubDeps;
+};

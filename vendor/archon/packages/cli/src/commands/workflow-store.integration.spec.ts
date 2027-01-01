@@ -82,14 +82,14 @@ async function startRun(
   });
   if (registered.status !== 'registered') throw new Error('project add refused');
   const { operatorOperationCommand } = await import('./operator-operations');
-  const { triggerCommand } = await import('./trigger');
+  const { startCommand } = await import('./start');
   const flags = { workflow, project: registered.result.codebaseId, message };
   expect(await operatorOperationCommand(host, 'runStart', flags, true, process.env, project)).toBe(
     0
   );
   const [start, ...more] = queuedStarts();
   if (!start || more.length > 0) throw new Error('Expected one admitted start');
-  await triggerCommand(host, 'execute', [start.requestId], { host: start.hostId });
+  await startCommand(host, 'execute', [start.requestId], { host: start.hostId });
 }
 
 test('real CLI commands pause, answer, resume and query one run without SQL', async () => {
@@ -155,8 +155,8 @@ nodes:
   try {
     expect(() => connection.getDatabase()).toThrow('CLI reached SQL');
     sqlAccesses = 0;
-    const { workflowGetCommand, workflowRunsCommand, workflowStatusCommand, workflowLogsCommand } =
-      await import('./workflow');
+    const { getRun } = await import('../test-support/get-run');
+    const { workflowStatusCommand, workflowLogsCommand } = await import('./workflow');
     const { operatorOperationCommand } = await import('./operator-operations');
     const { continueResumedRun } = await import('./workflow-control');
     await startRun(host, project, 'portable', 'Run the portable workflow');
@@ -200,7 +200,7 @@ nodes:
       ok: true,
       answered: 'run',
       runId: paused.id,
-      // A CLI process wakes no runs, so the answer names who does.
+      // No waker has recorded a pass in this home, so the answer says how to go on.
       continuation: {
         kind: 'not_scheduled',
         wakeWith: expect.arrayContaining(['archon workflow wake schedule install']),
@@ -228,10 +228,10 @@ nodes:
     ).toHaveLength(1);
 
     output.length = 0;
-    await workflowGetCommand(host, paused.id, true, true, project);
+    await getRun(host, paused.id, { json: true, verbose: true, cwd: project });
     expect(JSON.parse(output.join('').trim()).id).toBe(paused.id);
     output.length = 0;
-    await workflowRunsCommand(host, project, { json: true });
+    await operatorOperationCommand(host, 'runList', {}, true, process.env, project);
     expect(JSON.parse(output.join('').trim()).runs).toMatchObject([{ id: paused.id }]);
     output.length = 0;
     await workflowLogsCommand(host, paused.id, false, project);

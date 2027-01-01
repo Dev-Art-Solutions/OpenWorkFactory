@@ -1,5 +1,6 @@
 /** The `run` operator operations, joined into the one table in `../operator-declarations`. */
 import { declareOperations } from '../operation-names';
+import { RUN_LIST_FLAGS, RUN_LIST_SCOPE } from './run-list';
 import { INSTALL_SCOPE, RUN_TARGET_SCOPE } from './scopes';
 
 /** The confirmation every run cleanup takes: without it, a cleanup only lists. */
@@ -14,6 +15,7 @@ export const runDeclarations = declareOperations({
     action: 'start',
     permission: 'identified',
     readOnly: false,
+    deletes: null,
     cli: {
       command: ['workflow', 'run'],
       input: {
@@ -58,7 +60,7 @@ export const runDeclarations = declareOperations({
         },
         model: {
           kind: 'pairs',
-          value: '<tier|@alias=model>',
+          value: '<tier|@alias>=<provider>/<model>',
           description: 'Rebind a tier or @alias for this run; repeatable',
         },
         configFromRun: {
@@ -79,7 +81,8 @@ export const runDeclarations = declareOperations({
         base: {
           kind: 'string',
           value: '<branch>',
-          description: "Cut the run's worktree from, and read its workflows on, this base branch",
+          description:
+            "Cut the run's worktree from, and read its workflows and pack settings on, this base branch",
         },
         noWorktree: {
           kind: 'boolean',
@@ -97,7 +100,8 @@ export const runDeclarations = declareOperations({
         supersedes: {
           kind: 'string',
           value: '<run-id>',
-          description: 'Record the run as replacing an ended run, by id or id prefix',
+          description:
+            "Record the run as replacing an ended run, by id or id prefix; for the same workflow it takes over that run's inputs, except those read from the item, which are read again, and each input you give replaces that one",
         },
         conversation: {
           kind: 'string',
@@ -124,6 +128,8 @@ export const runDeclarations = declareOperations({
     action: 'cancel',
     permission: 'runStarter',
     readOnly: false,
+    deletes:
+      'The container of a container run, with every change not yet written back to the project.\nThe scratch files of the run. Its worktrees stay.',
     cli: {
       command: ['workflow', 'cancel'],
       input: {
@@ -160,6 +166,8 @@ export const runDeclarations = declareOperations({
     action: 'abandon',
     permission: 'runStarter',
     readOnly: false,
+    deletes:
+      'Uncommitted files, git-ignored ones included, in the worktrees that the run and its unfinished or cancelled sub-runs created.\nCommits stay on their branch; a branch Archon made that has none of its own is deleted.\nThe container of a container run, with every change not yet written back to the project.\nThe scratch files of the run.',
     cli: {
       command: ['workflow', 'abandon'],
       input: {
@@ -199,6 +207,7 @@ export const runDeclarations = declareOperations({
     action: 'pause',
     permission: 'runStarter',
     readOnly: false,
+    deletes: null,
     cli: {
       takesAs: true,
       command: ['workflow', 'pause'],
@@ -227,7 +236,8 @@ export const runDeclarations = declareOperations({
     },
     http: {
       method: 'post',
-      summary: 'Request a pause of a running run at its next node boundary, by run id or by item',
+      summary:
+        'Request a pause of a running run before its next node, loop round or list item, by run id or by item',
       failure: 'Failed to pause the run',
     },
   },
@@ -236,6 +246,7 @@ export const runDeclarations = declareOperations({
     action: 'resume',
     permission: 'runStarter',
     readOnly: false,
+    deletes: null,
     cli: {
       command: ['workflow', 'resume'],
       input: {
@@ -269,11 +280,125 @@ export const runDeclarations = declareOperations({
       failure: 'Failed to resume the run',
     },
   },
+  runGet: {
+    resource: 'run',
+    action: 'get',
+    permission: 'anyone',
+    readOnly: true,
+    cli: {
+      command: ['workflow', 'get'],
+      word: 'run',
+      input: {
+        run: {
+          kind: 'string',
+          value: '<run-id>',
+          description: "The run's id, or that of a start that has no run yet",
+          required: true,
+        },
+        verbose: {
+          kind: 'boolean',
+          description:
+            "Also each node's output, timing and provider sessions, in every loop round too",
+        },
+        throughput: {
+          kind: 'boolean',
+          description: 'Also the effective output tok/s per recorded agent attempt and run',
+        },
+      },
+      noProjectScope: 'this command: it reads the run its id names, in any project.',
+    },
+    // A read despite the POST: a query string carries no boolean.
+    http: {
+      method: 'post',
+      summary:
+        'Read one run, or a start that has no run yet: why it ended, what each node did, what it waits for and needs, what it returned and spent, and where its checkout is',
+      failure: 'Failed to read the run',
+    },
+  },
+  runList: {
+    resource: 'run',
+    action: 'list',
+    permission: 'anyone',
+    readOnly: true,
+    cli: {
+      command: ['workflow', 'runs'],
+      input: {
+        ...RUN_LIST_FLAGS,
+        status: {
+          kind: 'strings',
+          value: '<status>',
+          description: 'Only runs in this status (running, completed, failed, ...); repeatable',
+        },
+        open: {
+          kind: 'boolean',
+          description:
+            'Only failed runs nobody took over: no run adopted or superseded them, and their\nitem was not ended; not with --status',
+        },
+        after: {
+          kind: 'string',
+          value: '<next>',
+          description: 'The following page: next of the page before, from --json',
+        },
+      },
+      switches: {
+        throughput:
+          'Also print the effective output throughput of the listed runs; not with --json',
+      },
+      noProjectScope: RUN_LIST_SCOPE,
+    },
+    // A read despite the POST: a query string carries no number, list or boolean.
+    http: {
+      method: 'post',
+      summary:
+        'List runs, newest start first, a page at a time: every run, those in some statuses, or the failed ones nobody took over',
+      failure: 'Failed to list the runs',
+    },
+  },
+  runListEnded: {
+    resource: 'run',
+    action: 'listEnded',
+    permission: 'anyone',
+    readOnly: true,
+    cli: {
+      command: ['workflow', 'runs'],
+      selectedBy: 'since',
+      input: {
+        since: {
+          kind: 'string',
+          value: '<40m|24h|7d|2w|ISO>',
+          description:
+            'List the runs that ended at or after this time, whenever they started; with\n--failed or --outcome. A failed run that was resumed leaves the list until it ends again',
+          required: true,
+        },
+        failed: {
+          kind: 'boolean',
+          description:
+            'With --since: the runs that failed, each with why: status failed, or completed\nwith the boolean outcome failed. Named outcomes are counted, not judged',
+        },
+        outcome: {
+          kind: 'string',
+          value: '<name>',
+          description:
+            'With --since: the runs that completed with this named outcome, one their workflow\ndeclares; never the boolean succeeded or failed',
+        },
+        ...RUN_LIST_FLAGS,
+      },
+      noProjectScope: RUN_LIST_SCOPE,
+    },
+    // A read despite the POST: a query string carries no number or boolean.
+    http: {
+      method: 'post',
+      summary:
+        'List the runs that ended since a time: those that failed, by status or by the boolean outcome they completed with, each with why, or those that completed with one named outcome',
+      failure: 'Failed to list the ended runs',
+    },
+  },
   runEndTurn: {
     resource: 'run',
     action: 'endTurn',
     permission: 'runStarter',
     readOnly: false,
+    deletes: 'The unfinished work of the stalled turns.',
     cli: {
       command: ['workflow', 'end-turn'],
       input: {
@@ -308,6 +433,7 @@ export const runDeclarations = declareOperations({
     action: 'restart',
     permission: 'runStarter',
     readOnly: false,
+    deletes: null,
     cli: {
       command: ['workflow', 'restart'],
       input: {
@@ -343,6 +469,7 @@ export const runDeclarations = declareOperations({
     action: 'releaseContainer',
     permission: 'runStarter',
     readOnly: false,
+    deletes: 'The container, with every change not yet written back to the project.',
     cli: {
       command: ['workflow', 'release-container'],
       input: {
@@ -363,6 +490,38 @@ export const runDeclarations = declareOperations({
       failure: "Failed to release the run's container",
     },
   },
+  runEndProcesses: {
+    resource: 'run',
+    action: 'endProcesses',
+    permission: 'runStarter',
+    readOnly: false,
+    deletes: null,
+    cli: {
+      command: ['workflow', 'end-processes'],
+      input: {
+        run: {
+          kind: 'string',
+          value: '<run-id>',
+          required: true,
+          description:
+            'The ended run whose processes to end, by its full id, as attention lists it',
+        },
+        processes: {
+          kind: 'strings',
+          flag: 'process',
+          value: '<pid>',
+          description: 'Only this process of those attention lists for the run; repeatable',
+        },
+      },
+      noProjectScope: RUN_TARGET_SCOPE,
+    },
+    http: {
+      method: 'post',
+      summary:
+        'End the processes an ended run left running, all that attention lists for it or some of them',
+      failure: "Failed to end the run's processes",
+    },
+  },
   // Run cleanup removes run records and files across the install, and a run cleanup has no
   // starter, so each needs an admin. The three modes share one command, as the isolation
   // cleanups do; each lists what it would remove unless `yes` is given.
@@ -371,6 +530,8 @@ export const runDeclarations = declareOperations({
     action: 'deleteOld',
     permission: 'admin',
     readOnly: false,
+    deletes:
+      'With yes: the records, artifacts, logs and frozen workflow sources of the runs, and every state revision older than the same number of days except the latest of each document.',
     cli: {
       command: ['workflow', 'cleanup'],
       input: {
@@ -396,6 +557,7 @@ export const runDeclarations = declareOperations({
     action: 'removeOrphanFiles',
     permission: 'admin',
     readOnly: false,
+    deletes: 'With yes: the artifacts, logs and frozen workflow sources that are listed.',
     cli: {
       command: ['workflow', 'cleanup'],
       modeFlag: {
@@ -418,6 +580,8 @@ export const runDeclarations = declareOperations({
     action: 'retireFiles',
     permission: 'admin',
     readOnly: false,
+    deletes:
+      'With yes: the artifacts, logs, frozen workflow sources and streamed provider events of the runs. Their records stay, but the runs can no longer be resumed or adopted.',
     cli: {
       command: ['workflow', 'cleanup'],
       modeFlag: {

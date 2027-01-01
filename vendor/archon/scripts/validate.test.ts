@@ -4,16 +4,23 @@
  * running no check at all.
  */
 import { trackTempRoots } from '@archon/paths/test-utils';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ROOT_TEST_PLAN } from './repo-tests';
-import { VALIDATE_CHECKS, parseOnly, selectChecks, runCheckCommands } from './validate';
+import {
+  VALIDATE_CHECKS,
+  type ValidateCheck,
+  parseOnly,
+  runCheckCommands,
+  runChecks,
+  selectChecks,
+} from './validate';
 
 const track = trackTempRoots();
 
 describe('validate check selection', () => {
-  test('defaults include formatting and omit fixtures', () => {
+  test('defaults include formatting and the workflow fixtures', () => {
     expect(selectChecks([]).map(check => check.id)).toEqual([
       'cli-import-boundary',
       'package-edges',
@@ -23,11 +30,11 @@ describe('validate check selection', () => {
       'ratchet',
       'format',
       'installer',
-      'auth-service-tests',
       'package-tests',
       'cli-tests',
       'core-tests',
       'script-tests',
+      'workflow-fixtures',
     ]);
     expect(selectChecks(['workflow-fixtures', 'format']).map(check => check.id)).toEqual([
       'format',
@@ -39,10 +46,10 @@ describe('validate check selection', () => {
     expect(selectChecks(['generated-files'])[0].commands).toEqual([
       ['bun', 'run', 'check:pi-vendor-map'],
       ['bun', 'run', 'check:capability-matrix'],
+      ['bun', 'run', 'check:docs-tables'],
       ['bun', 'run', 'check:provider-contract-schema'],
       ['bun', 'run', 'check:chat-contract-schema'],
       ['bun', 'run', 'check:api-types'],
-      ['bun', 'run', 'check:workflow-output-types'],
       ['bun', 'run', 'check:script-api-types'],
     ]);
   });
@@ -168,27 +175,6 @@ describe('validate check selection', () => {
     });
   });
 
-  test.each([
-    ['pack-tests', 'run-pack-tests'],
-    ['workflow-fixtures', 'run-pack-fixtures'],
-  ])('%s runs in CI only when the %s decision selects it', (check, output) => {
-    // An unconditional `--only <check>` would put the slow pack checks back on every PR.
-    const workflow = Bun.YAML.parse(
-      readFileSync(resolve(import.meta.dir, '../.github/workflows/test.yml'), 'utf8')
-    ) as { jobs: Record<string, { steps?: { if?: string; run?: string }[] }> };
-    const steps = Object.values(workflow.jobs)
-      .flatMap(job => job.steps ?? [])
-      .filter(step =>
-        [...(step.run ?? '').matchAll(/bun run validate --only (\S+)/g)].some(match =>
-          match[1].split(',').includes(check)
-        )
-      );
-    expect(steps.length).toBeGreaterThan(0);
-    for (const step of steps) {
-      expect(step.if ?? '').toContain(`needs.changes.outputs.${output} == 'true'`);
-    }
-  });
-
   test('the checks run every shard of the test plan and name no other', () => {
     const planned = VALIDATE_CHECKS.flatMap(check => check.commands).flatMap(command =>
       command[3] === '--plan' ? [command[4]] : []
@@ -231,14 +217,41 @@ describe('grouped check execution', () => {
       '-e',
       `require('node:fs').appendFileSync('order', '${value}');`,
     ];
-    expect(await runCheckCommands([append('a'), append('b')], root)).toBe(0);
+    const appendMark: readonly [string, ...string[]] = [
+      process.execPath,
+      '-e',
+      "require('node:fs').appendFileSync('order', process.env.CHECK_MARK ?? 'missing');",
+    ];
+    const env = { ...process.env, CHECK_MARK: 'b' };
+    expect(await runCheckCommands([append('a'), appendMark], root, env)).toBe(0);
     expect(readFileSync(join(root, 'order'), 'utf8')).toBe('ab');
     expect(
       await runCheckCommands(
         [append('c'), [process.execPath, '-e', 'process.exit(23)'], append('d')],
-        root
+        root,
+        env
       )
     ).toBe(23);
     expect(readFileSync(join(root, 'order'), 'utf8')).toBe('abc');
   });
+});
+
+test('a failed check stops no later one; the end names each failure and the first code is returned', async () => {
+  const exits = (id: string, code: number): ValidateCheck => ({
+    id,
+    label: id,
+    commands: [[process.execPath, '-e', `process.exit(${String(code)})`]],
+  });
+  const log = spyOn(console, 'log').mockImplementation(() => undefined);
+  try {
+    const checks = [exits('first', 23), exits('passes', 0), exits('last', 5)];
+    expect(await runChecks(checks, process.env)).toBe(23);
+    const printed = log.mock.calls.flat().join('\n');
+    expect(printed).toMatch(/first +FAILED \(exit 23\)/);
+    expect(printed).toMatch(/passes +\d/);
+    expect(printed).toMatch(/last +FAILED \(exit 5\)/);
+    expect(printed).toContain('bun run validate --only first,last');
+  } finally {
+    log.mockRestore();
+  }
 });

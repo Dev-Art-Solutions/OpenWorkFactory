@@ -1,28 +1,37 @@
 // @archon-test-isolated
-import { mock, describe, test, expect, beforeEach } from 'bun:test';
+import { mock, describe, test, expect, beforeEach, afterAll } from 'bun:test';
+import { resolve } from 'node:path';
 import type { IPlatformAdapter } from '../types';
 import type { Codebase } from '../types';
 
 const mockGetCurrentBranch = mock(() => Promise.resolve(null as string | null));
-const mockCountCommitsAhead = mock(() => Promise.resolve(0));
+const mockCountCommitsOnNoRemoteBranch = mock(() => Promise.resolve(0));
 const mockHasUncommittedChanges = mock(() => Promise.resolve(false));
 
 mock.module('@archon/git', () => ({
+  RemoteUnreadableError: class RemoteUnreadableError extends Error {},
   unlockWorktreeCommand: mock(() => 'git worktree unlock'),
+  fetchBaseBranch: mock(async () => 'main'),
   fetchBranch: mock(async () => undefined),
   mergeBase: mock(async () => null),
+  commitOf: mock(async () => undefined),
+  isAncestor: mock(async () => false),
   removeSafeDirectory: mock(async () => undefined),
   getCurrentBranch: mockGetCurrentBranch,
-  countCommitsAhead: mockCountCommitsAhead,
+  countCommitsOnNoRemoteBranch: mockCountCommitsOnNoRemoteBranch,
   hasUncommittedChanges: mockHasUncommittedChanges,
   toRepoPath: (p: string) => p,
 }));
 
-// Captured before the module mock replaces the package re-export.
-const { isPathInside } = await import('@archon/paths/archon-paths');
+const HOME = resolve('/home/test/.archon');
+const previousHome = process.env.ARCHON_HOME;
+process.env.ARCHON_HOME = HOME;
+afterAll(() => {
+  if (previousHome === undefined) delete process.env.ARCHON_HOME;
+  else process.env.ARCHON_HOME = previousHome;
+});
 
 mock.module('@archon/paths', () => ({
-  isInsideArchonWorkspaces: (p: string) => isPathInside('/home/test/.archon/workspaces', p),
   createLogger: () => ({
     warn: mock(() => undefined),
     error: mock(() => undefined),
@@ -37,7 +46,7 @@ function makeManagedCodebase(overrides: Partial<Codebase> = {}): Codebase {
   return {
     id: 'cb-1',
     name: 'owner/repo',
-    default_cwd: '/home/test/.archon/workspaces/owner/repo/source',
+    default_cwd: resolve(HOME, 'workspaces/owner/repo/source'),
     storage_key: null,
     repository_url: null,
     default_branch: 'main',
@@ -60,7 +69,7 @@ function makePlatform(
 describe('reportUnpushedWorkInSource', () => {
   beforeEach(() => {
     mockGetCurrentBranch.mockReset();
-    mockCountCommitsAhead.mockReset();
+    mockCountCommitsOnNoRemoteBranch.mockReset();
     mockHasUncommittedChanges.mockReset();
   });
 
@@ -77,10 +86,8 @@ describe('reportUnpushedWorkInSource', () => {
     expect(mockGetCurrentBranch).not.toHaveBeenCalled();
   });
 
-  test('does nothing for a sibling directory that only shares the workspaces prefix', async () => {
-    const codebase = makeManagedCodebase({
-      default_cwd: '/home/test/.archon/workspaces-old/owner/repo/source',
-    });
+  test('does nothing for a repository registered in place inside the workspaces', async () => {
+    const codebase = makeManagedCodebase({ default_cwd: resolve(HOME, 'workspaces/mine/repo') });
     await reportUnpushedWorkInSource('conv-1', codebase, makePlatform());
     expect(mockGetCurrentBranch).not.toHaveBeenCalled();
   });
@@ -94,7 +101,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('does nothing when clean and in sync', async () => {
     mockGetCurrentBranch.mockResolvedValue('main');
-    mockCountCommitsAhead.mockResolvedValue(0);
+    mockCountCommitsOnNoRemoteBranch.mockResolvedValue(0);
     mockHasUncommittedChanges.mockResolvedValue(false);
     const platform = makePlatform();
     await reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform);
@@ -103,7 +110,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('emits system event with unpushed commit count when ahead > 0', async () => {
     mockGetCurrentBranch.mockResolvedValue('main');
-    mockCountCommitsAhead.mockResolvedValue(3);
+    mockCountCommitsOnNoRemoteBranch.mockResolvedValue(3);
     mockHasUncommittedChanges.mockResolvedValue(false);
     const platform = makePlatform();
     await reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform);
@@ -115,7 +122,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('uses singular "commit" for exactly 1 unpushed commit', async () => {
     mockGetCurrentBranch.mockResolvedValue('main');
-    mockCountCommitsAhead.mockResolvedValue(1);
+    mockCountCommitsOnNoRemoteBranch.mockResolvedValue(1);
     mockHasUncommittedChanges.mockResolvedValue(false);
     const platform = makePlatform();
     await reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform);
@@ -127,7 +134,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('emits system event when uncommitted changes present', async () => {
     mockGetCurrentBranch.mockResolvedValue('feature');
-    mockCountCommitsAhead.mockResolvedValue(0);
+    mockCountCommitsOnNoRemoteBranch.mockResolvedValue(0);
     mockHasUncommittedChanges.mockResolvedValue(true);
     const platform = makePlatform();
     await reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform);
@@ -139,7 +146,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('emits system event combining both when ahead > 0 and dirty', async () => {
     mockGetCurrentBranch.mockResolvedValue('main');
-    mockCountCommitsAhead.mockResolvedValue(2);
+    mockCountCommitsOnNoRemoteBranch.mockResolvedValue(2);
     mockHasUncommittedChanges.mockResolvedValue(true);
     const platform = makePlatform();
     await reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform);
@@ -151,7 +158,7 @@ describe('reportUnpushedWorkInSource', () => {
 
   test('swallows errors from git helpers and does not propagate', async () => {
     mockGetCurrentBranch.mockResolvedValue('main');
-    mockCountCommitsAhead.mockRejectedValue(new Error('git subprocess failed'));
+    mockCountCommitsOnNoRemoteBranch.mockRejectedValue(new Error('git subprocess failed'));
     const platform = makePlatform();
     await expect(
       reportUnpushedWorkInSource('conv-1', makeManagedCodebase(), platform)

@@ -55,7 +55,7 @@ function getLog(): ReturnType<typeof createLogger> {
  * (container `destroy()`) still throws loudly when the resulting object lacks the
  * fields it needs. The same boundary hydrates `created_at`: SQLite stores it as
  * zone-less UTC TEXT that JavaScript parses as LOCAL time, so staleness math like
- * cleanup's `isEnvironmentStale` shifts every environment's computed age by the
+ * cleanup's `judgeStaleness` shifts every environment's computed age by the
  * host's UTC offset (older-looking east of UTC, younger west) without
  * re-anchoring. Mirrors `normalizeWorkflowRun` in workflows.ts.
  */
@@ -91,11 +91,6 @@ type EnvironmentWithCodebasePath = IsolationEnvironmentRow & {
 type EnvironmentWithCodebase = EnvironmentWithCodebasePath & {
   codebase_repository_url: string | null;
 };
-
-function normalizeEnvironmentWithCodebase<T extends EnvironmentWithCodebasePath>(row: T): T {
-  assertAbsoluteDefaultCwd(row.codebase_default_cwd, row.codebase_name);
-  return normalizeEnvironmentRow(row);
-}
 
 /**
  * Get an isolation environment by UUID
@@ -195,7 +190,8 @@ export async function create(env: CreateEnvironmentParams): Promise<IsolationEnv
   // Note: created_by_user_id is intentionally NOT in the DO UPDATE SET — on
   // re-creation (upsert) we preserve the original creator's attribution.
   // The first user to spin up an environment owns it; subsequent reactivations
-  // by different users don't transfer ownership. Mirrors created_by_platform.
+  // by different users don't transfer ownership. created_by_platform does follow
+  // the latest creation.
   const upsert = async (): Promise<IsolationEnvironmentRow | undefined> => {
     const result = await pool.query<IsolationEnvironmentRow>(
       `INSERT INTO remote_agent_isolation_environments
@@ -488,7 +484,7 @@ export function isSettleableRunStatus(status: string): boolean {
  */
 export async function findStaleEnvironments(
   staleDays = 14
-): Promise<readonly EnvironmentWithCodebasePath[]> {
+): Promise<readonly IsolationEnvironmentRow[]> {
   const dialect = getDialect();
   // Both conditions use the same staleDays value but need separate placeholders
   const staleActivityThreshold = dialect.nowMinusDays(1);
@@ -502,10 +498,9 @@ export async function findStaleEnvironments(
     ? `AND e.created_by_platform IN (${sqlInList(params, ageBasedIds)})`
     : 'AND 1 = 0';
 
-  const result = await pool.query<EnvironmentWithCodebasePath>(
-    `SELECT e.*, c.default_cwd as codebase_default_cwd, c.name as codebase_name
+  const result = await pool.query<IsolationEnvironmentRow>(
+    `SELECT e.*
      FROM remote_agent_isolation_environments e
-     JOIN remote_agent_codebases c ON e.codebase_id = c.id
      WHERE e.status = 'active'
        AND e.created_by_platform IS NOT NULL
        ${retentionFilter}
@@ -517,13 +512,14 @@ export async function findStaleEnvironments(
        AND e.created_at < ${staleCreationThreshold}`,
     params
   );
-  return result.rows.map(normalizeEnvironmentWithCodebase);
+  return result.rows.map(normalizeEnvironmentRow);
 }
 
 /**
  * The active environment on `branchName` in `codebaseId`, whichever workflow type created it,
  * joined with its codebase's default_cwd; null when none is. A branch is checked out in one
- * worktree at a time, so the newest active row is the one.
+ * worktree at a time, so the newest active row is the one. Throws when that project's stored
+ * path is not absolute: the caller is about to use the checkout.
  */
 export async function findActiveByBranchName(
   codebaseId: string,
@@ -539,11 +535,15 @@ export async function findActiveByBranchName(
     [codebaseId, branchName]
   );
   const row = result.rows[0];
-  return row ? normalizeEnvironmentWithCodebase(row) : null;
+  if (!row) return null;
+  assertAbsoluteDefaultCwd(row.codebase_default_cwd, row.codebase_name);
+  return normalizeEnvironmentRow(row);
 }
 
 /**
- * List all active environments with their codebase info (for cleanup)
+ * List all active environments with their codebase info (for listing and cleanup).
+ * `codebase_default_cwd` is as stored, so one project's relative path cannot stop a read over
+ * every project: check it with `assertAbsoluteDefaultCwd` or `defaultCwdProblem` before use.
  */
 export async function listAllActiveWithCodebase(): Promise<readonly EnvironmentWithCodebase[]> {
   const result = await pool.query<EnvironmentWithCodebase>(
@@ -553,7 +553,7 @@ export async function listAllActiveWithCodebase(): Promise<readonly EnvironmentW
      WHERE e.status = 'active'
      ORDER BY e.created_at DESC`
   );
-  return result.rows.map(normalizeEnvironmentWithCodebase);
+  return result.rows.map(normalizeEnvironmentRow);
 }
 
 /**

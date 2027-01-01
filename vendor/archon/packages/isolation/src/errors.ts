@@ -5,6 +5,7 @@ import {
   type GitFailureKind,
   type RemovalWork,
 } from '@archon/git';
+import type { BaseBranchSource } from './providers/worktree/create';
 import type { WorktreeSetupFailureKind } from '@archon/workflows/schemas/worktree-setup';
 
 export class WorktreePostCreateError extends Error {
@@ -58,25 +59,6 @@ export class WorktreeUncommittedChangesError extends Error {
   }
 }
 
-/**
- * Git unregistered a worktree it was removing but left files behind that Archon
- * could not delete. No retry can prove the directory is Archon's again, so the
- * operator must delete it by hand.
- */
-export class WorktreeLeftoverError extends Error {
-  constructor(
-    readonly path: string,
-    cause: unknown,
-    detail: string
-  ) {
-    super(
-      `Git unregistered the worktree at ${path} but left files it could not delete, and removing them failed (${detail}). Retrying abandon cannot finish this; delete ${path} by hand.`,
-      { cause }
-    );
-    this.name = 'WorktreeLeftoverError';
-  }
-}
-
 export type IsolationFailureKind =
   | GitFailureKind
   | 'permission_denied'
@@ -102,6 +84,22 @@ export class IsolationFailure extends Error {
   ) {
     super(message, { cause });
     this.name = 'IsolationFailure';
+  }
+}
+
+/**
+ * The configured base does not exist in a repository with no remote. `fact` is the message
+ * without the fix, and `source` the setting that named the base, for a caller that words the
+ * fix itself.
+ */
+export class MissingLocalBaseError extends IsolationFailure {
+  constructor(
+    readonly fact: string,
+    readonly source: BaseBranchSource,
+    fix: string
+  ) {
+    super('configured_branch_missing', `${fact}. ${fix}`);
+    this.name = 'MissingLocalBaseError';
   }
 }
 

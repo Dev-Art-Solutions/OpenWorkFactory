@@ -33,12 +33,14 @@ import {
   MCP_OAUTH_SCOPES,
   MCP_OAUTH_TOKEN_AUTH_METHODS,
   MCP_OAUTH_TOKEN_PREFIX,
+  mcpTokenHash,
   resolveMcpOAuth,
   type McpOAuth,
   type McpOAuthOn,
   type McpOAuthTokenAuthMethod,
 } from './mcp-oauth';
 import { mcpOAuthClientExpiry } from './mcp-oauth-client-expiry';
+import { withLoggedFetchFailure } from './mcp-oauth-refusals';
 import { CLIENT_ADDRESS_HEADER } from './client-address';
 
 const log = createLogger('web-auth');
@@ -130,7 +132,7 @@ function mcpOAuthPlugins(
     disableJwtPlugin: true,
     // Client secrets are encrypted with BETTER_AUTH_SECRET, the provider's default here: with
     // `disableJwtPlugin` it refuses to hash them.
-    storeTokens: 'hashed',
+    storeTokens: { hash: async token => mcpTokenHash(token) },
     prefix: MCP_OAUTH_TOKEN_PREFIX,
     // A refresh token is issued only to a grant holding offline_access.
     scopes: [...MCP_OAUTH_SCOPES, 'offline_access'],
@@ -161,14 +163,14 @@ function mcpOAuthPlugins(
   });
   const providerPlugin: BetterAuthPlugin = provider;
   const cimdPlugin: BetterAuthPlugin = cimd({
-    fetchClientMetadataResource,
+    fetchClientMetadataResource: withLoggedFetchFailure(fetchClientMetadataResource),
     metadataProfile: 'mcp-2026-07-28',
   });
   return [
     providerPlugin,
     cimdPlugin,
     mcpOAuthClientExpiry(),
-    archonMcpOAuthPlugin(provider.options),
+    archonMcpOAuthPlugin(provider.options, oauth.issuer),
   ];
 }
 
@@ -177,11 +179,18 @@ function mcpOAuthPlugins(
  * - `verifyMcpAccessToken`: the server-only endpoint behind `verifyMcpAccessToken`, never
  *   reachable over HTTP. The provider's own validator decides whether a token is active (hash
  *   lookup, expiry, revocation, disabled client, ended session, audience), so that rule keeps
- *   one owner.
+ *   one owner. It is given the stored hash in the token's place, and told not to hash it again,
+ *   because a webhook subscription keeps only the hash of the token that made it.
  * - A before-hook on `/oauth2/register` that holds DCR to `MCP_OAUTH_TOKEN_AUTH_METHODS`. The
  *   provider's `advertisedMetadata` changes only the document: registration still defaults an
  *   omitted method to `client_secret_basic` and accepts every method the provider implements,
  *   and no option narrows either.
+ * - A before-hook on any request whose body carries the signed `oauth_query`, the provider's own
+ *   test for one that resumes a client's authorization, such as a sign-in or sign-up. The
+ *   provider takes `iss` from the base URL, which is inferred from the forwarded request, so the
+ *   hook sets it to the published issuer. `forMcpOAuth` cannot move such a request instead:
+ *   Better Auth trusts the request's own origin, so a browser on localhost would be refused. By
+ *   the time a hook runs, the trusted origins are settled.
  * - An after-hook on `/oauth2/revoke` (RFC 7009), for two gaps in the provider:
  *   - When a client revokes its refresh token, the provider revokes only that token and the
  *     access tokens issued from it, while RFC 7009 §2.1 ends the grant. The hook ends it through
@@ -194,15 +203,24 @@ function mcpOAuthPlugins(
  *     client check only for a token it could not revoke, and before it only when the request
  *     carried no token, so the hook answers 200 when a token was sent.
  */
-function archonMcpOAuthPlugin(providerOptions: ReturnType<typeof mcp>['options']) {
+function archonMcpOAuthPlugin(providerOptions: ReturnType<typeof mcp>['options'], issuer: string) {
   return {
     id: 'archon-mcp-oauth',
     endpoints: {
       verifyMcpAccessToken: createAuthEndpoint(
         '/archon/mcp-access-token',
-        { method: 'POST', body: z.object({ token: z.string() }), metadata: { SERVER_ONLY: true } },
+        {
+          method: 'POST',
+          body: z.object({ tokenHash: z.string() }),
+          metadata: { SERVER_ONLY: true },
+        },
         async ctx =>
-          getOAuthProviderApi(ctx, providerOptions).requireActiveAccessToken(ctx.body.token)
+          getOAuthProviderApi(ctx, {
+            ...providerOptions,
+            storeTokens: { hash: async hash => hash },
+          }).requireActiveAccessToken(
+            `${MCP_OAUTH_TOKEN_PREFIX.opaqueAccessToken}${ctx.body.tokenHash}`
+          )
       ),
     },
     hooks: {
@@ -224,6 +242,14 @@ function archonMcpOAuthPlugin(providerOptions: ReturnType<typeof mcp>['options']
             }
             return undefined;
           }),
+        },
+        {
+          matcher: ctx => Boolean(ctx.body?.oauth_query),
+          // Better Auth merges the outer `context` into the request; the inner one is the auth
+          // context the provider reads `baseURL` from.
+          handler: createAuthMiddleware(async () => ({
+            context: { context: { baseURL: issuer } },
+          })),
         },
       ],
       after: [
@@ -250,17 +276,17 @@ function archonMcpOAuthPlugin(providerOptions: ReturnType<typeof mcp>['options']
 }
 
 /**
- * The claims of an active MCP access token (`archon_at_…`), or null when the token is unknown,
- * expired, revoked, its client is disabled or its session has ended. Throws when the store could
- * not answer. Null without OAuth. The token is never logged.
+ * The claims of the active MCP access token with this hash (`mcpTokenHash`), or null when it is
+ * unknown, expired, revoked, its client is disabled or its session has ended. Throws when the
+ * store could not answer. Null without OAuth. Neither the token nor its hash is ever logged.
  */
 export async function verifyMcpAccessToken(
-  token: string
+  tokenHash: string
 ): Promise<ActiveAccessTokenPayload | null> {
   const auth = getAuth();
   if (!auth || mcpOAuth.kind === 'off') return null;
   try {
-    return await auth.api.verifyMcpAccessToken({ body: { token } });
+    return await auth.api.verifyMcpAccessToken({ body: { tokenHash } });
   } catch (err) {
     // The provider's answer for every inactive or unknown token; anything else is a failure.
     if (isAPIError(err) && err.body?.error === 'invalid_token') return null;
@@ -291,7 +317,8 @@ function buildAuth(env: NodeJS.ProcessEnv) {
   const secret = env.BETTER_AUTH_SECRET ?? '';
   // The public URL's origin is trusted, not made Better Auth's baseURL: a fixed baseURL
   // would refuse a browser on localhost or another origin. baseURL stays inferred from each
-  // request, as for an install without a public URL. startServer has already refused a bad
+  // request, as for an install without a public URL, except where a request resumes an MCP
+  // client's authorization (archonMcpOAuthPlugin). startServer has already refused a bad
   // ARCHON_PUBLIC_URL.
   const publicOrigin = publicUrl(env)?.origin;
   // A public https URL makes session cookies Secure, as BETTER_AUTH_URL=https did: a

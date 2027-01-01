@@ -154,6 +154,14 @@ describe('install hold', () => {
     const store = createWorkflowStore();
     const receiptId = await accept(store, binding('/tmp/test'));
     const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
+    // A fault stopped an earlier try.
+    await store.claimStartBindingPreparation(identity);
+    await store.resetStartBindingPreparation({ ...identity, problem: 'EBUSY' });
+    expect(await store.listStartsNotPrepared()).toMatchObject([{ receiptId, reason: 'EBUSY' }]);
+    // Under a hold, the hold is why it waits.
+    await store.setHold({ target: { scope: 'install' }, setBy: 'operator', reason: null });
+    expect(await store.listStartsNotPrepared()).toEqual([]);
+    await store.withdrawHold({ scope: 'install' });
     expect(await store.claimStartBindingPreparation(identity)).toBe(true);
     const { hold } = await store.setHold({
       target: { scope: 'install' },
@@ -167,6 +175,8 @@ describe('install hold', () => {
       holds: [hold],
     });
     expect(await bindingStatus(receiptId)).toEqual({ status: 'pending', owner: null });
+    // This try got past the fault, so its reason is gone.
+    expect((await store.getStartReceipt(receiptId))?.bindings[0]?.error).toBeNull();
     expect(await store.getResourceStartRequest(held.run.id)).toBeNull();
     expect(await store.getWorkflowRun(held.run.id)).toBeNull();
     expect(await store.listHeldStarts()).toMatchObject([
@@ -353,7 +363,7 @@ describe('install hold', () => {
     expect(refused).not.toBeInstanceOf(StartHeldError);
   });
 
-  test('a hand start waits at its claim for the withdrawal, or is refused under --no-wait', async () => {
+  test('a hand start waits at its claim for the withdrawal', async () => {
     registerBuiltinProviders();
     const store = createWorkflowStore();
     const messages: string[] = [];
@@ -377,31 +387,28 @@ describe('install hold', () => {
         defaults: { loadDefaultCommands: false, loadDefaultWorkflows: false },
       }),
     };
-    const start = (noWait: boolean) =>
-      executeWorkflow(
-        deps,
-        platform,
-        'conversation',
-        root,
-        makeTestResolvedWorkflow({
-          name: 'hand',
-          mutates_checkout: false,
-          nodes: [{ id: 'work', bash: 'true' }],
-        }),
-        '',
-        undefined,
-        { codebaseId: CODEBASE_ID, noWait }
-      );
     await store.setHold({ target: { scope: 'install' }, setBy: 'operator', reason: null });
 
-    const refused = await start(true);
-    if (refused.success) throw new Error('the start was not refused');
-    expect(refused.error).toContain('held by the hold on the install (set by operator');
-    expect((await store.getWorkflowRun(String(refused.workflowRunId)))?.status).toBe('cancelled');
-
-    const waited = start(false);
+    const waited = executeWorkflow(
+      deps,
+      platform,
+      'conversation',
+      root,
+      makeTestResolvedWorkflow({
+        name: 'hand',
+        mutates_checkout: false,
+        nodes: [{ id: 'work', bash: 'true' }],
+      }),
+      '',
+      undefined,
+      { codebaseId: CODEBASE_ID }
+    );
     try {
-      for (let tries = 0; !messages.some(m => m.includes('the hold on the install')); tries++) {
+      for (
+        let tries = 0;
+        !messages.some(m => m.includes('the hold on the install (set by operator'));
+        tries++
+      ) {
         if (tries > 100) throw new Error('the start did not wait for the hold');
         await Bun.sleep(50);
       }

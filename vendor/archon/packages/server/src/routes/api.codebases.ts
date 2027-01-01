@@ -4,16 +4,11 @@ import {
   inspectProjectBaseBranch,
   ProjectRegistrationError,
 } from '@archon/core';
-import { assertAbsoluteDefaultCwd } from '@archon/core/db/codebase-path';
 import * as codebaseDb from '@archon/core/db/codebases';
 import * as envVarDb from '@archon/core/db/env-vars';
 import { listItemPacks } from '@archon/core/db/items';
 import * as isolationEnvDb from '@archon/core/db/isolation-environments';
-import {
-  remoteIdentity,
-  type RemoteAliases,
-} from '@archon/core/services/project-registration-identity';
-import { installRemoteAliases } from '@archon/core/services/remote-aliases';
+import { listProjects } from '@archon/core/services/project-list';
 import { inspectLocalProject } from '@archon/core/handlers/register-local-project';
 import { storageKeyToRecord } from '@archon/paths/archon-paths';
 import {
@@ -23,6 +18,7 @@ import {
   jsonError,
   openApiRouteRegistrar,
 } from './api-route-kit';
+import { createAdminRoute, whoMayUse } from './route-access';
 import { routeWriters } from '../services/route-writers';
 import { toApiCodebase } from './api-serializers';
 import {
@@ -38,11 +34,14 @@ import {
 } from './schemas/codebase.schemas';
 import { codebaseEnvironmentsResponseSchema } from './schemas/config.schemas';
 
+const CHANGE_VARIABLES = 'change project variables';
+
 const listCodebasesRoute = createRoute({
   method: 'get',
   path: '/api/codebases',
   tags: ['Codebases'],
-  summary: 'List codebases with the newest representative of each resolved repository remote',
+  summary:
+    'Every registered project, with the project that stands for a remote several share and what is wrong with a checkout',
   responses: {
     200: {
       content: { 'application/json': { schema: codebaseListResponseSchema } },
@@ -71,6 +70,8 @@ const getCodebaseRoute = createRoute({
 const inspectBaseBranchRoute = createRoute({
   method: 'post',
   path: '/api/codebases/base-branch',
+  // No rule of its own: it writes nothing, but reads a path on this machine the caller names.
+  ...whoMayUse('anyone'),
   tags: ['Codebases'],
   summary: 'Inspect the remote default without registering a project',
   request: {
@@ -104,7 +105,7 @@ const listEnvVarsRoute = createRoute({
   },
 });
 
-const setEnvVarRoute = createRoute({
+const setEnvVarRoute = createAdminRoute(CHANGE_VARIABLES, {
   method: 'put',
   path: '/api/codebases/{id}/env',
   tags: ['Codebases'],
@@ -122,7 +123,7 @@ const setEnvVarRoute = createRoute({
   },
 });
 
-const deleteEnvVarRoute = createRoute({
+const deleteEnvVarRoute = createAdminRoute(CHANGE_VARIABLES, {
   method: 'delete',
   path: '/api/codebases/{id}/env/{key}',
   tags: ['Codebases'],
@@ -162,43 +163,8 @@ export function registerCodebaseRoutes(
   // GET /api/codebases - List codebases
   registerOpenApiRoute(listCodebasesRoute, async c => {
     try {
-      const codebases = await codebaseDb.listCodebaseClaims();
-      // Without the aliases no two remotes are known to be equal, so every row is listed.
-      let remoteAliases: RemoteAliases | null;
-      try {
-        remoteAliases = await installRemoteAliases(null);
-      } catch (error) {
-        getLog().warn({ err: error }, 'list_codebases_remote_aliases_unavailable');
-        remoteAliases = null;
-      }
-
-      const seen = new Map<string, (typeof codebases)[number]>();
-      const deduped: (typeof codebases)[number][] = [];
-      for (const cb of codebases) {
-        let key: string;
-        try {
-          assertAbsoluteDefaultCwd(cb.default_cwd, cb.name);
-          if (cb.kind === 'folder' || !cb.repository_url || remoteAliases === null) {
-            deduped.push(cb);
-            continue;
-          }
-          key = await remoteIdentity(cb.repository_url, remoteAliases, cb.default_cwd);
-        } catch (error) {
-          getLog().warn(
-            { err: error, codebaseId: cb.id, codebaseName: cb.name },
-            'list_codebases_remote_identity_unavailable'
-          );
-          // Unknown identity cannot establish equality and must not hide a project.
-          deduped.push(cb);
-          continue;
-        }
-        const existing = seen.get(key);
-        if (!existing || cb.updated_at > existing.updated_at) {
-          seen.set(key, cb);
-        }
-      }
-      deduped.push(...seen.values());
-      deduped.sort((a, b) => a.name.localeCompare(b.name));
+      const projects = await listProjects(codebaseDb);
+      projects.sort((a, b) => a.codebase.name.localeCompare(b.codebase.name));
 
       // The pack scan reads every item run; when it fails the list still serves, with the
       // one field it feeds unknown (null), not a 500 for every project.
@@ -210,11 +176,13 @@ export function registerCodebaseRoutes(
         itemPacks = null;
       }
       return c.json(
-        deduped.map(cb => {
-          const key = storageKeyToRecord(cb);
+        projects.map(({ codebase, duplicateOf, problem }) => {
+          const key = storageKeyToRecord(codebase);
           return {
-            ...toApiCodebase(cb),
+            ...toApiCodebase(codebase),
             item_packs: itemPacks === null ? null : ((key && itemPacks.get(key)) ?? []),
+            ...(duplicateOf ? { duplicate_of: duplicateOf } : {}),
+            ...(problem ? { problem } : {}),
           };
         })
       );

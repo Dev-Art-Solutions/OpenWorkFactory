@@ -58,22 +58,27 @@ export interface ChatTurn {
   readonly startedAt: number;
   reported: boolean;
   result?: TurnResult;
-  /** A failed turn drops any launch queued during it. */
+  /** The turn ended in failure, which `handleMessage` returns as its outcome. */
   failed: boolean;
-  /** The operator stopped the turn; it drops a queued launch as a failed one does. */
-  stopped: boolean;
 }
 
 /**
  * The chat message for a failed turn's result. The provider's typed failure decides the
  * advice, as it decides retry in the workflow engine. A result without one comes from a
- * provider that does not report `failure` yet; its subtype and SDK detail still go
- * through credential redaction and are shown as diagnostics without inferred advice.
+ * provider that does not report `failure` yet; its subtype and SDK detail are shown as
+ * diagnostics without inferred advice.
  */
-function resultFailureMessage(msg: ResultChunk, surface: IPlatformAdapter): string {
-  if (msg.failure !== undefined) return formatProviderFailure(msg.failure, surface);
+function resultFailureMessage(
+  msg: ResultChunk,
+  { platform, credentialValues }: ChatTurnInput
+): string {
+  if (msg.failure !== undefined) return formatProviderFailure(msg.failure, credentialValues);
   const errorDetail = [msg.errorSubtype, ...(msg.errors ?? [])].filter(Boolean).join(': ');
-  return classifyAndFormatError(new Error(errorDetail || 'AI result error'), surface);
+  return classifyAndFormatError(
+    new Error(errorDetail || 'AI result error'),
+    platform,
+    credentialValues
+  );
 }
 
 export function reportChatTurn(
@@ -82,7 +87,6 @@ export function reportChatTurn(
 ): void {
   turn.reported = true;
   turn.failed = props.outcome === 'failed';
-  turn.stopped = props.outcome === 'cancelled';
   captureChatTurn({
     ...props,
     costUsd: turn.result?.cost,
@@ -105,6 +109,8 @@ export interface ChatTurnInput {
   readonly session: { id: string; assistant_session_id: string | null };
   readonly conversation: Conversation;
   readonly requestOptions: SendQueryOptions;
+  /** See `ChatTurnRequest.credentialValues`. */
+  readonly credentialValues: readonly string[];
 }
 
 /** Usage summed over every `result` chunk of the turn, as the workflow engine sums a node. */
@@ -245,7 +251,7 @@ async function reportFailedResult(
     },
     'ai_result_error'
   );
-  await platform.sendMessage(conversationId, resultFailureMessage(msg, platform));
+  await platform.sendMessage(conversationId, resultFailureMessage(msg, input));
   if (newSessionId) {
     await tryPersistSessionId(session.id, newSessionId);
   }

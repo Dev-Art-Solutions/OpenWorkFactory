@@ -2,6 +2,7 @@ import type { RunEnding } from './run-ending';
 import type { createProviderLimitDeadlineResolver } from '../executor-shared';
 import { nodeInvocationKey } from '../node-record-reader';
 import type { ContainerPauseBoundary } from './pause';
+import type { OperatorPauseBoundary } from './operator-pause-boundary';
 import type { InteractionAdmission } from '../interaction-admission';
 import { newNodeInvocation, nodeCredentialOf, startNodeExecution } from '../node-execution';
 import { observeCheckout } from '../checkout-observation';
@@ -33,6 +34,7 @@ import type {
   WorkflowNodeSession,
   WorkflowRun,
 } from '../schemas';
+import type { InputScope } from '../output-ref';
 import type { DagResumeSnapshot, PersistedNodeOutput, PriorFailedNode } from '../store';
 import type { ReplayPlan } from './replay-plan';
 import type { RunBudgetLedger } from '../run-budget';
@@ -41,6 +43,7 @@ import type { ModelAliasPreset, ResolvedAiProfile, TierName } from '../model-val
 import type { ExecutionContext, ProviderCapabilities, TokenUsage } from '@archon/provider-contract';
 import type { LoopBodyScope } from './loop-scope';
 import type { RunChildWorkflowFn } from './child-run';
+import type { CheckoutHold } from './attempt-checkout';
 
 /** Workflow-level provider options. The provider options have node-level
  *  counterparts and are resolved as `node.X ?? workflowLevelOptions.X`. Two do
@@ -129,6 +132,17 @@ export interface RunInputs {
    */
   guardedScratchCleanup?: boolean;
   /**
+   * Whether a retried agent attempt may have its checkout put back; absent means
+   * `not_made_for_run`. Computed once per run pass by `executeWorkflow` and narrowed to `shared`
+   * for a fan-out instance.
+   */
+  checkoutHold?: CheckoutHold;
+  /**
+   * Whether another node of this one's phase, or of a phase around it, ran or may still run.
+   * Asked when the answer is needed: it turns false once every other one was skipped.
+   */
+  besideOthers?: () => boolean;
+  /**
    * `$STATE_DIR` — the per-PROJECT cross-run state directory (#2200), shared by
    * every workflow in the project and pre-created by the executor. A run-level
    * invariant like `artifactsDir`; forwarded unchanged into loop_group bodies.
@@ -137,8 +151,6 @@ export interface RunInputs {
   logDir: string;
   baseBranch: string;
   docsDir: string;
-  configuredCommandFolder?: string;
-  issueContext?: string;
 }
 
 /** Run-level values derived exactly once at the DAG boundary, never supplied by callers. */
@@ -159,6 +171,8 @@ export interface RunDerived {
    * internal path does not.
    */
   workflowSourceRoots: WorkflowSourceRoots;
+  /** The run's `$INPUTS`: its values and what its workflow declares. */
+  inputs: InputScope;
   /** Where nodes in these layers execute (host, or the container in Phase B). Threaded
    *  into every AI turn's SendQueryOptions and every deterministic subprocess. */
   execContext: ExecutionContext;
@@ -233,6 +247,12 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   /** Each workflow path dispatches once per segment; prior events are the fixed accounting baseline. */
   reportedChildUsage?: DagResumeSnapshot['reportedChildUsage'];
   unattributedChildUsagePaths?: DagResumeSnapshot['unattributedChildUsagePaths'];
+  /**
+   * Where the run stops for an operator's pause request; set for the top-level walk only. A
+   * loop_group body and a composed fan-out instance leave it unset, so a round or an item
+   * that has started is never cut: neither can resume in its middle.
+   */
+  operatorPause?: OperatorPauseBoundary;
   /** The run budget's live ledger; set only when the workflow declares `budget:`. */
   runBudget?: RunBudgetLedger;
   // --- per-subgraph mutable state (varies between top-level DAG and loop_group body) ---

@@ -843,8 +843,7 @@ describe('value transport (#2637): persistence, resume, and node-local bindings'
         runtime: 'bun',
         depends_on: ['corrections'],
         trigger_rule: 'all_done',
-        // Plain whole-ref value — NOT the { from, if_skipped } directive form. This
-        // is resolveWorkflowValue's whole-ref tier, not resolveBindingDirective.
+        // Plain whole-ref value, not the { from, if_skipped } directive form.
         with: {
           corrections: '$corrections.output',
         },
@@ -872,6 +871,73 @@ describe('value transport (#2637): persistence, resume, and node-local bindings'
     expect(sent).toContain("node 'corrections'");
     expect(sent).toContain('failed');
   });
+
+  // --- a plain whole-output value of a skipped node (#8609) ---
+  const skippedReadWorkflow = (
+    x: string | { from: string; if_skipped: string },
+    overrides: { producer?: object; reader?: object } = {}
+  ): WorkflowDefinition => ({
+    name: 'skipped-read',
+    description: 'a reader of a node that may be skipped',
+    nodes: [
+      dagNodeSchema.parse({ id: 'seed', bash: 'echo hi' }),
+      dagNodeSchema.parse({
+        id: 'sk',
+        bash: 'echo value',
+        depends_on: ['seed'],
+        when: "$seed.output == 'no'",
+        ...overrides.producer,
+      }),
+      dagNodeSchema.parse({
+        id: 'r',
+        script: 'console.log("got", JSON.stringify(process.env.INPUTS_X))',
+        runtime: 'bun',
+        depends_on: ['seed', 'sk'],
+        trigger_rule: 'all_done',
+        with: { x },
+        ...overrides.reader,
+      }),
+    ],
+  });
+  const eventOf = (events: PersistedEvent[], type: string): PersistedEvent | undefined =>
+    events.find(event => event.step_name === 'r' && event.event_type === type);
+
+  it("a plain with: value fails the node when the node it reads was skipped, and the node's body never runs (#8609)", async () => {
+    const markerPath = join(testDir, 'reader-ran.marker');
+    const { events } = await runDag(
+      skippedReadWorkflow('$sk.output', {
+        reader: { script: `require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');` },
+      }),
+      'plain-skipped'
+    );
+
+    expect(await Bun.file(markerPath).exists()).toBe(false);
+    const error = String(eventOf(events, 'node_failed')?.data?.error);
+    expect(error).toContain("binding 'x'");
+    expect(error).toContain("node 'sk' did not run");
+    expect(error).toContain("{ from: '$sk.output', if_skipped: <value> }");
+  });
+
+  it.each([
+    ['if_skipped supplies it', skippedReadWorkflow({ from: '$sk.output', if_skipped: '' })],
+    [
+      'the node ran and printed nothing',
+      skippedReadWorkflow('$sk.output', { producer: { bash: 'true', when: undefined } }),
+    ],
+  ])('a with: value is an empty text when %s (#8609)', async (_case, workflow) => {
+    const { events } = await runDag(workflow, 'empty-value');
+    expect(eventOf(events, 'node_completed')?.data?.node_output).toBe('got ""');
+  });
+
+  it('a reader that is skipped itself does not fail over a skipped producer (#8609)', async () => {
+    const { events, store } = await runDag(
+      skippedReadWorkflow('$sk.output', { reader: { when: "$seed.output == 'no'" } }),
+      'reader-skipped'
+    );
+    expect(eventOf(events, 'node_failed')).toBeUndefined();
+    expect(eventOf(events, 'node_skipped')).toBeDefined();
+    expect(store.failWorkflowRun).not.toHaveBeenCalled();
+  });
 });
 
 describe('executeDagWorkflow -- substituted values reach the node verbatim (#4046)', () => {
@@ -879,7 +945,7 @@ describe('executeDagWorkflow -- substituted values reach the node verbatim (#404
   // Reference syntax and a replacement pattern, as a brief that discusses the engine
   // quotes them. None of these may be read as template text once substituted.
   const quoted =
-    "Check $gate.output.decision, read $gate.output, use $INPUTS.plan, keep $& and it's done.";
+    "Check $gate.output.decision, read $gate.output, use $INPUTS.plan and $CONTEXT, keep $& and it's done.";
 
   beforeEach(async () => {
     testDir = join(tmpdir(), `dag-verbatim-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -895,14 +961,13 @@ describe('executeDagWorkflow -- substituted values reach the node verbatim (#404
 
   async function runPrompt(
     prompt: string,
-    options: { userMessage?: string; issueContext?: string } = {}
+    options: { userMessage?: string } = {}
   ): Promise<MockWorkflowStore> {
     const store = createMockStore();
     await executeDagWorkflow(
       dagOptions({
         deps: createMockDeps(store),
         cwd: testDir,
-        ...(options.issueContext !== undefined ? { issueContext: options.issueContext } : {}),
         workflow: {
           name: 'verbatim',
           nodes: [{ id: 'summarize', kind: 'agent', source: { kind: 'inline', prompt } }],
@@ -921,25 +986,6 @@ describe('executeDagWorkflow -- substituted values reach the node verbatim (#404
     expect(prompts()).toEqual([`Summarize this request: ${quoted}`]);
     expect(store.failWorkflowRun).not.toHaveBeenCalled();
     expect(store.completeWorkflowRun).toHaveBeenCalled();
-  });
-
-  it('sends issue context exactly as written, substituted or appended', async () => {
-    const substituted = await runPrompt('Context: $CONTEXT', { issueContext: quoted });
-    expect(substituted.failWorkflowRun).not.toHaveBeenCalled();
-    expect(prompts()).toEqual([`Context: ${quoted}`]);
-
-    mockSendQueryDag.mockClear();
-    const appended = await runPrompt('Review the issue.', { issueContext: quoted });
-    expect(appended.failWorkflowRun).not.toHaveBeenCalled();
-    expect(prompts()).toEqual([`Review the issue.\n\n---\n\n${quoted}`]);
-  });
-
-  it('does not read a run message that names a context variable as the issue context', async () => {
-    await runPrompt('Request: $ARGUMENTS', {
-      userMessage: 'explain $CONTEXT',
-      issueContext: 'ISSUE BODY',
-    });
-    expect(prompts()).toEqual(['Request: explain $CONTEXT\n\n---\n\nISSUE BODY']);
   });
 
   it("sends an upstream node's output exactly as written", async () => {

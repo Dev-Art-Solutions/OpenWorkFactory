@@ -2,7 +2,7 @@
  * The inputs of a metrics query: its window and split, resolved from the syntax the CLI
  * and the API share, and the errors a malformed or unmatched input raises.
  */
-import { z } from 'zod';
+import { INSTANT_FORMS, instantSchema } from './schemas/instant';
 import { metricDimensionKeySchema } from './schemas/metric';
 
 /**
@@ -70,16 +70,13 @@ const DURATION_UNIT_MS = new Map([
   ['d', DAY_MS],
   ['w', 7 * DAY_MS],
 ]);
-const instantSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
-
-const INSTANT_FORMS =
-  'an ISO date or a time with an offset, such as 2026-10-01 or 2026-10-01T12:00:00Z';
 
 function parseInstant(field: string, value: string, forms = INSTANT_FORMS): Date {
-  if (!instantSchema.safeParse(value).success) {
+  const instant = instantSchema.safeParse(value);
+  if (!instant.success) {
     throw new MetricsQueryError(`${field} must be ${forms}; got ${JSON.stringify(value)}`);
   }
-  return new Date(value);
+  return instant.data;
 }
 
 /**
@@ -95,7 +92,9 @@ export function resolveMetricsWindow(
   const until = input.until === undefined ? now : parseInstant('until', input.until);
   const since = resolveSince(input.since, until);
   if (since.getTime() >= until.getTime()) {
-    throw new MetricsQueryError('since must be before until');
+    throw new MetricsQueryError(
+      input.until === undefined ? 'since must be in the past' : 'since must be before until'
+    );
   }
   return { since, until };
 }

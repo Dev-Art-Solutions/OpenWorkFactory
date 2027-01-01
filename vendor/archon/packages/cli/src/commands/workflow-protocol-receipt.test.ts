@@ -20,12 +20,13 @@ import { PROVIDER_PLUGIN_PROTOCOL } from '@archon/provider-contract/plugin/wire'
 import { setLogLevel } from '@archon/paths';
 import { processProviderRegistration } from '@archon/core/providers/process-registration';
 import { checkInstalledProviders } from './doctor-providers';
-import { copyPlugin, listPlugins, removePlugin } from './plugin-installed';
+import { copyPlugin, listPlugins } from './plugin-installed';
+import { brokenReceiptNote, brokenReceiptRepair } from '@archon/core/plugins/common';
+import { removePlugin } from '@archon/core/plugins/remove';
 import { pluginCommand } from './plugin';
-import { installBinaryPlugin } from './plugin-binary';
-import { brokenReceiptNote } from './plugin-common';
-import { installPlugin } from './plugin-install';
-import { parsePluginRef } from './plugin-source';
+import { installBinaryPlugin } from '@archon/core/plugins/binary';
+import { installPlugin } from '@archon/core/plugins/install';
+import { parsePluginRef } from '@archon/core/plugins/source';
 import { spyOnJsonStdout, spyOnStderr } from '../test-support/workflow-harness-output';
 import { captureCommand } from '../test-support/command';
 import { workflowListCommand, workflowTestCommand } from './workflow-list';
@@ -209,7 +210,7 @@ test('repair prerequisites admit each old provider alongside other old receipts'
         scan.receipts,
         scan.broken,
         undefined,
-        { pluginsDir, projectDir: root, archonVersion: '1.2.3' },
+        { pluginsDir, archonVersion: '1.2.3' },
         async () => {
           throw new Error('acquisition reached');
         }
@@ -440,16 +441,16 @@ test.each([...MAINTAINED_PROVIDER_IDS])(
     const result = await captureCommand({ ARCHON_HOME: home }, async () => {
       const scan = await scanReceipts(pluginsDir);
       expect(scan.broken[0].message).toContain(`archon plugin remove ${entry.id}`);
-      await removePlugin(parsePluginRef(entry.id), {
+      expect(brokenReceiptRepair(scan.broken[0]).repairs).toEqual(['remove']);
+      const { report } = await removePlugin(parsePluginRef(entry.id), {
         pluginsDir,
-        projectDir: home,
         archonVersion: '1.2.3',
       });
+      expect(report.join()).toContain('Removed the unavailable receipt');
       expect((await scanReceipts(pluginsDir)).broken).toEqual([]);
       expect(await Bun.file(target).text()).toBe('old executable');
     });
     expect(result.status, result.output).toBe(0);
-    expect(result.output).toContain('Removed the unavailable receipt');
     expect(result.output).not.toContain('unreadable');
   }
 );

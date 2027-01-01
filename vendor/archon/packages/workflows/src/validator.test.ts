@@ -1,5 +1,9 @@
 // @archon-test-isolated
-import { NoDefaultProviderError, type ProviderRegistry } from '@archon/provider-contract';
+import {
+  NO_PROVIDER_INSTALLED_MESSAGE,
+  NoDefaultProviderError,
+  type ProviderRegistry,
+} from '@archon/provider-contract';
 import { providerRegistry } from '@archon/providers';
 import { loadMcpConfig } from '@archon/providers/mcp/config';
 import { describe, test, expect, beforeEach, afterEach, afterAll, mock, spyOn } from 'bun:test';
@@ -27,11 +31,13 @@ import {
   validateCommand,
   discoverAvailableCommands,
   scriptRuntimesOf,
+  workflowTargetIssues,
 } from './validator';
 import type { WorkflowDefinition, AgentNode, DagNode, ResolvedWorkflow } from './schemas';
 import { resolveWorkflow } from './graph-plan';
 import { dagNodeSchema, namedResumeProblem } from './schemas';
 import { discoverWorkflows } from './workflow-discovery';
+import { DEFAULT_WORKFLOW_SOURCE_CONFIG, liveSourceRoots } from './workflow-source';
 import { collapseWorkflowScope } from './include/workflow-scope';
 import { assertRunCapabilities, walkProviderInvokingNodes } from './dag/capability-preflight';
 import { makeTestResolvedWorkflow, runStart as providerRunStart } from './test-utils';
@@ -88,6 +94,10 @@ afterEach(async () => {
   if (originalArchonDocker === undefined) delete process.env.ARCHON_DOCKER;
   else process.env.ARCHON_DOCKER = originalArchonDocker;
 });
+
+/** The test project's live roots with bundled commands off. */
+const noDefaults = () =>
+  liveSourceRoots(tmpDir, { ...DEFAULT_WORKFLOW_SOURCE_CONFIG, load_default_commands: false });
 
 /** A workflow as discovery hands it to validation: its own scope collapsed onto its nodes. */
 function makeWorkflow(
@@ -176,7 +186,7 @@ describe('validateWorkflowResources — command nodes', () => {
       { id: 'step1', kind: 'agent', source: { kind: 'command', name: 'asist' } } as DagNode,
     ]);
     const issues = await validateWorkflowResources(workflow, tmpDir, providerRegistry, {
-      loadDefaultCommands: false,
+      sourceRoots: noDefaults(),
     });
     const errors = issues.filter(i => i.level === 'error' && i.field === 'command');
     expect(errors).toHaveLength(1);
@@ -241,6 +251,70 @@ describe('validateWorkflowResources — bundled workflow: target check', () => {
       workflowSource: 'project',
     });
     expect(issues.some(i => i.field === 'workflow')).toBe(false);
+  });
+});
+
+describe('workflowTargetIssues', () => {
+  const starting = (name: string, ...targets: string[]): ResolvedWorkflow =>
+    makeTestResolvedWorkflow({
+      name,
+      nodes: targets.map(target => ({ id: `run-${target}`, workflow: target })),
+    });
+  const messages = (...workflows: ResolvedWorkflow[]): Record<string, string[]> =>
+    Object.fromEntries(
+      [...workflowTargetIssues(workflows, [])].map(([name, issues]) => [
+        name,
+        issues.map(issue => `${issue.level} ${issue.nodeId}: ${issue.message}`),
+      ])
+    );
+
+  test('names the path by which a workflow starts itself', () => {
+    expect(messages(starting('self', 'self'))).toEqual({
+      self: ["error run-self: starts itself through workflow: 'self' -> 'self'"],
+    });
+    expect(messages(starting('a', 'b'), starting('b', 'a'))).toEqual({
+      a: ["error run-b: starts itself through workflow: 'a' -> 'b' -> 'a'"],
+      b: ["error run-a: starts itself through workflow: 'b' -> 'a' -> 'b'"],
+    });
+  });
+
+  test('does not report a workflow that only leads into a cycle, or a target that does not exist', () => {
+    expect(Object.keys(messages(starting('entry', 'a', 'unwritten'), starting('a', 'a')))).toEqual([
+      'a',
+    ]);
+  });
+});
+
+describe('validateWorkflowResources — variables in a wait question', () => {
+  test('warns about each variable a question or a label keeps literal, and no other text', async () => {
+    const workflow = makeTestResolvedWorkflow({
+      name: 'asks',
+      nodes: [
+        { id: 'BASE_BRANCH', bash: 'echo main' },
+        {
+          id: 'ask',
+          depends_on: ['BASE_BRANCH'],
+          wait: {
+            attention:
+              'Run $WORKFLOW_ID, files $ARTIFACTS_DIR and $STATE_DIR, onto $BASE_BRANCH.output for $ARGUMENTS? $DOCS_DIRECTORY',
+            labels: { branch: '$BASE_BRANCH' },
+          },
+        },
+        { id: 'signal', wait: { event: 'done:$BASE_BRANCH', deadline_ms: 1000 } },
+      ],
+    });
+    const issues = await validateWorkflowResources(workflow, tmpDir, providerRegistry);
+    expect(
+      issues.map(({ level, nodeId, field, message }) => [
+        level,
+        nodeId,
+        field,
+        message.split(' ')[0],
+      ])
+    ).toEqual([
+      ['warning', 'ask', 'wait.attention', '$ARGUMENTS'],
+      ['warning', 'ask', 'wait.labels', '$BASE_BRANCH'],
+    ]);
   });
 });
 
@@ -470,7 +544,7 @@ describe('validateWorkflowResources — loop.command', () => {
       await createHomeCommand('only-in-home-loop');
       const workflow = makeWorkflow('test', [makeLoopCommandNode('step1', 'only-in-home-loop')]);
       const issues = await validateWorkflowResources(workflow, tmpDir, providerRegistry, {
-        loadDefaultCommands: false,
+        sourceRoots: noDefaults(),
       });
       const errors = issues.filter(i => i.level === 'error');
       expect(errors.filter(error => error.field === 'loop.command')).toEqual([]);
@@ -594,7 +668,7 @@ nodes:
       expect(issues.filter(i => i.field === 'mcp')).toEqual([
         expect.objectContaining({ level: 'error', message: expect.stringContaining(reason) }),
       ]);
-      await expect(loadMcpConfig(mcpPath, tmpDir)).rejects.toThrow(reason);
+      await expect(loadMcpConfig(mcpPath, tmpDir, {})).rejects.toThrow(reason);
     }
   });
 
@@ -681,20 +755,33 @@ nodes:
 describe('validateCommand', () => {
   test('error for empty command file', async () => {
     await createCommandFile('empty-cmd', '   \n  ');
-    const result = await validateCommand('empty-cmd', tmpDir, { loadDefaultCommands: false });
+    const result = await validateCommand('empty-cmd', noDefaults());
     expect(result.valid).toBe(false);
     expect(result.issues[0].field).toBe('content');
   });
 
+  test('error for a command file that names a variable Archon no longer fills', async () => {
+    await createCommandFile('fix', 'Fix this: $CONTEXT');
+    const { issues } = await validateCommand('fix', noDefaults());
+    expect(issues).toEqual([
+      {
+        level: 'error',
+        field: 'content',
+        message:
+          "Command 'fix' names '$CONTEXT', which Archon no longer fills; declare a workflow input and use '$INPUTS.<name>' instead",
+      },
+    ]);
+  });
+
   test('error for invalid command name', async () => {
-    const result = await validateCommand('../escape', tmpDir);
+    const result = await validateCommand('../escape', noDefaults());
     expect(result.valid).toBe(false);
     expect(result.issues[0].field).toBe('name');
   });
 
   test('error for missing command with suggestions', async () => {
     await createCommandFile('assist');
-    const result = await validateCommand('asist', tmpDir, { loadDefaultCommands: false });
+    const result = await validateCommand('asist', noDefaults());
     expect(result.valid).toBe(false);
     expect(result.issues[0].suggestions).toContain('assist');
   });
@@ -708,7 +795,7 @@ describe('discoverAvailableCommands', () => {
   test('returns sorted list', async () => {
     await createCommandFile('zebra');
     await createCommandFile('alpha');
-    const commands = await discoverAvailableCommands(tmpDir, { loadDefaultCommands: false });
+    const commands = await discoverAvailableCommands(noDefaults());
     expect(commands).toEqual(['alpha', 'zebra']);
   });
 
@@ -720,7 +807,7 @@ describe('discoverAvailableCommands', () => {
       await mkdir(commandsDir, { recursive: true });
       await fsSymlink(join(sourceDir, 'linked.md'), join(commandsDir, 'linked.md'));
 
-      const commands = await discoverAvailableCommands(tmpDir, { loadDefaultCommands: false });
+      const commands = await discoverAvailableCommands(noDefaults());
 
       expect(commands).toContain('linked');
     } finally {
@@ -728,13 +815,16 @@ describe('discoverAvailableCommands', () => {
     }
   });
 
-  test('loadDefaultCommands: false suppresses bundled commands', async () => {
+  test('load_default_commands: false suppresses bundled commands', async () => {
     const bundled = formatPackagedResourceReference(
       { source: 'bundled', pack: 'fake', workflow: 'review' },
       'check'
     );
-    const withDefaults = await validateCommand(bundled, tmpDir, { loadDefaultCommands: true });
-    const without = await validateCommand(bundled, tmpDir, { loadDefaultCommands: false });
+    const withDefaults = await validateCommand(
+      bundled,
+      liveSourceRoots(tmpDir, DEFAULT_WORKFLOW_SOURCE_CONFIG)
+    );
+    const without = await validateCommand(bundled, noDefaults());
     expect(withDefaults.valid).toBe(true);
     expect(without.valid).toBe(false);
   });
@@ -749,7 +839,7 @@ describe('discoverAvailableCommands', () => {
 
     test('resolveCommand (via validateCommand) finds home-scoped commands when repo has none', async () => {
       await createHomeCommand('only-in-home');
-      const result = await validateCommand('only-in-home', tmpDir, { loadDefaultCommands: false });
+      const result = await validateCommand('only-in-home', noDefaults());
       expect(result.valid).toBe(true);
     });
 
@@ -757,7 +847,7 @@ describe('discoverAvailableCommands', () => {
       // The home copy is empty, so the result is valid only when the repo copy wins.
       await createHomeCommand('shared', '');
       await createCommandFile('shared', '# Repo version');
-      const result = await validateCommand('shared', tmpDir, { loadDefaultCommands: false });
+      const result = await validateCommand('shared', noDefaults());
       expect(result.valid).toBe(true);
     });
   });
@@ -899,6 +989,64 @@ describe('validateWorkflowResources — script nodes', () => {
         .map(issue => issue.message);
     expect(await runtimeIssues('')).toEqual(["Runtime 'bun' is not available on PATH"]);
     expect(await runtimeIssues(binDir)).toEqual([]);
+  });
+});
+
+describe('workflowTargetIssues: a child start that would be refused', () => {
+  const child = makeTestResolvedWorkflow({
+    name: 'fix',
+    inputs: { task: { required: true, from: 'message' } },
+  });
+  test.each([
+    [{}, true],
+    [{ input: '  ' }, true],
+    [{ with: { task: ' ' } }, true],
+    [{ input: '$plan.output' }, false],
+    [{ with: { task: '$plan.output' } }, false],
+    [{ fan_out: { items: '$plan.output' } }, false],
+    [{ fan_out: { items: '$plan.output', as: 'task' } }, false],
+    [{ workflow: 'not-found' }, false],
+  ])('a child that needs a message, started with %p, is a warning: %p', (fields, warned) => {
+    const node = dagNodeSchema.parse({ id: 'sub', workflow: 'fix', ...fields });
+    const issues =
+      workflowTargetIssues([makeWorkflow('parent', [node]), child], []).get('parent') ?? [];
+    expect(issues).toEqual(
+      warned
+        ? [
+            expect.objectContaining({
+              level: 'warning',
+              nodeId: 'sub',
+              message: expect.stringContaining("Workflow 'fix' needs a message."),
+            }),
+          ]
+        : []
+    );
+  });
+
+  const loadError = {
+    filename: 'fix.yaml',
+    workflowName: 'fix',
+    error: "Node 'a' depends_on unknown node 'nope'",
+    errorType: 'validation_error' as const,
+  };
+  test.each([
+    ['did not load', 'fix', [], true],
+    ['no file provides', 'not-found', [], false],
+    ['loads beside a broken copy', 'fix', [makeTestResolvedWorkflow({ name: 'fix' })], false],
+  ])('a child that %s', (_case, target, loaded, warned) => {
+    const node = dagNodeSchema.parse({ id: 'sub', workflow: target });
+    const issues = workflowTargetIssues([makeWorkflow('parent', [node]), ...loaded], [loadError]);
+    expect(issues.get('parent') ?? []).toEqual(
+      warned
+        ? [
+            expect.objectContaining({
+              level: 'warning',
+              nodeId: 'sub',
+              message: expect.stringContaining(loadError.error),
+            }),
+          ]
+        : []
+    );
   });
 });
 
@@ -2041,7 +2189,7 @@ describe('validateWorkflowResources — provider resolution', () => {
     const [withoutProviders] = providerIssues(
       await validateWorkflowResources(workflow, tmpDir, none)
     );
-    expect(withoutProviders?.message).toBe(new NoDefaultProviderError(none).message);
+    expect(withoutProviders?.message).toBe(NO_PROVIDER_INSTALLED_MESSAGE);
   });
 
   test('an install model that does not resolve is refused with the message chat gives', async () => {

@@ -9,7 +9,7 @@ import type { NodeOutput, WaitNode } from '../../../schemas';
 import { canSuspend } from '../../../schemas';
 import { planGraph } from '../../../graph-plan';
 import { getWorkflowEventEmitter } from '../../../event-emitter';
-import { aggregateProviderFailure, rootFailures } from '../../../executor-shared';
+import { aggregateProviderFailure, forwardedFailure, rootFailures } from '../../../executor-shared';
 import { safeSendMessage } from '../../../platform-messages';
 import { getLog } from '../../log';
 import { runLayers } from '../../run-layers';
@@ -197,10 +197,13 @@ function bodyIteration(run: LoopGroupRun, state: LoopGroupState, i: number): Bod
     platform: ctx.platform,
     conversationId: ctx.conversationId,
     cwd: ctx.cwd,
+    checkoutHold: ctx.checkoutHold,
+    besideOthers: ctx.besideOthers,
     // Forwarded for completeness — a `workflow:` node inside a loop_group body is
     // rejected at load time, so this closure is never actually invoked here.
     runChildWorkflow: ctx.runChildWorkflow,
     workflowRun: ctx.workflowRun,
+    inputs: ctx.inputs,
     workflowName: node.id,
     // A body node's commands and scripts come from the same frozen source as the
     // enclosing run's — the group is part of one workflow, not a separate one. The
@@ -227,8 +230,6 @@ function bodyIteration(run: LoopGroupRun, state: LoopGroupState, i: number): Bod
     logDir: ctx.logDir,
     baseBranch: ctx.baseBranch,
     docsDir: ctx.docsDir,
-    configuredCommandFolder: undefined,
-    issueContext: ctx.issueContext,
     // Body nodes inherit the group's execution context so bash/script/AI inside
     // a loop_group body exec in the same place (host, or the container in Phase B)
     // — without this a loop_group body would be a host-escape hole.
@@ -305,21 +306,13 @@ async function failedBody(
   });
   if (failedBodyOutputs.length === 0) return undefined;
   const failedBodyNodes = failedBodyOutputs.map(({ id, output }) => `'${id}': ${output.error}`);
-  const roots = rootFailures(run.bodyNodes, body.scopedNodeOutputs);
-  const providerFailure = aggregateProviderFailure(
-    roots.map(({ output }) => output.providerFailure),
+  const forwarded = aggregateProviderFailure(
+    rootFailures(run.bodyNodes, body.scopedNodeOutputs).map(({ output }) =>
+      forwardedFailure(output)
+    ),
     Date.now(),
     ctx.providerLimitDeadline
   );
-  // The provider and credential of the failure the group forwards: a body node's binding, or what a nested
-  // group recorded. The aggregate is one of the roots' own failures, so it is found by identity.
-  const execution = roots.find(
-    ({ output }) => providerFailure !== undefined && output.providerFailure === providerFailure
-  )?.output.execution;
-  const lifecycle = execution?.lifecycle;
-  const forwarded = lifecycle?.status === 'failed' ? lifecycle : undefined;
-  const failureProvider = forwarded?.failureProvider ?? execution?.binding.provider;
-  const failureCredential = forwarded?.failureCredential ?? execution?.binding.credential;
   const errorMsg = `Loop-group node '${node.id}' failed at iteration ${String(i)}: ${failedBodyNodes.join('; ')}`;
   getLog().warn(
     { nodeId: node.id, iteration: i, failedCount: failedBodyNodes.length },
@@ -331,9 +324,7 @@ async function failedBody(
     output: state.lastOutput,
     error: errorMsg,
     failureKind: 'child_failed',
-    ...(providerFailure !== undefined ? { providerFailure } : {}),
-    ...(failureProvider !== undefined ? { failureProvider } : {}),
-    ...(failureCredential !== undefined ? { failureCredential } : {}),
+    ...forwarded,
     ...run.progress.usage,
     loopIterations: i,
   };

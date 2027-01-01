@@ -18,13 +18,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { removeTempTree, trackTempRoots } from '@archon/paths/test-utils';
 import { prepareWorkflowSource, preparedWorkflowSourceRecord } from '@archon/workflows/run-source';
-import { definitionsStartCommit } from './binding-definitions';
+import { BaseChangedRefusedError, definitionsStartCommit } from './binding-definitions';
+import { discoverBindingWorkflows } from './checked-binding-workflows';
 import {
   DefinitionSourceError,
-  discoverBindingWorkflows,
   withOneDefinitionsRead,
+  withBasePackSettings,
   withLayeredDefinitions,
 } from './definition-source';
+import { getTriggersPath } from './trigger-files';
+import type { FrozenPackSettings } from '@archon/workflows/workflow-source';
 
 const track = trackTempRoots();
 
@@ -246,6 +249,68 @@ describe("a run's definitions", () => {
     expect(error.message).toContain('.archon/config.yaml: uncommitted in');
     expect(error.message).toContain(checkout);
     expect(error.message).toContain('changed on origin/dev between');
+  });
+
+  test("carry the project's pack settings, uncommitted, untracked and ignored ones included", async () => {
+    const { checkout, upstream } = project();
+    land(upstream, {
+      '.gitignore': '.archon/workflows/scratch/\n.archon/packs/private.yaml\n',
+      '.archon/packs/kit.yaml': 'settings: {tone: old}\n',
+    });
+    git(checkout, 'pull', '-q', '--ff-only');
+    write(checkout, '.archon/packs/kit.yaml', 'settings: {tone: trial}\n');
+    write(checkout, '.archon/packs/new.yaml', 'settings: {}\n');
+    write(checkout, '.archon/packs/private.yaml', 'settings: {key: x}\n');
+    write(checkout, '.archon/workflows/trial.yaml', 'name: trial\n');
+    const local_files = [
+      { path: '.archon/packs/kit.yaml', change: 'modified' as const },
+      { path: '.archon/packs/new.yaml', change: 'added' as const },
+      { path: '.archon/packs/private.yaml', change: 'ignored' as const },
+    ];
+    const settings = ({ root, record }: FrozenPackSettings) => ({
+      tone: readFileSync(join(root, '.archon/packs/kit.yaml'), 'utf8'),
+      record,
+    });
+
+    const { read, definitions } = await compose(checkout);
+    expect(read('.archon/packs/kit.yaml')).toContain('trial');
+    expect(definitions.local_files).toEqual([
+      ...local_files,
+      { path: '.archon/workflows/trial.yaml', change: 'added' },
+    ]);
+    const expected = {
+      tone: 'settings: {tone: trial}\n',
+      record: {
+        remote: 'origin',
+        branch: 'dev',
+        commit: git(upstream, 'rev-parse', 'HEAD'),
+        checkout,
+        local_files,
+      },
+    };
+    expect(
+      await withLayeredDefinitions({ checkout }, async composed => settings(composed.packSettings))
+    ).toEqual(expected);
+    expect(await withBasePackSettings({ checkout }, async frozen => settings(frozen))).toEqual(
+      expected
+    );
+  });
+
+  test('refuse settings changed on both sides, for an explicit source too, but not that source for a workflow conflict', async () => {
+    const { checkout, upstream } = project();
+    land(upstream, { '.archon/workflows/build.yaml': 'name: build\nversion: new\n' });
+    write(checkout, '.archon/workflows/build.yaml', 'name: build\nversion: mine\n');
+    expect((await refusal(checkout)).message).toContain('workflow try --source');
+    const settingsOnly = () => withBasePackSettings({ checkout }, async () => 'composed');
+    expect(await settingsOnly()).toBe('composed');
+
+    land(upstream, { '.archon/packs/kit.yaml': 'settings: {tone: theirs}\n' });
+    write(checkout, '.archon/packs/kit.yaml', 'settings: {tone: mine}\n');
+    const refused = (await settingsOnly().catch((error: unknown) => error)) as Error;
+    expect(refused).toBeInstanceOf(DefinitionSourceError);
+    expect(refused.message).toContain('.archon/packs/kit.yaml: uncommitted in');
+    // Naming a source is no way out: its settings come from here too.
+    expect(refused.message).not.toContain('--source');
   });
 
   test('take an uncommitted repair of an invalid committed config, and refuse one still invalid', async () => {
@@ -670,20 +735,38 @@ describe("a run's definitions", () => {
       assistants: { claude: {}, codex: {} },
       commands: {},
     }),
+    isKnownUser: async () => true,
     projectOf: async () => ({
       id: 'cb-1',
       kind: 'repo' as const,
       name: 'project',
       default_cwd: checkout,
       default_branch,
+      repository_url: null,
+      storage_key: null,
     }),
+    githubDeps: () => ({ store: { getCodebase: async () => null } }),
   });
+  const binding = <T>(launch: T) => ({
+    file: 'stage.json',
+    binding: { runAsUserId: 'operator', launch },
+  });
+  /** `binding` as a file `trigger add` registered. */
+  const registered = <T>(id: string, launch: T) => ({
+    ...binding(launch),
+    file: join(getTriggersPath(), `${id}.json`),
+  });
+  const refusedOf = async (read: ReturnType<typeof discoverBindingWorkflows>) => {
+    const found = await read;
+    if (!('refused' in found)) throw new Error('not refused');
+    return found.refused;
+  };
   const stage = (name: string, pin = '') =>
     `name: ${name}\ndescription: stage\n${pin}nodes:\n  - id: one\n    bash: echo ${name}\n`;
   const names = async (
     read: Awaited<ReturnType<typeof discoverBindingWorkflows>>
   ): Promise<string[]> => {
-    if ('refused' in read) throw new Error(read.refused);
+    if ('refused' in read) throw new Error(read.refused.problem);
     return read.discovered.workflows.map(entry => entry.workflow.name);
   };
 
@@ -700,7 +783,9 @@ describe("a run's definitions", () => {
       isolation: { kind: 'default' as const },
     };
 
-    expect(await names(await discoverBindingWorkflows(launch, deps))).toContain('release-stage');
+    expect(await names(await discoverBindingWorkflows(binding(launch), deps))).toContain(
+      'release-stage'
+    );
   }, 30_000);
 
   test('bindings checked in one operation share one read of the base; the next operation reads it afresh', async () => {
@@ -718,16 +803,13 @@ describe("a run's definitions", () => {
         return base.projectOf();
       },
     };
-    const launch = (workflowName: string) => ({
-      cwd: checkout,
-      workflowName,
-      isolation: { kind: 'default' as const },
-    });
+    const stageBinding = (workflowName: string) =>
+      binding({ cwd: checkout, workflowName, isolation: { kind: 'default' as const } });
 
     const operation = withOneDefinitionsRead(deps);
     const [first, second] = await Promise.all([
-      discoverBindingWorkflows(launch('release-stage'), operation),
-      discoverBindingWorkflows(launch('other-stage'), operation),
+      discoverBindingWorkflows(stageBinding('release-stage'), operation),
+      discoverBindingWorkflows(stageBinding('other-stage'), operation),
     ]);
     if (!('discovered' in first) || !('discovered' in second)) throw new Error('refused');
     expect(second.discovered).toBe(first.discovered);
@@ -738,7 +820,7 @@ describe("a run's definitions", () => {
     commitAll(upstream, 'later');
     git(upstream, 'push', '-q', 'origin', 'release');
     const next = await names(
-      await discoverBindingWorkflows(launch('later-stage'), withOneDefinitionsRead(deps))
+      await discoverBindingWorkflows(stageBinding('later-stage'), withOneDefinitionsRead(deps))
     );
     expect(next).toContain('later-stage');
     expect(projectReads).toBe(2);
@@ -758,11 +840,118 @@ describe("a run's definitions", () => {
       isolation: { kind: 'default' as const },
     };
 
-    const read = await discoverBindingWorkflows(launch, checkDeps(checkout, 'dev'));
+    const read = await discoverBindingWorkflows(binding(launch), checkDeps(checkout, 'dev'));
 
-    if ('refused' in read) throw new Error(read.refused);
+    if ('refused' in read) throw new Error(read.refused.problem);
     const found = read.discovered.workflows.find(entry => entry.workflow.name === 'inplace');
     expect(found?.workflow.description).toBe('checkout');
+  });
+
+  test('a check refuses settings its start cannot compose, from the base or beside an explicit source, unless it runs in place', async () => {
+    const { checkout, upstream } = project();
+    const source = join(dirname(checkout), 'source');
+    write(source, '.archon/workflows/land.yaml', stage('land'));
+    write(source, '.archon/workflows/pinned.yaml', stage('pinned', 'worktree: {enabled: false}\n'));
+    const check = (workflowName: string, kind: 'default' | 'in-place' = 'default') =>
+      discoverBindingWorkflows(
+        binding({ cwd: checkout, workflowName, discoveryCwd: source, isolation: { kind } }),
+        checkDeps(checkout, 'dev')
+      );
+    expect(await names(await check('land'))).toContain('land');
+
+    land(upstream, { '.archon/packs/kit.yaml': 'settings: {tone: theirs}\n' });
+    write(checkout, '.archon/packs/kit.yaml', 'settings: {tone: mine}\n');
+
+    const fromBase = registered('stage', {
+      cwd: checkout,
+      workflowName: 'build',
+      isolation: { kind: 'default' as const },
+    });
+    for (const read of [
+      check('land'),
+      discoverBindingWorkflows(fromBase, checkDeps(checkout, 'dev')),
+    ]) {
+      const conflict = await refusedOf(read);
+      expect(conflict.problem).toContain('.archon/packs/kit.yaml: uncommitted in');
+      expect(conflict.fix).toContain('bring the checkout up to date');
+      // Settings come from the base whatever the source, so naming a source is no way out.
+      expect(conflict.fix).not.toMatch(/--source|discoveryCwd|trigger remove/);
+    }
+    expect(await names(await check('pinned'))).toContain('pinned');
+    expect(await names(await check('land', 'in-place'))).toContain('land');
+
+    git(checkout, 'remote', 'set-url', 'origin', join(dirname(checkout), 'gone.git'));
+    expect((await refusedOf(check('land'))).problem).toContain('Cannot read');
+  });
+
+  test.each<[string, (at: ReturnType<typeof project>) => void, object, string | null, string]>([
+    ['its base missing on the remote', () => {}, { baseOverride: 'nope' }, 'dev', 'baseOverride'],
+    [
+      'its base missing with no remote',
+      ({ checkout }) => git(checkout, 'remote', 'remove', 'origin'),
+      { baseOverride: 'nope' },
+      'dev',
+      'baseOverride',
+    ],
+    ["the project's base missing", () => {}, {}, 'nope', 'archon project set'],
+    [
+      'a workflow file changed on both sides',
+      ({ checkout, upstream }) => {
+        land(upstream, { '.archon/workflows/build.yaml': stage('build') });
+        write(checkout, '.archon/workflows/build.yaml', stage('build', 'tags: [mine]\n'));
+      },
+      {},
+      'dev',
+      'bring the checkout up to date',
+    ],
+    [
+      'an invalid config on the base',
+      ({ upstream }) => land(upstream, { '.archon/config.yaml': 'env: []\n' }),
+      {},
+      'dev',
+      'the copy on origin/dev',
+    ],
+    [
+      'an invalid uncommitted config',
+      ({ checkout }) => write(checkout, '.archon/config.yaml', 'env: [\n'),
+      {},
+      'dev',
+      'correct ',
+    ],
+  ])(
+    'a binding refused for %s is fixed there, not removed',
+    async (_, breakIt, base, defaultBranch, names) => {
+      const at = project();
+      breakIt(at);
+      const file = registered('stage', {
+        cwd: at.checkout,
+        workflowName: 'build',
+        isolation: { kind: 'worktree' as const, ...base },
+      });
+
+      const { problem, fix } = await refusedOf(
+        discoverBindingWorkflows(file, checkDeps(at.checkout, defaultBranch))
+      );
+
+      expect(fix).toContain(names);
+      expect(fix).not.toContain('trigger remove');
+      expect(problem).toEndWith(fix);
+    }
+  );
+
+  test('two bindings that share one failed read of a missing base are each told to correct their own file', async () => {
+    const { checkout } = project();
+    const deps = withOneDefinitionsRead(checkDeps(checkout, 'dev'));
+    const launch = {
+      cwd: checkout,
+      workflowName: 'build',
+      isolation: { kind: 'worktree' as const, baseOverride: 'nope' },
+    };
+    for (const id of ['one', 'two']) {
+      const file = registered(id, launch);
+      const { fix } = await refusedOf(discoverBindingWorkflows(file, deps));
+      expect(fix).toContain(`a copy of ${file.file} `);
+    }
   });
 
   test('compose a local file that replaces a tracked directory', async () => {
@@ -790,9 +979,9 @@ describe("a run's definitions", () => {
     git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base');
     const launch = { cwd: root, workflowName: 'inplace', isolation: { kind: 'default' as const } };
 
-    expect(await names(await discoverBindingWorkflows(launch, checkDeps(root, null)))).toContain(
-      'inplace'
-    );
+    expect(
+      await names(await discoverBindingWorkflows(binding(launch), checkDeps(root, null)))
+    ).toContain('inplace');
   });
 });
 
@@ -826,20 +1015,40 @@ describe("a queued start's worktree base", () => {
     );
     const run = {
       id: 'run-1',
+      workflow_name: 'build',
+      codebase_id: null,
+      parent_run_id: null,
       metadata: { workflow_source: preparedWorkflowSourceRecord(source) },
     };
     const codebase = { default_cwd: checkout, default_branch: null };
 
-    const env = async () => process.env;
-    await expect(definitionsStartCommit(run, codebase, undefined, env)).rejects.toThrow(
-      "from origin/release, but now starts on base 'dev'"
+    const host = async () => ({ env: process.env, user: 'none' as const });
+    const refusal = async (refused: Parameters<typeof definitionsStartCommit>[0]) =>
+      definitionsStartCommit(refused, codebase, { remoteIdentity: host }).catch(
+        (error: unknown) => error
+      );
+    const refused = await refusal(run);
+    expect(refused).toBeInstanceOf(BaseChangedRefusedError);
+    expect(String(refused)).toContain("from origin/release, but its base is now 'dev'");
+    expect(String(refused)).toEndWith('archon workflow restart --run run-1');
+    // A restart refuses a run on a pull request's head, so the refusal does not name one.
+    const onHead = String(
+      await refusal({ ...run, metadata: { ...run.metadata, pr_head: { pr: { number: 7 } } } })
     );
+    expect(onHead).toContain("its base is now 'dev'");
+    expect(onHead).toContain('Start it again from its binding');
+    expect(onHead).not.toContain('workflow restart');
     // A named base reads no remote, so an identity that cannot be resolved does not stop it.
-    const unresolvable = async (): Promise<NodeJS.ProcessEnv> => {
+    const unresolvable = async (): Promise<never> => {
       throw new Error('the App is not installed');
     };
-    expect((await definitionsStartCommit(run, codebase, 'release', unresolvable))?.commit).toBe(
-      'c'.repeat(40)
-    );
+    expect(
+      (
+        await definitionsStartCommit(run, codebase, {
+          baseOverride: 'release',
+          remoteIdentity: unresolvable,
+        })
+      )?.commit
+    ).toBe('c'.repeat(40));
   }, 30_000);
 });

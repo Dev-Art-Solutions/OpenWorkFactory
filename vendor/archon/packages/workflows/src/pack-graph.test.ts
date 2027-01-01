@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { itemFate } from './completed-outcome';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -633,12 +634,37 @@ describe('a pack graph', () => {
     });
     expect(graph.stages[0]?.nodes).toEqual([
       plain('start'),
-      { ...plain('rounds', ['start']), kind: 'loop_group' },
+      { ...plain('rounds', ['start']), kind: 'loop_group', maxIterations: 2 },
       inRounds('build'),
       { ...inRounds('pr__open', ['rounds.build']), blocks },
       { ...inRounds('pr__publish', ['rounds.pr__open']), blocks },
-      { ...inRounds('inner', ['rounds.pr__publish']), kind: 'loop_group' },
+      { ...inRounds('inner', ['rounds.pr__publish']), kind: 'loop_group', maxIterations: 2 },
       { ...plain('rounds.inner.check'), loopGroup: 'rounds.inner' },
+    ]);
+  });
+
+  test('an include nothing gates is still a block of its steps, first in a workflow or a loop body', () => {
+    const pr = wf('pr', [{ id: 'open', bash: 'true' }]);
+    const deliver = wf('deliver', [
+      { id: 'first', include: 'pr' },
+      {
+        id: 'rounds',
+        depends_on: ['first'],
+        loop_group: {
+          until_bash: 'false',
+          max_iterations: 2,
+          nodes: [{ id: 'pr', include: 'pr' }],
+        },
+      },
+    ]);
+    const graph = graphOf(
+      stages(pr, deliver).filter(s => s.name === 'deliver'),
+      { declared: undefined, installed: [] }
+    );
+    expect(graph.stages[0]?.nodes.map(n => [n.id, n.blocks])).toEqual([
+      ['first__open', [{ include: 'first', workflow: 'pr' }]],
+      ['rounds', []],
+      ['rounds.pr__open', [{ include: 'rounds.pr', workflow: 'pr' }]],
     ]);
   });
 
@@ -791,12 +817,68 @@ describe('a pack graph', () => {
     // Read from the declared bindings alone, as `archon validate workflows` reads them.
     // A stage that can leave a wait stops its item only when a run leaves none.
     expect(graph.stages[3]?.outcome?.values.map(v => v.stops)).toEqual([true]);
-    expect(declaredStops('chain', staged, declared)).toEqual([
+    const enter = (workflow: string) =>
+      packFireBindingSchema.parse({ workflow, resource: workflow, overlap: 'queue' });
+    expect(
+      declaredStops('chain', staged, {
+        ...declared,
+        'review-fire': enter('review'),
+        'host-fire': enter('host'),
+      })
+    ).toEqual([
       { stage: 'review', outcome: 'not_ready', unless: [] },
       { stage: 'review', outcome: 'advise', unless: [] },
       { stage: 'build', outcome: 'done', unless: [] },
       { stage: 'host', outcome: 'open', unless: ['waits'] },
     ]);
+  });
+
+  test('declared stops are of the stages a binding starts, whatever its kind, not of one it only reads', () => {
+    const names = ['source', 'fired', 'evented', 'settled', 'linked', 'by-hand'];
+    const staged = stages(...names.map(name => stage(name, ['done'])));
+    const base = (workflow: string) => ({ workflow, resource: workflow, overlap: 'queue' });
+    const declared = {
+      fired: packFireBindingSchema.parse(base('fired')),
+      evented: packEventBindingSchema.parse({
+        ...base('evented'),
+        event: { kind: 'issue.comment' },
+      }),
+      settled: packAsksSettledBindingSchema.parse({
+        ...base('settled'),
+        asks_settled: { workflow: 'source', settled: 'answered' },
+      }),
+      linked: packRunEndedBindingSchema.parse({
+        ...base('linked'),
+        run_ended: { workflow: 'source', outcome: 'done', linked: partOfOrder },
+      }),
+    };
+    expect(declaredStops('chain', staged, declared).map(stop => stop.stage)).toEqual([
+      'fired',
+      'evented',
+      'settled',
+      'linked',
+    ]);
+    expect(declaredStops('chain', staged, undefined)).toEqual([]);
+  });
+
+  test('a stated stop is not reported, and still stops the item', () => {
+    const review = wf('review', [decide(['reject', 'forgotten'])], {
+      returns: 'decide',
+      result: { outcome: 'outcome', stops: ['reject'] },
+    });
+    const staged = stages(review);
+    const starts = packFireBindingSchema.parse({
+      workflow: 'review',
+      resource: 'review',
+      overlap: 'queue',
+    });
+    expect(declaredStops('chain', staged, { review: starts }).map(stop => stop.outcome)).toEqual([
+      'forgotten',
+    ]);
+    // The graph and the completing run both read `itemFate`, which the statement does not change.
+    expect(itemFate(review, 'reject', { asks: false, waits: false })).toBe('stops');
+    const graph = graphOf(staged, { declared: undefined, installed: [] });
+    expect(graph.stages[0]?.outcome?.values.map(value => value.stops)).toEqual([true, true]);
   });
 
   test('every discovery error is listed, so a missing stage is visible', () => {
@@ -828,7 +910,7 @@ describe('a pack graph', () => {
       groups: [],
       capacity: [],
       settings: [],
-      settingsFile: { path: '.archon/packs/chain.yaml', problems: [] },
+      settingsFile: { path: '.archon/packs/chain.yaml', read: true, problems: [] },
       unreadTriggerFiles: [],
       laterField: 1,
       stages: graph.stages.map(s => ({ ...s, laterField: true })),
@@ -896,6 +978,25 @@ describe("a pack's bindings checked statically", () => {
         },
       ],
     });
+  });
+
+  test('an invalid manifest is one refusal that names each bad field in a line', async () => {
+    const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'pack-bindings-manifest-')));
+    await writeFile(
+      join(dir, 'archon-plugin.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'workflow-pack',
+        name: 'Hello Pack',
+        description: 'd',
+        entrypoints: { hello: 'hello.yaml' },
+      })
+    );
+    const found = await packBindingRefusals(dir, []);
+    expect(found?.refusals).toHaveLength(1);
+    const [{ message, hint }] = found?.refusals ?? [];
+    expect(message).toMatch(/^Invalid .*archon-plugin\.json: name: .*; entrypoints\.hello: .*$/);
+    expect(hint).not.toContain('bind one of them');
   });
 
   test('refuse a same-item restart of the workflow whose end fires it, once per outcome, but not a linked one', async () => {

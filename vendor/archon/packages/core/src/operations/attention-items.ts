@@ -62,6 +62,7 @@ export interface AttentionItemDeps {
     store: AttentionQueueSource['store'] &
       Pick<
         IWorkflowStore,
+        | 'canBeShared'
         | 'getItemAsk'
         | 'getProjectByKey'
         | 'answerItemAsk'
@@ -113,7 +114,6 @@ export function takesNoAnswer(item: AttentionQueueItem): item is TakesNoAnswerIt
 
 /** What became of an answer to the item a ref names. */
 export type AttentionItemAnswerResult =
-  /** Nothing has this ref. */
   | { kind: 'unknown' }
   /** The item is no longer open; `closedAs` says how, for an ask. */
   | { kind: 'none'; closedAs?: ItemAskClosure }
@@ -122,11 +122,8 @@ export type AttentionItemAnswerResult =
   | { kind: 'takes_no_answer'; item: TakesNoAnswerItem }
   /** The actor may not answer for the run behind the item; `reason` says whose it is. */
   | { kind: 'not_permitted'; reason: string }
-  /** The run that left the ask was deleted, so nobody may answer it. */
   | { kind: 'run_deleted' }
-  /** Another operator holds the item until its lease ends. */
   | ClaimHeld
-  /** An answered ask keeps its answer, so a different one is refused. */
   | { kind: 'refused'; reason: 'already_answered' }
   /** The ask already has this answer: nothing changed. */
   | { kind: 'unchanged'; item: AskQueueItem }
@@ -143,6 +140,8 @@ export type AttentionItemAnswerResult =
   | {
       kind: 'answered';
       item: Answerable;
+      /** The run the answer moved, as it was when answered. */
+      run: WorkflowRun;
       /**
        * True when the run is eligible for a continuation host (`continuablePause`). Whether a
        * host runs that continues it is the host's to say (`HostWaking` in `./answer-continuation`).
@@ -170,9 +169,7 @@ type ClaimHeld = { kind: 'claim_held'; claim: AttentionClaim };
  * other operator may hold it.
  */
 export type AnswerVerdict =
-  | { kind: 'takes_no_answer'; item: TakesNoAnswerItem }
-  | AnswerPermission
-  | ClaimHeld;
+  { kind: 'takes_no_answer'; item: TakesNoAnswerItem } | AnswerPermission | ClaimHeld;
 
 /**
  * A close that settled its set and wrote no start receipt: no asks-settled binding matched,
@@ -340,13 +337,12 @@ async function answerHeldItem(
   // Judged on the run as it was answered: a host may already have continued it afterwards.
   const continues = continuablePause(holder) !== undefined;
   await deps.operations.answerWorkflow(id, answer, actor, origin);
-  return { kind: 'answered', item, continues };
+  return { kind: 'answered', item, run: holder, continues };
 }
 
 /** What reading the item a ref names found. */
 export type AttentionItemReadResult = (
   | { kind: 'found'; item: AttentionQueueItem }
-  /** Nothing has this ref. */
   | { kind: 'unknown' }
   /** The item is no longer open; `closedAs` says how, for an ask. */
   | { kind: 'none'; closedAs?: ItemAskClosure }
@@ -451,21 +447,15 @@ async function answerAsk(
 
 /** What became of withdrawing the item a ref names. */
 export type AttentionItemWithdrawResult =
-  /** Nothing has this ref. */
   | { kind: 'unknown' }
   /** The actor may not act for the run behind the item; `reason` says whose it is. */
   | { kind: 'not_permitted'; reason: string }
-  /** The run that left the ask was deleted, so nobody may withdraw it. */
   | { kind: 'run_deleted' }
-  /** Another operator holds the ask until its lease ends. */
   | ClaimHeld
   /** The pause the ref named is over; its run now holds `item`. */
   | { kind: 'moved'; item: AttentionQueueItem }
-  /** The item is no longer open. */
   | { kind: 'none' }
-  /** The item is open and takes no answer, so nothing withdraws it either; `item` says what does. */
   | { kind: 'takes_no_answer'; item: TakesNoAnswerItem }
-  /** Only an ask or the waits a completed run left can be withdrawn. */
   | { kind: 'not_an_ask' }
   /** The ask was answered or replaced, or the waits met or replaced; that close stands. */
   | { kind: 'refused'; closedAs: 'answered' | 'replaced' | 'met' }
@@ -560,17 +550,11 @@ async function withdrawWaits(
 
 /** What became of a label write on the item a ref names. */
 export type AttentionItemLabelResult =
-  /** Nothing has this ref. */
   | { kind: 'unknown' }
-  /** The item is no longer open. */
   | { kind: 'none' }
   /** The pause the ref named is over; its run now holds `item`. */
   | { kind: 'moved'; item: AttentionQueueItem }
   | { kind: 'takes_no_answer'; item: TakesNoAnswerItem }
-  /**
-   * Only an open `wait: attention` pause a run holds takes labels, not an ask a completed
-   * run left.
-   */
   | { kind: 'not_labelable'; why: 'ask' }
   /** The actor may not act for the run behind the item; `reason` says whose it is. */
   | { kind: 'not_permitted'; reason: string }
@@ -621,7 +605,6 @@ export async function labelAttentionItem(
 /** Why the caller cannot claim, or let go of, the item a ref names. */
 type ClaimRefusal =
   | { kind: 'unknown' }
-  /** The item is no longer open. */
   | { kind: 'none' }
   /** The pause the ref named is over; its run now holds `item`. */
   | { kind: 'moved'; item: AttentionQueueItem }
@@ -632,16 +615,11 @@ type ClaimRefusal =
 
 /** What became of claiming the item a ref names; `renewed` when the caller already held it. */
 export type AttentionItemClaimResult =
-  | ClaimRefusal
-  | ClaimHeld
-  | { kind: 'claimed'; claim: AttentionClaim; renewed: boolean };
+  ClaimRefusal | ClaimHeld | { kind: 'claimed'; claim: AttentionClaim; renewed: boolean };
 
 /** What became of releasing the item a ref names; `not_held` when nobody held it. */
 export type AttentionItemReleaseResult =
-  | ClaimRefusal
-  | ClaimHeld
-  | { kind: 'released' }
-  | { kind: 'not_held' };
+  ClaimRefusal | ClaimHeld | { kind: 'released' } | { kind: 'not_held' };
 
 /**
  * Why the caller may not claim or release the item `ref` names, or undefined when they may:

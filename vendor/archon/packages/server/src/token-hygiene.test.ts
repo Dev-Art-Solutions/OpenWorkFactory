@@ -16,7 +16,7 @@
  *
  * What counts as output: a value a path must hand on is not output. The env a subprocess
  * receives, the credential git is given, the token the git-credential endpoint answers with
- * and an Octokit client's `auth` are the path's job; this file checks only what the path
+ * and the header a GitHub call carries are the path's job; this file checks only what the path
  * prints, logs, returns as a failure, or throws.
  *
  * Failure fixtures echo the token back the way git, `gh`, curl and plugins can: the `git`
@@ -39,7 +39,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import type { Fetch } from '@archon/adapters/forge/github/api';
+import type { Fetch } from '@archon/core/github-auth/github-client';
 import type { PlatformAdapterContext } from './platform-adapters';
 import { getProjectSourcePath, rootLogger } from '@archon/paths';
 import { GIT_CREDENTIAL_PORT_ENV } from '@archon/paths/github-token-env';
@@ -62,12 +62,13 @@ const { projectCredentialEnv } = await import('@archon/adapters/project-forge-ac
 const { createGitCredentialHandler } = await import(
   '@archon/core/github-auth/git-credential-source'
 );
+const { githubAppForgeCredential } = await import('@archon/core/github-auth/forge-credential');
 const { ensureRepoReady } = await import('@archon/adapters/forge/github/repository-readiness');
 const { GitHubAdapter } = await import('@archon/adapters');
 const { handleGithubOperation } = await import('@archon/adapters/forge/github/operations');
 const { ConversationLockManager, createGitHubAppAuthProvider, initializeWorkflowGitHubAppAuth } =
   await import('@archon/core');
-const { registerGitHubAppAuthProvider } = await import('@archon/core/workflows/store-adapter');
+const { registerGitHubAppAuthProvider } = await import('@archon/core/github-auth/process-app');
 const clone = await import('@archon/core/handlers/clone');
 const codebaseDb = await import('@archon/core/db/codebases');
 const { installCredentialHelper, installCredentialHelperScript } = await import(
@@ -121,9 +122,8 @@ function fakeGitHub(request: Request): Response {
       const expires = new Date(Date.now() + 3_600_000).toISOString();
       return Response.json({ token: fake.appToken, expires_at: expires }, { status: 201 });
     }
-    // GitHub's own refusal. The token still reaches the failure: Octokit's error carries the
-    // request, Authorization header included, unless Octokit masks it. A 403, not a 401:
-    // Octokit's App auth retries a 401 on a new token for seconds (replication delay).
+    // GitHub's own refusal. A 403, not a 401: App auth retries a 401 on a new token for
+    // seconds, until it has spread.
     if (fake.api === 'refuse') {
       return Response.json({ message: 'Resource not accessible by integration' }, { status: 403 });
     }
@@ -416,12 +416,7 @@ const ALL_FORMS = ['GH_TOKEN', 'GITHUB_TOKEN', 'app'] as const;
 function cloneStore(): Parameters<typeof clone.cloneRepository>[0] {
   const store: Pick<
     Parameters<typeof clone.cloneRepository>[0],
-    | 'listCodebaseClaims'
-    | 'findCodebaseByRepoUrl'
-    | 'findCodebaseByDefaultCwd'
-    | 'createCodebase'
-    | 'getCodebaseCommands'
-    | 'updateCodebaseCommands'
+    'listCodebaseClaims' | 'findCodebaseByRepoUrl' | 'findCodebaseByDefaultCwd' | 'createCodebase'
   > = {
     listCodebaseClaims: async () => [],
     findCodebaseByRepoUrl: async () => null,
@@ -439,8 +434,6 @@ function cloneStore(): Parameters<typeof clone.cloneRepository>[0] {
       created_at: new Date(),
       updated_at: new Date(),
     }),
-    getCodebaseCommands: async () => ({}),
-    updateCodebaseCommands: async () => undefined,
   };
   return store as Parameters<typeof clone.cloneRepository>[0];
 }
@@ -640,6 +633,31 @@ const PATHS: TokenPath[] = [
             },
           },
         ],
+      ])
+    ),
+  },
+  {
+    name: 'forge call as the App with no gh',
+    branches: Object.fromEntries(
+      (['ok', 'fail'] as const).map(mode => [
+        mode === 'ok' ? 'reads' : 'plugin echoes the token',
+        {
+          forms: ['app'],
+          run: async (token: string, _form: GitHubTokenForm, captured: CapturedOutput) => {
+            fake.appToken = token;
+            setMode('plugin-mode', mode);
+            const { config, env } = forgeOptions();
+            const result = await dispatchForge(prView(ghe), {
+              config,
+              env: { ...env, PATH: '' },
+              credentialEnv: {},
+              githubApp: githubAppForgeCredential(appProvider),
+            });
+            captured.record(JSON.stringify(result));
+            must(result.credentialSource === 'GitHub App archon-hygiene', 'the App to be used');
+            must(result.response.ok === (mode === 'ok'), `the read to be ${mode}`);
+          },
+        },
       ])
     ),
   },
@@ -868,6 +886,7 @@ const PATHS: TokenPath[] = [
             github: git.resolveGitHubHost(),
             getProjectToken: (project, requested) => provider.getProjectToken(project, requested),
             readRun: async () => null,
+            readTurn: async () => null,
             engineCredentialHash: hashGitCredentialSecret(engine.secret),
           });
           const ask = (credential: string) =>

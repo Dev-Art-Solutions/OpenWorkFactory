@@ -1,6 +1,8 @@
 ---
 title: Write a chat plugin
-description: Connect Archon to another chat platform with a plugin built on the public chat contract, from an empty directory to a published release.
+description: Read this when you connect another chat platform to Archon with a plugin.
+sidebar:
+  order: 2
 ---
 
 A chat plugin lets people and agents talk to Archon from a chat platform other than Slack. It is a process that the Archon server starts and keeps running. This guide builds a small one for an invented platform, Example Chat, checks it with the conformance suite, publishes it and loads it into a server.
@@ -182,7 +184,7 @@ export class ExampleChatPlugin implements ChatPlugin {
 The descriptor tells the host what the plugin is. `archon plugin add` records it, and the server refuses a plugin whose descriptor later differs, so it must not depend on the environment.
 
 - `id` is the platform's name in Archon: lowercase words joined by hyphens. `RESERVED_CHAT_PLATFORMS` in [`descriptor.ts`](https://github.com/coleam00/Archon/blob/dev/packages/chat-contract/src/descriptor.ts) lists the ids you cannot use.
-- `capabilities` declares the optional operations the plugin implements; an empty object declares none. A workflow started from a conversation always returns the conversation at once: the run works in that conversation's checkout, posts its questions and progress there, and ends with a result card. A descriptor from an older plugin may still carry `defaultWorkflowDispatch`; the host ignores it.
+- `capabilities` declares the optional operations the plugin implements; an empty object declares none. A workflow started from a conversation always returns the conversation at once: the run works in that conversation's checkout, posts its questions and progress there, and ends with a result card. A descriptor from an older plugin may still carry `capabilities.defaultWorkflowDispatch` or `workflowCommand`; the host ignores both.
 - `workspaceRetention` says whether Archon may clean up this platform's worktrees by age (`age-based`) or keeps them (`retain`).
 - `allowlist.envVar` names the variable that holds the allowed user ids, separated by commas.
 
@@ -208,7 +210,7 @@ Throw `ChatStartError(message, retryable)` when you cannot start. Pass `false` f
 
 `inbound` returns when the host accepts the message. The reply comes later through `send`.
 
-Pass the platform's id for the message as `messageId` when you render run events against it, such as a reaction on the message that started a run. A run the message starts, by a typed command or through the assistant, carries it back as `triggerMessageId` on its first `workflow_started` event. A message that continues a run, such as a typed answer, is not its trigger, and a `workflow_started` event without the field keeps the trigger you already have for that run.
+Pass the platform's id for the message as `messageId` when you render run events against it, such as a reaction on the message that started a run. A run the assistant starts for the message carries it back as `triggerMessageId` on its first `workflow_started` event. A message that continues a run, such as a typed answer, is not its trigger, and a `workflow_started` event without the field keeps the trigger you already have for that run.
 
 Pass the text on whole. Archon's agent reads what the user means, so do not look for commands or intent in it.
 
@@ -411,9 +413,9 @@ Each optional feature is a capability in the descriptor plus a method on the plu
 | `stallNotices` | `attentionNotice` | Also a `stalled` notice when a running run's tool calls report no progress; needs `attentionNotices` |
 | `resultFooter` | `resultFooter` | Cost and token use after a reply |
 
-To render an attention notice, offer each of its options as a control and send the click with `ctx.runAction` as `{ action: 'answer', ref, sender, choose: [<id>], text? }`, or `recommended: true` in place of `choose`. Every `attention` notice carries the pause's `ref`. The ref names one pause, so a click on an old message cannot answer a newer question. `answer` is the only action that decides a pause: the other run actions are `resume` and `cancel`. The result is `{ kind: 'answered', resumed }`. Show the `message` of a `forbidden` or `refused` answer only to the person who clicked.
+To render an attention notice, offer each of its options as a control and send the click with `ctx.runAction` as `{ action: 'answer', ref, sender, choose: [<id>], text? }`, or `recommended: true` in place of `choose`. When the notice has `other`, also offer a control that collects text, and send `choose: [other.id]` with that `text`; without text the answer is refused. Every `attention` notice carries the pause's `ref`. The ref names one pause, so a click on an old message cannot answer a newer question. `answer` is the only action that decides a pause: the other run actions are `resume` and `cancel`. The result is `{ kind: 'answered', resumed }`. Show the `message` of a `forbidden` or `refused` answer only to the person who clicked.
 
-An attention notice goes to a [route the operator configures](/guides/workflow-triggers/#get-notified-in-chat). You receive the route's `destination` unchanged and decide what it means. Return a `conversationId` if you can post the follow-up in the same thread. Slack's [`attention.ts`](https://github.com/coleam00/Archon/blob/dev/packages/chat-slack/src/attention.ts) shows every form.
+An attention notice goes to a [route the operator configures](/guides/notifications/#in-a-chat-channel). You receive the route's `destination` unchanged and decide what it means. Return a `conversationId` if you can post the follow-up in the same thread. Slack's [`attention.ts`](https://github.com/coleam00/Archon/blob/dev/packages/chat-slack/src/attention.ts) shows every form.
 
 When you declare `runEvents`, implement `failNextRunEvent` in the test. The suite uses it to check that a failed rendering does not end the connection. The [contract README](https://github.com/coleam00/Archon/blob/dev/packages/chat-contract/README.md) describes every message and the other descriptor fields.
 
@@ -429,7 +431,7 @@ chat:
       args: [--no-env-file, /absolute/path/to/archon-chat-example/src/main.ts]
 ```
 
-`plugin` is the `id` in your descriptor. `archon doctor` checks the entry without starting it. [Run a chat plugin from a command](/reference/configuration/#run-a-chat-plugin-from-a-command) has the rules.
+`plugin` is the `id` in your descriptor. `archon doctor` checks the entry without starting it. The command runs as the server's user with the server's environment, so only the global config can hold an entry. On Windows it must be an `.exe` file. An entry the server refuses is logged as `Chat plugin not loaded`; a plugin that fails after it loaded is logged as `chat.plugin.failed`, and `GET /api/health` lists it as failed.
 
 Stop a running server, set the plugin's variables and start it again, with your platform's own values:
 
@@ -458,7 +460,7 @@ Put `archon-plugin.json` at the root of a public GitHub repository:
 }
 ```
 
-Then [build and release the executable](/guides/publishing-plugins/#build-and-release-an-executable). Before you create the release, run the suite against the executable for the runner's own platform, here Linux x64:
+Then [build and release the executable](/contributing/writing-a-forge-plugin/#build-and-release-the-executable). Before you create the release, run the suite against the executable for the runner's own platform, here Linux x64:
 
 ```sh
 PLUGIN_BINARY="$PWD/dist/archon-chat-example-linux-x64" bun test ./conformance.test.ts
@@ -470,4 +472,6 @@ Remove the `chat.plugins` entry before you run the release. While both are there
 archon plugin add owner/repo@v0.1.0
 ```
 
-Installation starts the plugin, reads its descriptor and stops it. Restart the server to load it. [Publish a plugin](/guides/publishing-plugins/#chat-plugins) has the rules for installs, restarts and the plugin index.
+Installation starts the plugin, reads its descriptor and stops it. It has ten seconds for that and must need no credentials. An id that another installed chat plugin uses is refused. Restart the server after you install, update or remove a chat plugin.
+
+The plugin runs as the operator's user with the server's environment. Say so in your README: the separate process is not a sandbox.

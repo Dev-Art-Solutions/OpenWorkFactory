@@ -1,5 +1,4 @@
 import { join, resolve } from 'path';
-import { PLUGIN_MANIFEST_FILE } from '@archon/plugin-manifest';
 import type { WorkflowDefinition, WorkflowLoadError, WorkflowSource } from '../schemas';
 import { isIncludeDirective } from '../schemas';
 import { visitNodeTemplateSlots } from '../template-walker';
@@ -10,13 +9,14 @@ import { loadPackParseContext, type PackParseContext } from '../pack-schemas';
 import { packFilesAt } from '../pack-file-source';
 import type { WorkflowSourceRoots } from '../workflow-source/roots';
 import { MAX_DISCOVERY_DEPTH } from '../command-validation';
-import { parseWorkflow } from '../loader';
+import { parseWorkflow, type ParseContext } from '../loader';
 import { qualifyWorkflowResources, type WorkflowResourceOwner } from '../packaged-workflow';
 import { FIXTURES_DIR } from '../fixture-layout';
 import type { WorkflowFiles } from './files';
 import { getLog } from './log';
 import {
   fileSystemError,
+  isPackDirectory,
   isYamlFile,
   readPackWorkflowFolders,
   readScopePacks,
@@ -24,8 +24,7 @@ import {
 } from './pack-layout';
 
 /** What parsing a workflow file needs beyond its content. */
-export interface WorkflowParseContext {
-  /** Env names the exec env-read checker treats as supplied. */
+export interface WorkflowParseContext extends ParseContext {
   configuredEnvNames: ReadonlySet<string>;
   /**
    * The roots discovery reads, when it has them. A pack inside a run's capture reads the
@@ -144,16 +143,6 @@ export async function loadScopeDirectory(
 // one level deliberately — deeper nesting has never been part of the documented
 // convention and adds only routing ambiguity.
 
-async function isPackDirectory(files: WorkflowFiles, dirPath: string): Promise<boolean> {
-  try {
-    await files.access(join(dirPath, PLUGIN_MANIFEST_FILE));
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
 async function isWorkflowSubdirectory(
   files: WorkflowFiles,
   entryPath: string,
@@ -166,8 +155,6 @@ async function isWorkflowSubdirectory(
   // subdirectories are ignored (same convention as the paths-package
   // `findCommandFiles` depth cap).
   if (depth >= MAX_DISCOVERY_DEPTH) return false;
-  // A directory holding a pack manifest is a pack, read only by the pack loader,
-  // so a copied pack loads the same tree the same way as when it was installed.
   return !(await isPackDirectory(files, entryPath));
 }
 
@@ -229,7 +216,7 @@ async function loadDirEntry(
   if (!isYamlFile(entry)) return;
 
   const content = await context.files.readFile(entryPath);
-  const result = parseWorkflow(content, entry, context.configuredEnvNames);
+  const result = parseWorkflow(content, entry, context);
   if (!result.workflow) {
     into.errors.push(result.error);
     return;
@@ -341,7 +328,7 @@ async function loadPackWorkflowFile(
   } catch (error) {
     return fileSystemError(`${folderLabel}/${filename}`, 'File read', error);
   }
-  const parsed = parseWorkflow(content, filename, pack.configuredEnvNames, packContext);
+  const parsed = parseWorkflow(content, filename, pack, packContext);
   if (!parsed.workflow) return { ...parsed.error, filename: errorFilename };
   return {
     folder,

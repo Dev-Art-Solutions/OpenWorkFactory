@@ -19,6 +19,7 @@ import {
   jsonError,
   openApiRouteRegistrar,
 } from './api-route-kit';
+import { whoMayUse } from './route-access';
 import { errorSchema } from './schemas/common.schemas';
 import { routeWriters } from '../services/route-writers';
 import { toApiConversation } from './api-serializers';
@@ -45,6 +46,7 @@ const getConversationsRoute = createRoute({
       content: { 'application/json': { schema: conversationListResponseSchema } },
       description: 'OK',
     },
+    400: jsonError('Bad request'),
     401: jsonError('Authentication required'),
     500: jsonError('Server error'),
     503: jsonError('Identity backend unavailable'),
@@ -72,6 +74,7 @@ const getConversationRoute = createRoute({
 const createConversationRoute = createRoute({
   method: 'post',
   path: '/api/conversations',
+  ...whoMayUse('identified'),
   tags: ['Conversations'],
   summary: 'Create a new conversation',
   request: {
@@ -101,6 +104,7 @@ const createConversationRoute = createRoute({
 const updateConversationRoute = createRoute({
   method: 'patch',
   path: '/api/conversations/{id}',
+  ...whoMayUse('conversationAccess'),
   tags: ['Conversations'],
   summary: 'Update a conversation (title)',
   request: {
@@ -126,6 +130,7 @@ const updateConversationRoute = createRoute({
 const deleteConversationRoute = createRoute({
   method: 'delete',
   path: '/api/conversations/{id}',
+  ...whoMayUse('conversationAccess'),
   tags: ['Conversations'],
   summary: 'Soft-delete a conversation',
   request: { params: conversationIdParamsSchema },
@@ -151,7 +156,8 @@ export function registerConversationRoutes(
   registerOpenApiRoute(getConversationsRoute, async c => {
     try {
       const platformType = c.req.query('platform') ?? undefined;
-      const codebaseId = c.req.query('codebaseId') ?? undefined;
+      const codebaseId =
+        c.req.query('withoutProject') === 'true' ? null : c.req.query('codebaseId');
       const visibility = await requireConversationVisibility(c);
       if ('error' in visibility) return visibility.error;
       // `mine=true` narrows every platform to the caller. Off enforcement an

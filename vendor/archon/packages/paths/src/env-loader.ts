@@ -2,8 +2,8 @@
  * Archon-owned env loader — runs at every entry point AFTER stripCwdEnv().
  *
  * Loads env vars from two archon-owned locations and emits operator-facing log
- * lines naming the exact paths and key counts. Replaces the misleading
- * `[dotenv@17.3.1] injecting env (N) from .env` preamble (see #1302).
+ * lines naming the exact paths and key counts. Replaces dotenv's misleading
+ * `injected env (N) from .env` line (see #1302).
  *
  * Load order (later sources win because `override: true`):
  *   1. ~/.archon/.env         — user-scope defaults, apply everywhere
@@ -33,10 +33,9 @@
  *     or `LOG_LEVEL=debug`/`trace`. Silent by default — these run before
  *     parseArgs() so they would otherwise leak into interactive command output.
  *   - Silent in the common case (no archon-owned env files present).
- *   - Emits to stderr (operator signal) — Pino logger is not yet initialized
+ *   - Emits to stderr (operator signal) — the logger is not yet initialized
  *     at this point in boot.
- *   - Passes `{ quiet: true }` to suppress dotenv's own `[dotenv@17.3.1] …`
- *     output.
+ *   - Passes `{ quiet: true }` to suppress dotenv's own `injected env` line.
  */
 import { config, parse } from 'dotenv';
 import { existsSync, readFileSync, realpathSync } from 'fs';
@@ -61,7 +60,7 @@ function displayPath(p: string): string {
   return p;
 }
 
-// Verbosity is signaled via env vars because this runs before parseArgs() and Pino.
+// Verbosity is signaled via env vars because this runs before parseArgs() and the logger.
 export function isVerboseBoot(): boolean {
   if (process.env.ARCHON_VERBOSE_BOOT === '1') return true;
   const level = process.env.LOG_LEVEL?.toLowerCase();
@@ -125,20 +124,7 @@ export function loadArchonEnv(
   const env = options.env ?? process.env;
   const logLevelBefore = process.env.LOG_LEVEL;
   const { user: homePath, repo: repoPath } = archonEnvFiles(cwd, env);
-  if (existsSync(homePath)) {
-    const result = config({ path: homePath, processEnv: {}, quiet: true });
-    if (result.error) {
-      console.error(`Error loading .env from ${homePath}: ${result.error.message}`);
-      console.error('Hint: Check for syntax errors in your .env file.');
-      process.exit(1);
-    }
-    const parsed = result.parsed ?? {};
-    Object.assign(env, settledByHomeEnv(parsed, env));
-    const count = Object.keys(parsed).length;
-    if (count > 0 && isVerboseBoot()) {
-      process.stderr.write(`[archon] loaded ${count} keys from ${displayPath(homePath)}\n`);
-    }
-  }
+  loadUserEnv(homePath, env);
 
   options.afterUserLoad?.();
 
@@ -174,6 +160,26 @@ export function repoScopeRefusal(
     `${INSTALL_ONLY_KEYS.join(', ')}; set them in the environment or in ` +
     `${displayPath(homePath)} instead.`
   );
+}
+
+/**
+ * Apply the user-scope file at `homePath` to `env`, over what it already holds. Alone, it gives
+ * the install's environment without any repository's.
+ */
+export function loadUserEnv(homePath: string, env: NodeJS.ProcessEnv): void {
+  if (!existsSync(homePath)) return;
+  const result = config({ path: homePath, processEnv: {}, quiet: true });
+  if (result.error) {
+    console.error(`Error loading .env from ${homePath}: ${result.error.message}`);
+    console.error('Hint: Check for syntax errors in your .env file.');
+    process.exit(1);
+  }
+  const parsed = result.parsed ?? {};
+  Object.assign(env, settledByHomeEnv(parsed, env));
+  const count = Object.keys(parsed).length;
+  if (count > 0 && isVerboseBoot()) {
+    process.stderr.write(`[archon] loaded ${count} keys from ${displayPath(homePath)}\n`);
+  }
 }
 
 /** Apply a repository's `.archon/.env` to `env`. Returns the telemetry keys it left out. */

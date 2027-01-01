@@ -27,6 +27,7 @@ export const codebaseRowSchema = z.object({
    * been renamed or moved since; its identity is derived from its name and path.
    */
   storage_key: z.string().nullable(),
+  /** No longer written or read: older versions sharing the store still require the key. */
   commands: z.record(z.string(), z.object({ path: z.string(), description: z.string() })),
   created_at: z.date(),
   updated_at: z.date(),
@@ -49,6 +50,14 @@ export const projectBaseBranchInspectionSchema = z.discriminatedUnion('kind', [
 ]);
 
 export type ProjectBaseBranchInspection = z.infer<typeof projectBaseBranchInspectionSchema>;
+
+/** Why a base branch was stored without checking that it exists, and how to get it checked. */
+export const uncheckedBaseBranchSchema = z.object({
+  kind: z.enum(['ambiguous_remote', 'remote_unavailable']),
+  message: z.string(),
+});
+
+export type UncheckedBaseBranch = z.infer<typeof uncheckedBaseBranchSchema>;
 
 const codebaseSourceError = 'Provide either "url" or "path", not both and not neither';
 export const codebaseSourceSchema = z.union(

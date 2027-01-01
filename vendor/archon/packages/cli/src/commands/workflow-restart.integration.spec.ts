@@ -5,7 +5,7 @@
  * A run that failed before its checkout was prepared, and a run that was abandoned, are
  * refused by `workflow resume` with a line that starts it again; abandon prints it too.
  * Starting and ending runs routes in this process against real git and real SQLite in a
- * scratch home, and a start's `trigger execute` runs here too (`in-process-executor`). Every
+ * scratch home, and a start's `start execute` runs here too (`in-process-executor`). Every
  * restart runs `archon workflow restart` through `sh -c`, with an `archon` on PATH that is
  * this checkout's CLI, since a restart detaches its run's process: the line an operator
  * pastes is what these cases prove.
@@ -27,7 +27,8 @@ import { captureCommand } from '../test-support/command';
 import { createCliWorkflowHost } from '../utils/workflow-host';
 import { type CliRoute, route, runRoute, workflowRoute } from '../test-support/cli-route';
 import { settle } from '../test-support/in-process-executor';
-import { loadWorkflowCommands, runUnknownWorkflowSubcommand } from '../routes/workflow';
+import { unservedCommand } from '../routes/context';
+import { loadWorkflowCommands } from '../routes/workflow';
 import { runWorkflowTry } from '../routes/workflow-run';
 import { registerLocalProject } from '@archon/core/handlers/register-local-project';
 import { readArchonDb, writeArchonDb } from '../test-support/archon-db';
@@ -93,7 +94,7 @@ function operatorEnv(archonHome: string): NodeJS.ProcessEnv {
 }
 
 // `workflow resume` and `workflow abandon` are operations; dispatch selects them by their flags.
-const operation = workflowRoute(runUnknownWorkflowSubcommand);
+const operation = workflowRoute(unservedCommand);
 // `workflow try` is routed before the project gate, as the CLI's dispatch does.
 const tryRoute: CliRoute = async ctx => runWorkflowTry(await loadWorkflowCommands(ctx));
 
@@ -106,7 +107,7 @@ async function archon(archonHome: string, cwd: string, subcommand: string, runId
 }
 
 /**
- * `archon workflow <run|try> <flags> --no-follow` in `cwd`, then the `trigger execute` of the
+ * `archon workflow <run|try> <flags> --no-follow` in `cwd`, then the `start execute` of the
  * start it handed off: the run executes here until it pauses or ends.
  */
 async function start(archonHome: string, cwd: string, subcommand: 'run' | 'try', flags: string[]) {
@@ -141,7 +142,7 @@ function readRows(archonHome: string): Row[] {
   return readArchonDb(archonHome, database =>
     database
       .query<Row, []>(
-        'SELECT id, workflow_name, status, working_path, adopted_from_run_id, item_id, codebase_id, metadata FROM remote_agent_workflow_runs ORDER BY started_at'
+        'SELECT id, workflow_name, status, working_path, adopted_from_run_id, item_id, codebase_id, metadata FROM remote_agent_workflow_runs ORDER BY started_at, rowid'
       )
       .all()
   );
@@ -440,12 +441,13 @@ mutates_checkout: false
 inputs:
   count: { required: true }
   flag: { required: true }
+  mode: { default: fast }
 nodes:
   - id: hold
     wait: { attention: hold, form: approval }
 `;
 
-test("a restart keeps the numbers and booleans a binding recorded as the run's inputs", async () => {
+test("a restart keeps the numbers and booleans a binding recorded as the run's inputs, and which were given", async () => {
   const setup = await setUp();
   const { repo, project, source, archonHome, rows } = setup;
   writeFileSync(join(source, '.archon', 'workflows', 'typed.yaml'), TYPED);
@@ -458,16 +460,46 @@ test("a restart keeps the numbers and booleans a binding recorded as the run's i
   // A binding start records the logical values beside the text map. The extra key stands
   // for one a newer binary writes: the restart must read past it.
   failBeforeCheckout(archonHome, started.id, {
-    inputs_values: { count: 7, flag: true },
+    inputs_values: { count: 7, flag: true, mode: 'fast' },
     written_by_a_newer_binary: { any: 'shape' },
   });
 
+  // The restart replays the recorded default, not the one the workflow has now.
+  writeFileSync(join(source, '.archon', 'workflows', 'typed.yaml'), TYPED.replace('fast', 'slow'));
   const next = await restartFromSh(setup, restartCommand(started.id));
   expect(next).toMatchObject({ status: 'paused', adopted_from_run_id: started.id });
   expect(JSON.parse(next?.metadata ?? '{}')).toMatchObject({
-    inputs: { count: '7', flag: 'true' },
-    inputs_values: { count: 7, flag: true },
+    inputs: { count: '7', flag: 'true', mode: 'fast' },
+    inputs_values: { count: 7, flag: true, mode: 'fast' },
+    dispatch: { supplied_inputs: ['count', 'flag'] },
   });
+});
+
+test('superseding a restart of a run that recorded no given inputs takes the default the workflow has now', async () => {
+  const setup = await setUp();
+  const { repo, project, source, archonHome, rows } = setup;
+  const write = (mode: string) =>
+    writeFileSync(
+      join(source, '.archon', 'workflows', 'typed.yaml'),
+      TYPED.replaceAll('{ required: true }', '{}').replace('fast', mode)
+    );
+  const flags = ['--workflow', '@restart-typed', '--project', project, '--source', source];
+  write('fast');
+  await start(archonHome, repo, 'try', [...flags, '--no-worktree']);
+  const [older] = rows();
+  if (!older) throw new Error('The first run left no row');
+  // What an older binary recorded of a run it dispatched with nothing supplied.
+  failBeforeCheckout(archonHome, older.id, { given_inputs: undefined });
+  expect(JSON.parse(rows()[0]?.metadata ?? '{}')).not.toHaveProperty('given_inputs');
+
+  write('slow');
+  const restarted = await restartFromSh(setup, restartCommand(older.id));
+  expect(JSON.parse(restarted?.metadata ?? '{}').inputs).toEqual({ mode: 'fast' });
+  endRun(archonHome, restarted?.id ?? '', 'failed');
+  await start(archonHome, repo, 'try', [
+    ...[...flags, '--no-worktree', '--supersedes', restarted?.id ?? ''],
+  ]);
+  expect(JSON.parse(rows().at(-1)?.metadata ?? '{}').inputs).toEqual({ mode: 'slow' });
 });
 
 /** Two registered git repositories under one scratch home. */

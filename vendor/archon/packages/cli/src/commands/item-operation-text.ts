@@ -3,15 +3,22 @@
  * `item list` read as CLI text. The commands themselves are the operator table's (`./operator-operations`).
  *
  * `item list` prints the states read, each listed item as its state, key and title over the run
- * it stands at and what it waits on, then how many items of the project stand in each state.
+ * it stands at, its pull request and what it waits on, then how many items of the project stand
+ * in each state.
  */
 import type { itemListOperationEntries } from '@archon/core/operations/item-list-operations';
 import type { itemOperationEntries } from '@archon/core/operations/item-operations';
 import type { ItemListEntry, ItemWaitsOn } from '@archon/workflows/item-list';
 import { describeHoldScope } from '@archon/workflows/schemas/hold';
 import { waitAboutText } from '@archon/workflows/schemas/item-wait';
+import { inspectStartCommand, startText } from '@archon/workflows/start-commands';
 import type { OperationText } from './operator-operations';
-import { minute, prioritySourceText } from './workflow-item-text';
+import {
+  minute,
+  openConditionText,
+  prioritySourceText,
+  pullRequestText,
+} from './workflow-item-text';
 
 type ItemEntries = typeof itemOperationEntries & typeof itemListOperationEntries;
 
@@ -26,7 +33,7 @@ const START_WAITS_FOR: Record<NonNullable<StartWait['waitsFor']>, string> = {
 type StartWait = Extract<ItemWaitsOn, { on: 'start' }>;
 
 /** A start on the item that has not begun, and what it is known to wait for. */
-function startText({ state, id, workflow, ahead, waitsFor }: StartWait): string {
+function waitingStartText({ state, id, workflow, ahead, waitsFor }: StartWait): string {
   const behind = ahead === undefined || ahead === 0 ? '' : `, ${String(ahead)} ahead`;
   const on = waitsFor === undefined ? '' : `, waits for ${START_WAITS_FOR[waitsFor]}`;
   return `${state} start of ${workflow ?? '(workflow unreadable)'} ${id}${behind}${on}`;
@@ -50,9 +57,11 @@ function awaitedText(wait: Exclude<ItemWaitsOn, { on: 'attention' }>): string {
     case 'item':
       return `item ${wait.item.key}, which is open`;
     case 'start':
-      return startText(wait);
+      return waitingStartText(wait);
     case 'hold':
-      return `the hold on ${describeHoldScope(wait.target)} (${wait.id})`;
+      return wait.until === null
+        ? `the hold on ${describeHoldScope(wait.target)} (${wait.id})`
+        : openConditionText(wait, wait.until);
     case 'time':
       return `${minute(wait.until)}, when run ${wait.runId} continues`;
     case 'signal':
@@ -64,8 +73,9 @@ function awaitedText(wait: Exclude<ItemWaitsOn, { on: 'attention' }>): string {
   }
 }
 
-/** An item in the list: its state first, then the run it stands at and what it waits on. */
-function entryLines({ item, standing, run, waitsOn, degraded }: ItemListEntry): string[] {
+/** An item in the list: its state first, then its run, its pull request and what it waits on. */
+function entryLines(entry: ItemListEntry): string[] {
+  const { item, standing, run, pullRequest, waitsOn, degraded } = entry;
   const title = item.title == null ? '' : `: ${item.title}`;
   const lines = [`${standing.state.padEnd(7)}  ${item.key}${title}`];
   if (run !== null) {
@@ -75,6 +85,7 @@ function entryLines({ item, standing, run, waitsOn, degraded }: ItemListEntry): 
       `  run ${run.id}  ${run.workflow}  ${run.status}${outcome}, ${run.completedAt === null ? 'started' : 'ended'} ${minute(at)}`
     );
   }
+  if (pullRequest !== null) lines.push(`  pull request ${pullRequestText(pullRequest)}`);
   lines.push(...waitsOn.map(wait => `  ${waitsOnText(wait)}`));
   if (degraded.length > 0)
     lines.push(
@@ -87,18 +98,18 @@ export const ITEM_OPERATION_TEXT: {
   [Name in keyof ItemEntries]: OperationText<ItemEntries[Name]>;
 } = {
   itemOrder: {
-    text: async ({ receiptId, project, item, workflowName, status, runId, start }) => {
+    text: async ({ startId, receiptId, project, item, workflowName, status, runId, start }) => {
       const hostId = start.bindings[0]?.hostId;
       const stands =
         status === 'admitted'
           ? `Run ${runId ?? ''} is admitted; watch it with \`archon workflow get ${runId ?? ''}\`.`
           : status === 'queued'
-            ? `Its start ${runId ?? ''} is queued; see what it waits for with \`archon trigger inspect ${runId ?? ''}\`.`
+            ? `Its start ${runId ?? ''} is queued; see what it waits for with \`${inspectStartCommand({ startId, receiptId })}\`.`
             : `Its start is not prepared yet: the next drain of host ${hostId ?? 'its binding names'} prepares it.`;
       return [
         `Ordered item ${item.key} in project ${project.name}: ${workflowName}.`,
         stands,
-        `Receipt: ${receiptId}`,
+        `Recorded as ${startText({ startId, receiptId })}.`,
       ].join('\n');
     },
   },

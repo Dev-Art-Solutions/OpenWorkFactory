@@ -1,12 +1,11 @@
 /**
- * GitHub platform adapter using Octokit REST API and Webhooks
+ * GitHub platform adapter using the GitHub REST API and webhooks
  * Handles issue and PR comments with @mention detection
  */
 import { githubPolicy } from './policy';
-import { Octokit } from '@octokit/rest';
 import { randomUUID } from 'crypto';
 import { verifyGitHubWebhookSignature } from './webhook-signature';
-import type { IPlatformAdapter, MessageMetadata } from '@archon/core';
+import type { GitHubAuth, IPlatformAdapter, MessageMetadata } from '@archon/core';
 import {
   ConversationNotFoundError,
   handleMessage,
@@ -21,14 +20,16 @@ import * as userDb from '@archon/core/db/users';
 import { UserLookupFailedError, type RunActor } from '@archon/core/operations/run-authorization';
 import type { OperatorDeps } from '@archon/core/operations/operator-operations';
 import { parseAllowlist, type Allowlist } from '@archon/core/utils/allowlist';
-import { formatPublicFailure, PublicMessageError } from '@archon/core/utils/public-message';
+import { redactCredentialText, redactPublicText } from '@archon/paths/credential-redaction';
 import { isCheckRunCompletedEvent, type WebhookEvent } from './types';
-import type { GitHubAdapterAuth, GitHubApi, GitHubApiCall } from './types';
+import type { GitHubApiCall } from './types';
+import { githubApi, type GitHubApi } from './conversation-api';
 import { getLog } from './log';
 import { signalCheckRunWaits } from './check-run-signal';
 import { BOT_RESPONSE_MARKER, CommentDelivery, buildConversationId } from './comment-delivery';
+import { hideServerPaths, readProjectFolders } from './server-paths';
 import { ensureRepoReady } from './repository-readiness';
-import { autoDetectAndLoadCommands, getOrCreateCodebaseForRepo } from './registration';
+import { getOrCreateCodebaseForRepo } from './registration';
 import {
   buildCommentMessage,
   deliveryDedupKey,
@@ -48,16 +49,10 @@ const PROJECT_LOOKUP_FAILED = 'Archon could not find or register the project for
 export class GitHubAdapter implements IPlatformAdapter {
   readonly capabilities = {
     messagePersistence: 'core',
-    publicThreads: true,
   } as const;
-  /**
-   * PAT-mode Octokit: a singleton constructed at startup. Null in App mode —
-   * App-mode callers use `resolveOctokit(owner, repo)` to get a per-installation
-   * Octokit from the auth provider. Tests reach in via `@ts-expect-error` and
-   * assign a mock object to this field.
-   */
-  private octokit: GitHubApi | null;
-  private readonly auth: GitHubAdapterAuth;
+  /** The API client for a token. Tests replace it. */
+  private apiFor: (token: string) => GitHubApi;
+  private readonly auth: GitHubAuth;
   private readonly github: GitHubHost;
   private webhookSecret: string;
   private allowlist: Allowlist;
@@ -72,11 +67,18 @@ export class GitHubAdapter implements IPlatformAdapter {
    */
   private readonly deliveryDedup = new DeliveryDeduplicator();
   private readonly comments: CommentDelivery;
-  private readonly callApi: GitHubApiCall = (owner, repo, fn) =>
-    this.withTokenRefresh(owner, repo, fn);
+  /**
+   * One API call for a repository. In App mode it runs on the installation's token, which the
+   * auth provider refreshes once on a 401. In PAT mode a 401 is final: the operator must
+   * replace the token.
+   */
+  private readonly callApi: GitHubApiCall = (owner, repo, call) =>
+    this.auth.kind === 'pat'
+      ? call(this.apiFor(this.auth.token))
+      : this.auth.provider.withApiToken(owner, repo, token => call(this.apiFor(token)));
 
   constructor(
-    auth: GitHubAdapterAuth,
+    auth: GitHubAuth,
     webhookSecret: string,
     lockManager: ConversationLocker,
     operatorDeps: OperatorDeps,
@@ -88,10 +90,7 @@ export class GitHubAdapter implements IPlatformAdapter {
   ) {
     this.auth = auth;
     this.github = resolveGitHubHost();
-    this.octokit =
-      auth.kind === 'pat'
-        ? new Octokit({ auth: auth.token, baseUrl: this.github.apiBaseUrl })
-        : null;
+    this.apiFor = (token): GitHubApi => githubApi(this.github, token);
     this.webhookSecret = webhookSecret;
     this.lockManager = lockManager;
     this.operatorDeps = operatorDeps;
@@ -105,29 +104,13 @@ export class GitHubAdapter implements IPlatformAdapter {
 
     this.comments = new CommentDelivery({
       appMode: auth.kind === 'app',
-      apiBaseUrl: this.github.apiBaseUrl,
+      apiFor: token => this.apiFor(token),
       callApi: this.callApi,
       retryDelayMs: options?.retryDelayMs ?? ((attempt: number): number => 1000 * attempt),
       getUserToken: options?.getUserToken,
     });
 
     getLog().info({ authMode: auth.kind }, 'github.adapter_initialized');
-  }
-
-  /**
-   * Resolve the right Octokit for an outbound API call. In PAT mode this is
-   * the constructor-created singleton; in App mode it's a per-installation
-   * Octokit fetched from the auth provider (which caches by installation id).
-   */
-  private async resolveOctokit(owner: string, repo: string): Promise<GitHubApi> {
-    if (this.auth.kind === 'pat') {
-      // Non-null in PAT mode by construction; tests overwrite this field directly.
-      if (!this.octokit) {
-        throw new Error('Octokit unavailable in PAT mode — adapter not initialized');
-      }
-      return this.octokit;
-    }
-    return this.auth.provider.getOctokitForInstallation(owner, repo);
   }
 
   /**
@@ -141,52 +124,8 @@ export class GitHubAdapter implements IPlatformAdapter {
   }
 
   /**
-   * Wrap an Octokit call with a single retry on 401. In App mode a stale cached
-   * token (e.g. revoked mid-session) surfaces as 401; we evict + retry once.
-   * In PAT mode 401 is unrecoverable (operator must rotate the PAT), so we
-   * surface immediately.
-   */
-  private async withTokenRefresh<T>(
-    owner: string,
-    repo: string,
-    fn: (octokit: GitHubApi) => Promise<T>
-  ): Promise<T> {
-    const octokit = await this.resolveOctokit(owner, repo);
-    try {
-      return await fn(octokit);
-    } catch (err) {
-      const status = (err as { status?: number }).status;
-      if (status !== 401 || this.auth.kind !== 'app') {
-        throw err;
-      }
-      // Evict BOTH caches (token + lookup) so an App-reinstall scenario doesn't
-      // serve the stale installation id from the lookupCache for the full 1h.
-      this.auth.provider.invalidateRepo(owner, repo);
-      const fresh = await this.resolveOctokit(owner, repo);
-      try {
-        return await fn(fresh);
-      } catch (retryErr) {
-        // Second consecutive failure — surface a distinct ERROR log so this
-        // path is greppable in incident triage. Bound by design: no third
-        // retry, the error propagates from here.
-        const retryStatus = (retryErr as { status?: number }).status;
-        getLog().error(
-          {
-            err: retryErr,
-            owner,
-            repo,
-            firstStatus: status,
-            retryStatus,
-          },
-          'github.token_refresh_retry_failed'
-        );
-        throw retryErr;
-      }
-    }
-  }
-
-  /**
-   * Send a message to a GitHub issue or PR.
+   * Send a message to a GitHub issue or PR, the one way this adapter posts. Anyone may read the
+   * thread, so credentials and this server's folders are hidden here, whoever wrote the text.
    * Splits long messages into paragraph-based chunks.
    * Throws on failure so caller can handle appropriately.
    */
@@ -195,7 +134,7 @@ export class GitHubAdapter implements IPlatformAdapter {
     message: string,
     _metadata?: MessageMetadata
   ): Promise<void> {
-    await this.comments.send(conversationId, message);
+    await this.comments.send(conversationId, await hideServerPaths(redactPublicText(message)));
   }
 
   /**
@@ -213,9 +152,10 @@ export class GitHubAdapter implements IPlatformAdapter {
   }
 
   /**
-   * Start the adapter (no-op for webhook-based adapter)
+   * Start the adapter. Webhooks drive it, so it only learns the project folders its posts hide.
    */
   async start(): Promise<void> {
+    await readProjectFolders();
     getLog().info('github.webhook_adapter_ready');
   }
 
@@ -493,10 +433,7 @@ export class GitHubAdapter implements IPlatformAdapter {
     conversationId: string
   ): Promise<string | undefined> {
     try {
-      const { data: repoData } = await this.withTokenRefresh(owner, repo, octokit =>
-        octokit.rest.repos.get({ owner, repo })
-      );
-      return repoData.default_branch;
+      return await this.callApi(owner, repo, api => api.defaultBranch({ owner, repo }));
     } catch (error) {
       await this.reportFailure(
         conversationId,
@@ -529,11 +466,9 @@ export class GitHubAdapter implements IPlatformAdapter {
         isNew
       );
       await linkConversationToCodebase(conversationId, codebase.id, repoPath);
-      // Defaults are loaded at runtime, not copied
-      if (isNew) await autoDetectAndLoadCommands(repoPath, codebase.id);
       return true;
     } catch (error) {
-      // The public text leaves the path out, so the log names it.
+      // The posted text hides the path, so the log names it.
       await this.reportFailure(
         conversationId,
         error,
@@ -546,8 +481,8 @@ export class GitHubAdapter implements IPlatformAdapter {
   }
 
   /**
-   * Log a failure in full and post what may be public about it to the thread: the error's own
-   * public message, else `failed`, the sentence for the step.
+   * Log a failure in full and post it to the thread: `failed`, the sentence for the step, then
+   * the error's own message.
    */
   private async reportFailure(
     conversationId: string,
@@ -559,7 +494,7 @@ export class GitHubAdapter implements IPlatformAdapter {
     const err = toError(error);
     getLog().error({ err, ...context, conversationId }, event);
     try {
-      await this.sendMessage(conversationId, formatPublicFailure(err, failed));
+      await this.sendMessage(conversationId, `⚠️ ${failed} ${redactCredentialText(err.message)}`);
     } catch (sendError) {
       getLog().error(
         { err: toError(sendError), conversationId },
@@ -605,8 +540,9 @@ async function linkConversationToCodebase(
         'github.conversation_codebase_link_failed'
       );
       // Re-throw as this is a critical setup step
-      const message = 'Failed to set up GitHub conversation - please try again.';
-      throw new PublicMessageError(message, { cause: updateError, publicMessage: message });
+      throw new Error('Failed to set up GitHub conversation - please try again.', {
+        cause: updateError,
+      });
     }
     throw updateError;
   }

@@ -42,11 +42,7 @@ export interface HarnessEvaluationSummary {
 }
 
 export type HarnessCandidateStatus =
-  | 'proposed'
-  | 'approved'
-  | 'promoted'
-  | 'rejected'
-  | 'rolled_back';
+  'proposed' | 'approved' | 'promoted' | 'rejected' | 'rolled_back';
 
 export interface HarnessVersion {
   id: string;

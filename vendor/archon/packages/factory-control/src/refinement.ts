@@ -140,8 +140,7 @@ export async function refinementQueue(
 }
 
 export type WorkItem =
-  | { kind: 'refine'; entry: RefinementEntry }
-  | { kind: 'execute'; entry: QueueEntry };
+  { kind: 'refine'; entry: RefinementEntry } | { kind: 'execute'; entry: QueueEntry };
 
 /**
  * One ordered list for a pool that does both kinds of work: urgent refinement,

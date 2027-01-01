@@ -45,13 +45,7 @@ import type { ResolvedRole } from './roles';
  */
 
 export type ContextSectionKind =
-  | 'policy'
-  | 'company'
-  | 'project_knowledge'
-  | 'repository'
-  | 'task'
-  | 'history'
-  | 'role';
+  'policy' | 'company' | 'project_knowledge' | 'repository' | 'task' | 'history' | 'role';
 
 export interface ContextSection {
   kind: ContextSectionKind;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { FactoryError, type RetrievalRanker } from '@archon/factory-contracts';
-import { lexicalScores, rankTexts, roleQueries } from './retrieval';
+import { lexicalScores, rankTexts, retrievalTokens, roleQueries } from './retrieval';
 
 const TEXTS = [
   'The logo is blue and the font is Inter.',
@@ -25,6 +25,14 @@ describe('retrieval', () => {
       0,
     ]);
     expect(lexicalScores('anything', [])).toEqual([]);
+  });
+
+  test('retrieval tokens: lower-cased, split on punctuation, one-character tokens dropped, non-ASCII letters kept', () => {
+    expect(retrievalTokens('Hello, World!')).toEqual(['hello', 'world']);
+    expect(retrievalTokens('order-id_99 v2.0')).toEqual(['order', 'id', '99', 'v2']);
+    expect(retrievalTokens('a b c dd ee')).toEqual(['dd', 'ee']);
+    expect(retrievalTokens('ПЛАЩАНИЯ и Logo')).toEqual(['плащания', 'logo']);
+    expect(retrievalTokens('')).toEqual([]);
   });
 
   test('role queries: the role sets the budget, a request can only lower it', () => {

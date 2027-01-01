@@ -24,3 +24,4 @@ export * from './content';
 export * from './data';
 export * from './pack';
 export * from './harness';
+export * from './file-name';

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
@@ -133,6 +133,41 @@ describe('Spec Kit discovery', () => {
       ['T005', false, false, 'US1', 'Phase 3: User Story 1'],
     ]);
     expect(f.tasks?.items[2]?.description).toBe('Album model in src/models/album.ts');
+  });
+
+  test('a file or folder in the feature that links outside the worktree is refused, never read', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'owf-speckit-outside-'));
+    roots.push(outside);
+    writeFileSync(
+      join(outside, 'secret.md'),
+      '# Feature Specification: STOLEN\n- [x] T001 leaked\n'
+    );
+    writeFileSync(join(outside, 'constitution.md'), 'outside constitution\n');
+    const link = (root: string, rel: string, target: string, kind: 'file' | 'junction') => {
+      rmSync(join(root, rel), { recursive: true, force: true });
+      symlinkSync(target, join(root, rel), kind);
+    };
+    // A checklists folder that is a junction to a folder outside.
+    const viaDir = worktree(approved);
+    link(viaDir, `${FEATURE}/checklists`, outside, 'junction');
+    expect(() => discoverSpecKitFeature(viaDir, FEATURE)).toThrow('points outside the worktree');
+    // Even a linked folder with nothing to read is refused: its listing is outside too.
+    const emptyOutside = mkdtempSync(join(tmpdir(), 'owf-speckit-empty-'));
+    roots.push(emptyOutside);
+    writeFileSync(join(emptyOutside, 'notes.txt'), 'not markdown\n');
+    const viaEmpty = worktree(approved);
+    link(viaEmpty, `${FEATURE}/checklists`, emptyOutside, 'junction');
+    expect(() => discoverSpecKitFeature(viaEmpty, FEATURE)).toThrow('points outside the worktree');
+    // The constitution's folder, the same way.
+    const viaMemory = worktree(approved);
+    link(viaMemory, '.specify/memory', outside, 'junction');
+    expect(() => discoverSpecKitFeature(viaMemory, FEATURE)).toThrow('points outside the worktree');
+    // spec.md and tasks.md themselves as file links.
+    for (const file of ['spec.md', 'tasks.md', 'plan.md']) {
+      const root = worktree(approved);
+      link(root, `${FEATURE}/${file}`, join(outside, 'secret.md'), 'file');
+      expect(() => discoverSpecKitFeature(root, FEATURE)).toThrow('points outside the worktree');
+    }
   });
 
   test('the feature must be named, exist and stay inside the worktree', () => {

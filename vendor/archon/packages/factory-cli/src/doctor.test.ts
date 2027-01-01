@@ -328,6 +328,39 @@ describe('owf doctor', () => {
     });
   });
 
+  test('an endpoint that carries credentials is neither probed nor printed', async () => {
+    const { db } = await migrated();
+    const { p, fetched } = probes();
+    const r = await runDoctor(
+      input(db, {
+        env: {
+          OWF_OLLAMA_URL: 'http://admin:hunter2@127.0.0.1:11434',
+          OWF_INFERHUB_URL: 'https://hub.example/?api_key=sk-secret-123',
+        },
+      }),
+      p
+    );
+    expect(fetched).toEqual([]);
+    expect(byId(r, 'ollama')).toMatchObject({
+      status: 'wrong',
+      detail: 'OWF_OLLAMA_URL carries credentials; name the key in the profile auth.secret instead',
+    });
+    expect(byId(r, 'inferhub')).toMatchObject({
+      status: 'wrong',
+      detail: 'OWF_INFERHUB_URL has a query string; a key there would be printed and sent',
+    });
+    const text = `${renderDoctor(r).join('\n')}${JSON.stringify(r)}`;
+    expect(text).not.toContain('hunter2');
+    expect(text).not.toContain('sk-secret-123');
+    expect(r.ok).toBe(true); // optional checks: reported, not fatal
+    const odd = await runDoctor(
+      input(db, { env: { OWF_OLLAMA_URL: 'not a url', OWF_INFERHUB_URL: 'ftp://hub.example' } }),
+      probes().p
+    );
+    expect(byId(odd, 'ollama').detail).toBe('OWF_OLLAMA_URL is not a URL');
+    expect(byId(odd, 'inferhub').detail).toBe('OWF_INFERHUB_URL must be http or https');
+  });
+
   test('the real probes: a missing program is null, a closed port is null, writability is tried', async () => {
     const real = realDoctorProbes();
     expect(await real.run(['owf-doctor-no-such-program-xyz'])).toBeNull();

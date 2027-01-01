@@ -1,7 +1,8 @@
 import {
   type Artifact,
-  FactoryError,
   artifactSchema,
+  assertArtifactPath,
+  FactoryError,
   newId,
   parseVersioned,
 } from '@archon/factory-contracts';
@@ -137,6 +138,8 @@ export function artifactRepository(
 
     async save(input) {
       retentionMs(input.retentionPolicy);
+      // Before anything is stored: a name becomes a file name when the artifact is delivered.
+      assertArtifactPath(input.name);
       const owner = await db.query<{ ok: number }>(
         `SELECT 1 AS ok FROM owf_task_runs WHERE workspace_id = $1 AND project_id = $2 AND task_id = $3 AND id = $4`,
         [workspaceId, input.projectId, input.taskId, input.runId]

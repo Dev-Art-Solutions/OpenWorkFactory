@@ -5,13 +5,14 @@ import { dirname, join, resolve } from 'node:path';
 import {
   type Artifact,
   type ArtifactAttachment,
+  assertArtifactPath,
+  canonicalJson,
   type DeliveryInput,
   type DeliveryPort,
   type DeliveryReceipt,
   FactoryError,
   type NotificationInput,
   type NotificationPort,
-  canonicalJson,
 } from '@archon/factory-contracts';
 import {
   type FactoryDb,
@@ -241,6 +242,25 @@ export class LocalDeliveryAdapter implements DeliveryPort {
   }
 
   private async toFolder(dir: string, manifest: DeliveryManifest, digest: string) {
+    // Every name is a path inside the delivery folder. An artifact stored before names
+    // were checked is refused here too, before anything is written. Names are compared
+    // case-insensitively (one file on such a disk), and a name may not also be a folder
+    // of another name.
+    const files = new Set<string>(['manifest.json']);
+    const folders = new Set<string>();
+    for (const a of manifest.artifacts) {
+      assertArtifactPath(a.name);
+      const key = a.name.toLowerCase();
+      const parts = key.split('/');
+      const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'));
+      if (files.has(key) || folders.has(key) || parents.some(p => files.has(p)))
+        throw new FactoryError(
+          'validation_failed',
+          `artifact name ${JSON.stringify(a.name)} collides with another file or folder in this delivery`
+        );
+      files.add(key);
+      for (const p of parents) folders.add(p);
+    }
     const dest = join(dir, `${manifest.externalId}-${digest.slice(0, 12)}`);
     const manifestText = `${JSON.stringify({ ...manifest, digest }, null, 2)}\n`;
     if (existsSync(dest)) {
@@ -256,7 +276,9 @@ export class LocalDeliveryAdapter implements DeliveryPort {
     try {
       for (const a of manifest.artifacts) {
         // read() verifies the bytes against the digest recorded at write time.
-        writeFileSync(join(temp, a.name), await this.artifacts.read(a.artifactId), { flag: 'wx' });
+        const file = join(temp, ...a.name.split('/'));
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, await this.artifacts.read(a.artifactId), { flag: 'wx' });
       }
       writeFileSync(join(temp, 'manifest.json'), manifestText, { flag: 'wx' });
       renameSync(temp, dest);

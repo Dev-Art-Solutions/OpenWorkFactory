@@ -66,6 +66,25 @@ export interface DoctorInput {
 
 const DEFAULT_OLLAMA = 'http://127.0.0.1:11434';
 
+/**
+ * Why an endpoint from the environment is not probed, or undefined. A URL that carries
+ * credentials (user info, or a query string that may hold a key) is neither requested
+ * nor printed: the doctor's output must never repeat a secret.
+ */
+function endpointProblem(raw: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return 'is not a URL';
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'must be http or https';
+  if (url.username || url.password)
+    return 'carries credentials; name the key in the profile auth.secret instead';
+  if (url.search) return 'has a query string; a key there would be printed and sent';
+  return undefined;
+}
+
 function firstVersion(text: string): string | undefined {
   return /\d+\.\d+(?:\.\d+)?/.exec(text)?.[0];
 }
@@ -170,8 +189,11 @@ export async function runDoctor(input: DoctorInput, probes: DoctorProbes): Promi
 
   // Ollama: local models. Probed at the configured URL, loopback by default.
   const ollamaUrl = (input.env.OWF_OLLAMA_URL ?? DEFAULT_OLLAMA).replace(/\/+$/, '');
-  const tags = await probes.get(`${ollamaUrl}/api/tags`);
-  if (tags && tags.status === 200) {
+  const ollamaBad = endpointProblem(ollamaUrl);
+  const tags = ollamaBad ? null : await probes.get(`${ollamaUrl}/api/tags`);
+  if (ollamaBad) {
+    add({ id: 'ollama', required: false, status: 'wrong', detail: `OWF_OLLAMA_URL ${ollamaBad}` });
+  } else if (tags && tags.status === 200) {
     let count: number | undefined;
     try {
       const models = (JSON.parse(tags.body) as { models?: unknown[] }).models;
@@ -214,6 +236,13 @@ export async function runDoctor(input: DoctorInput, probes: DoctorProbes): Promi
       status: 'unavailable',
       detail: 'not configured',
       hint: 'set OWF_INFERHUB_URL to a coordinator or node to check it',
+    });
+  } else if (endpointProblem(hub)) {
+    add({
+      id: 'inferhub',
+      required: false,
+      status: 'wrong',
+      detail: `OWF_INFERHUB_URL ${endpointProblem(hub)}`,
     });
   } else {
     const models = await probes.get(`${hub}/v1/models`);

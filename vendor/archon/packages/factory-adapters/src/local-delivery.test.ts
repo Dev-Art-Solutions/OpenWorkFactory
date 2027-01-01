@@ -140,6 +140,91 @@ const attach = (a: Artifact) => ({
 });
 
 describe('local delivery to a folder', () => {
+  test('an artifact name that is a path is refused when saved, and nothing is stored', async () => {
+    const { save, artifacts, task, root } = await setup();
+    for (const name of [
+      '../escape.md',
+      '..\\escape.md',
+      'sub/../../escape.md',
+      'a//b.md',
+      'a/./b.md',
+      '/abs.md',
+      'C:evil.md',
+      'reports/C:x',
+      '..',
+      'nul.txt',
+      'a\u0000b',
+    ]) {
+      await failsWith(save(name, 'pwned\n'), 'validation_failed');
+    }
+    expect((await save('fine.md', 'ok\n')).name).toBe('fine.md');
+    expect((await save('reports/junit.xml', '<x/>')).name).toBe('reports/junit.xml');
+    expect((await artifacts.listByTask(task.id)).map(x => x.name).sort()).toEqual([
+      'fine.md',
+      'reports/junit.xml',
+    ]);
+    // Refused before the store was touched: only the two accepted artifacts' bytes are on disk.
+    const blobs = (
+      await LocalArtifactStore.open(join(root, 'artifacts'), { maxBytes: 1_000_000 })
+    ).list();
+    expect(await blobs).toHaveLength(2);
+  });
+
+  test('an artifact with folders in its name is delivered into those folders, inside the delivery', async () => {
+    const { root, task, save, delivery, approvals } = await setup();
+    const report = await save('reports/junit.xml', '<testsuite/>');
+    const spec = await save('spec.md', '# spec\n');
+    const { digest } = await delivery.manifest(task.id);
+    await approvals.approve(task.id, digest, 'owner');
+    const out = join(root, 'out');
+    await delivery.deliver(
+      { taskId: task.id, target: `folder:${out}`, artifacts: [report, spec].map(attach), digest },
+      'nested-1'
+    );
+    const dest = join(out, `WEB-1-${digest.slice(0, 12)}`);
+    expect(readFileSync(join(dest, 'reports', 'junit.xml'), 'utf8')).toBe('<testsuite/>');
+    expect(readdirSync(dest).sort()).toEqual(['manifest.json', 'reports', 'spec.md']);
+  });
+
+  test('a stored artifact whose name is a path, a duplicate or manifest.json is refused at delivery; nothing is written', async () => {
+    const { db, root, task, save, delivery, approvals } = await setup();
+    const out = join(root, 'out');
+    const evil = await save('placeholder.md', 'pwned\n');
+    const cases: [string, string[]][] = [
+      ['../escape.md', []],
+      ['manifest.json', []],
+      ['Spec.md', ['spec.md']],
+      ['docs', ['docs/x.md']],
+    ];
+    for (const [name, others] of cases) {
+      await db.query('UPDATE owf_artifacts SET name = $1 WHERE id = $2', [name, evil.id]);
+      for (const other of others) await save(other, 'other\n');
+      const { manifest, digest } = await delivery.manifest(task.id);
+      await approvals.approve(task.id, digest, 'owner');
+      await failsWith(
+        delivery.deliver(
+          {
+            taskId: task.id,
+            target: `folder:${out}`,
+            artifacts: manifest.artifacts.map(a => ({
+              artifactId: a.artifactId,
+              name: a.name,
+              mime: a.mime,
+              sha256: a.sha256,
+              size: a.size,
+            })),
+            digest,
+          },
+          `evil-${name}`
+        ),
+        'validation_failed'
+      );
+    }
+    expect(existsSync(join(root, 'escape.md'))).toBe(false);
+    expect(existsSync(join(out, 'escape.md'))).toBe(false);
+    expect(existsSync(out) ? readdirSync(out) : []).toEqual([]);
+  });
+
   test('approved digest: files and manifest delivered, recorded, notified; repeat is idempotent', async () => {
     const { db, root, task, save, delivery, approvals } = await setup();
     const spec = await save('spec.md', '# Spec\n');

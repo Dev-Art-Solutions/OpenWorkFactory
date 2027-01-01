@@ -137,19 +137,31 @@ export function discoverSpecKitFeature(worktree: string, feature: string): SpecK
     throw new FactoryError('validation_failed', `feature ${feature} points outside the worktree`);
   }
   const rel = relative(root, dir).split(sep).join('/');
+  // The worktree is a repository, so any file in it may be a link. Nothing that resolves
+  // outside the worktree is read: a link must not pull an outside file into a task.
+  const guard = (path: string): string => {
+    if (!inside(realRoot, realpathSync(path))) {
+      throw new FactoryError(
+        'validation_failed',
+        `${relative(root, path).split(sep).join('/')} points outside the worktree`
+      );
+    }
+    return path;
+  };
+  const readInside = (path: string) => read(guard(path));
   const specPath = join(dir, 'spec.md');
   if (!existsSync(specPath)) throw new FactoryError('not_found', `${rel}/spec.md is missing`);
-  const specText = read(specPath);
+  const specText = readInside(specPath);
   const status = /^\*\*Status\*\*:\s*(.+?)\s*$/m.exec(specText)?.[1] ?? 'unknown';
   const title = /^#\s+(?:Feature Specification:\s*)?(.+?)\s*$/m.exec(specText)?.[1] ?? rel;
   const optional = (path: string) =>
-    existsSync(path) ? { path, sha256: sha(read(path)) } : undefined;
+    existsSync(path) ? { path, sha256: sha(readInside(path)) } : undefined;
   const constitution = optional(join(root, '.specify', 'memory', 'constitution.md'));
   const plan = optional(join(dir, 'plan.md'));
   const tasksPath = join(dir, 'tasks.md');
   let tasks: SpecKitFeature['tasks'];
   if (existsSync(tasksPath)) {
-    const text = read(tasksPath);
+    const text = readInside(tasksPath);
     tasks = {
       path: tasksPath,
       sha256: sha(text),
@@ -158,11 +170,11 @@ export function discoverSpecKitFeature(worktree: string, feature: string): SpecK
   }
   const checklistDir = join(dir, 'checklists');
   const checklists = existsSync(checklistDir)
-    ? readdirSync(checklistDir)
+    ? readdirSync(guard(checklistDir))
         .filter(n => n.toLowerCase().endsWith('.md'))
         .sort()
         .map(n => {
-          const lines = read(join(checklistDir, n)).split('\n');
+          const lines = readInside(join(checklistDir, n)).split('\n');
           const boxes = lines.filter(l => /^\s*[-*]\s+\[[ xX]\]/.test(l));
           return {
             path: join(checklistDir, n),

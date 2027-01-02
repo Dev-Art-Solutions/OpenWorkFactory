@@ -73,7 +73,7 @@ What OpenWorkFactory can do at version 0.1.0, and how far each part has been ver
 | --- | --- | --- | --- |
 | GitHub forge: permissions, events, pull requests, feedback, merge queue, recovery | contract only | A sandbox forge on a local repository, with branch protection modelled by a hook. No live GitHub action was authorized. | P08-GATE |
 | Deployment port, environment policy, staging and rollback | verified locally | A real local staging provider; production is a recording fixture that received no call. | P09-GATE |
-| Dev Art deployment adapter | blocked | There is no Dev Art deployment connector contract yet. | P09-02 |
+| Dev Art deployment adapter (DeploymentTool) | contract only | A fixture taken from DeploymentTool's real MCP server at a pinned commit, and a fake held to it: read-only preflight, queued deployments followed to their end, a journal in place of the missing idempotency key. No DeploymentTool instance or scoped token was granted. It has no rollback operation. | P09-02 |
 
 ## Other work
 

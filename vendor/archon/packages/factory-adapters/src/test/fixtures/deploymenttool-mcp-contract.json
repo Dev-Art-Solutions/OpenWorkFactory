@@ -1,0 +1,295 @@
+{
+  "source": {
+    "repository": "https://github.com/iovigi/DeploymentTool",
+    "commit": "b5e61735d6676ed93cb6dc0d42efa2f947974c69",
+    "server": "src/services/mcp.service.js (createMcpServer, handleMcp)",
+    "extractedBy": "the real createMcpServer over an in-memory MCP client, for an operator and a viewer connection, on 2027-01-01",
+    "license": "none declared; interface only, no code copied"
+  },
+  "transport": {
+    "endpoint": "https://<dashboard-host>/mcp",
+    "stateless": true,
+    "json": true,
+    "auth": "Authorization: Bearer dtm_<43 chars> (scoped MCP connection token, 30 days) or a REST bearer token",
+    "observed": {
+      "request": "tools/call without initialize",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "The operation failed validation or storage"
+            }
+          ],
+          "isError": true
+        },
+        "jsonrpc": "2.0",
+        "id": 1
+      }
+    }
+  },
+  "roles": {
+    "operator": [
+      "check_site_http",
+      "deploy_site",
+      "get_deployment",
+      "get_github_actions",
+      "get_site_health",
+      "get_site_hostname_policy",
+      "get_site_http_check",
+      "get_site_pipeline",
+      "get_telemetry_overview",
+      "get_telemetry_site_status",
+      "get_telemetry_trace",
+      "get_warmup_status",
+      "list_site_commits",
+      "list_site_hostnames",
+      "list_sites",
+      "list_telemetry_sources",
+      "search_telemetry"
+    ],
+    "viewer": [
+      "check_site_http",
+      "get_deployment",
+      "get_github_actions",
+      "get_site_health",
+      "get_site_hostname_policy",
+      "get_site_http_check",
+      "get_site_pipeline",
+      "get_telemetry_overview",
+      "get_telemetry_site_status",
+      "get_telemetry_trace",
+      "get_warmup_status",
+      "list_site_commits",
+      "list_site_hostnames",
+      "list_sites",
+      "list_telemetry_sources",
+      "search_telemetry"
+    ]
+  },
+  "tools": {
+    "list_sites": {
+      "description": "List registered sites and their latest IIS states",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "get_site_health": {
+      "description": "Read a site’s last sampled IIS state, sample freshness and deployment time",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          }
+        },
+        "required": ["id"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "get_site_pipeline": {
+      "description": "Read a site’s release pipeline: repository, allowed branches, build and verification step names, health check",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          }
+        },
+        "required": ["id"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "list_site_commits": {
+      "description": "List the branches a site’s release pipeline allows and the recent commits of one branch (default branch when omitted)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "branch": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$"
+          }
+        },
+        "required": ["id"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    "deploy_site": {
+      "description": "Queue a deployment. For a site with a release pipeline pass branch and optionally commit (defaults to the branch tip); the worker builds a new release, switches IIS, checks health and rolls back on failure. For other sites pass gitRef. Follow progress with get_deployment until status is success or failed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteId": {
+            "type": "string"
+          },
+          "gitRef": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$"
+          },
+          "branch": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{7,64}$"
+          }
+        },
+        "required": ["siteId"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      }
+    },
+    "get_deployment": {
+      "description": "Read the status, pipeline stage and the last log lines of a deployment (tail defaults to 80)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "tail": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000
+          }
+        },
+        "required": ["id"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    }
+  },
+  "results": {
+    "deploy_site": {
+      "source": "src/controllers/deployments.controller.js enqueueDeployment: the created Deployment document",
+      "fields": [
+        "_id",
+        "site",
+        "siteName",
+        "gitRef",
+        "status",
+        "pipeline",
+        "branch",
+        "commit",
+        "createdAt"
+      ]
+    },
+    "get_deployment": {
+      "source": "src/models/Deployment.js",
+      "status": ["pending", "running", "success", "failed"],
+      "stages": [
+        "inspect",
+        "fetch",
+        "export",
+        "reuse",
+        "build",
+        "prepare",
+        "stop-services",
+        "migrate",
+        "start-services",
+        "activate",
+        "verify",
+        "rollback",
+        "cleanup",
+        "done"
+      ],
+      "fields": [
+        "_id",
+        "status",
+        "stage",
+        "resolvedCommit",
+        "rolledBack",
+        "releasePath",
+        "previousPath",
+        "logs",
+        "logCount",
+        "startedAt",
+        "finishedAt"
+      ]
+    },
+    "get_site_pipeline": {
+      "source": "src/services/pipeline.schema.js summarize",
+      "fields": [
+        "site",
+        "file",
+        "repository",
+        "defaultBranch",
+        "branches",
+        "steps",
+        "verify",
+        "migrate",
+        "services",
+        "health",
+        "rollbackOnFailure",
+        "syncedAt"
+      ]
+    },
+    "list_site_commits": {
+      "source": "src/worker/pipeline.js listRefs",
+      "fields": [
+        "defaultBranch",
+        "branch",
+        "branches[{name,sha,date}]",
+        "commits[{sha,author,date,subject}] (last 30)"
+      ]
+    },
+    "get_site_health": {
+      "source": "src/services/management.service.js siteHealth",
+      "fields": [
+        "siteId",
+        "name",
+        "iisState",
+        "workerStatus",
+        "sampledAt",
+        "provisioning",
+        "lastDeployedAt"
+      ]
+    }
+  },
+  "errors": "A tool error is result.isError with the message as text; validation and storage errors read \"The operation failed validation or storage\".",
+  "missing": {
+    "rollback": "no rollback tool: a pipeline rolls back by itself when health or verify fails (status failed, rolledBack true)",
+    "idempotency": "deploy_site takes no idempotency key",
+    "dryRun": "no dry-run tool; the read-only tools above serve as preflight"
+  }
+}

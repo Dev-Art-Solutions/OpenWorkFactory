@@ -4,7 +4,7 @@ An open-source, local-first autonomous work factory for independently verified A
 
 ## Project status
 
-Version 0.1.0 is prepared and not released: the release awaits the owner's decision. Milestones M00–M11 are done, M12 ends with the release gate, and one card is blocked: the Dev Art deployment adapter, which needs a connector contract.
+Version 0.1.0 is prepared and not released: the release awaits the owner's decision. Milestones M00–M12 are done. The Dev Art deployment adapter is tested against DeploymentTool's contract, and its live check waits for a granted instance.
 
 The factory runs locally with no account or key. Some adapters are verified live, and others only against contract fixtures. The [capability matrix](docs/capability-matrix.md) shows which is which, and [CHANGELOG.md](CHANGELOG.md) lists what 0.1.0 contains and its known limitations.
 

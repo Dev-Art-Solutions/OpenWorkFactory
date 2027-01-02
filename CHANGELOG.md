@@ -9,6 +9,10 @@ All notable changes to OpenWorkFactory are recorded here. The format follows [Ke
 - **Archon pinned to `dev` 8e8441f** instead of the v0.21.2 release, by the owner's decision, to clear the upstream advisories: the factory runtime goes from 2 critical and 24 high to none (details in [Isolation and supply chain](docs/security/isolation-and-supply-chain.md)). The pin moves to the next Archon release once there is one.
 - **Bun 1.5.0** is required, the version Archon `dev` pins. Install it before `bash scripts/install.sh`; `owf doctor` and the install script refuse another version.
 
+### Added
+
+- **Dev Art deployment adapter.** A deployment provider over DeploymentTool's MCP server: read-only preflight as the dry run, queued deployments followed to success, failure or the server's own rollback, and a journal that never resends a deployment whose answer was lost. Tested against DeploymentTool's contract; live verification pending.
+
 ### Security
 
 - Cleared in the factory runtime: `cross-spawn` and `proxy-addr` (critical), `@modelcontextprotocol/sdk`, `body-parser`, `fast-uri`, `hono`, `ip-address`, `ws` and `zod` (high). Left: 3 moderate `minimatch` advisories in the runtime, and 2 high `domutils` advisories outside it.

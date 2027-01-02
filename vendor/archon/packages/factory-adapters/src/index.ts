@@ -39,3 +39,4 @@ export * from './post-deploy';
 export * from './restricted-publish';
 export * from './pack-file';
 export * from './harness-sidecar';
+export * from './deploymenttool';
